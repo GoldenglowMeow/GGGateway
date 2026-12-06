@@ -1,7 +1,7 @@
 import Foundation
 
 enum DiagnosticRedaction {
-    private static let sensitiveHeaders = "authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-goog-api-key"
+    private static let sensitiveHeaders = "authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-goog-api-key|x-gg-tunnel-origin"
     private static let sensitiveCookies = "SID(?:CC|TS|RTS)?|HSID|SSID|LSID|APISID|SAPISID|__Secure-(?:[13]P)?(?:APISID|SID(?:CC|TS|RTS)?)"
     private static let patterns = [
         #"(?i)("(?:\#(sensitiveHeaders))"[ \t]*:[ \t]*")(?:[^"\\\r\n]|\\[^\r\n])*(?=")"#,
@@ -10,7 +10,9 @@ enum DiagnosticRedaction {
         #"(?i)("name"\s*:\s*"(?:\#(sensitiveCookies))"[^\{\}]{0,256}?"value"\s*:\s*")(?:[^"\\\r\n]|\\[^\r\n])*(?=")"#,
         #"(?i)("name"\s*:\s*"(?:\#(sensitiveCookies))"[^\{\}]{0,256}?"value"\s*:\s*")(?![^"\r\n]*")[^"\r\n]+"#,
         #"(?i)(?<![\w-])((?:Bearer|SAPISID(?:[13]P)?HASH)[ \t]+)(?:<[^<>\s]+>|[A-Za-z0-9._~+/=-]+)"#,
-        #"(?i)([?&](?:amp;)?key=)[^&#\s"'<>\\\]\}]+"#
+        #"(?i)([?&](?:amp;)?key=)[^&#\s"'<>\\\]\}]+"#,
+        #"(?i)((?:--token|service\s+install)[ \t]+)(?:eyJ[A-Za-z0-9+/_-]{16,}={0,2})"#,
+        #"()(?<![A-Za-z0-9+/_-])eyJ(?:h|0|z)Ijoi[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_-])"#
     ].map { try! NSRegularExpression(pattern: $0) }
     private static let reverseJSONCookiePattern = try! NSRegularExpression(
         pattern: #"(?i)("value"\s*:\s*")(?:[^"\\\r\n]|\\[^\r\n])*("[^\{\}]{0,256}?"name"\s*:\s*"(?:\#(sensitiveCookies))")"#

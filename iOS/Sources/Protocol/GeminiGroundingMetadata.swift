@@ -26,6 +26,20 @@ struct GeminiGroundingMetadata: Sendable {
         sources.compactMap { $0["web"]?["uri"]?.stringValue }
     }
 
+    var estimatedByteCount: Int {
+        var total = wireSourceIndices.count * 16
+        if let entryPoint { total += MakerSuiteChunkMerger.estimatedJSONBytes(entryPoint, limit: 1_048_576) }
+        for source in sources { total += MakerSuiteChunkMerger.estimatedJSONBytes(source, limit: 1_048_576) }
+        for query in queries { total += MakerSuiteChunkMerger.estimatedJSONBytes(query, limit: 1_048_576) }
+        for support in supports {
+            if let segment = support.segment {
+                total += MakerSuiteChunkMerger.estimatedJSONBytes(segment, limit: 1_048_576)
+            }
+            total += support.references.count * 16 + 16
+        }
+        return max(16, total)
+    }
+
     init() {}
 
     init?(wire: JSONValue) {

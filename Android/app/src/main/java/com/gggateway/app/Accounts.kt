@@ -294,7 +294,6 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
     val verification = account.verification
     val signedIn = account.signedIn && !account.loginRequired && !storageUnavailable
     val clearsCooldownOnCard = signedIn && account.verification == null && globalCooldown != null
-    val verificationNeedsCredentials = signedIn && account.verification != null && !canDisplay
     GatewayCard {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AccountIdentity(account, index + 1, status, Modifier.weight(1f))
@@ -391,14 +390,12 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
             val recovery = if (loginIssue == null) "请重新登录或导入 Cookie。" else "请重新导入 Cookie。"
             AccountNotice("$reason，$recovery", pendingAccountColor())
         } else if (verification != null) {
-            AccountNotice(verification, pendingAccountColor())
+            AccountNotice(
+                "$verification\n完成 Google 账号验证后点击「已验证，恢复使用」即可。",
+                pendingAccountColor(),
+            )
         } else if (globalCooldown != null && globalCooldown.reason.isNotBlank()) {
             AccountNotice(globalCooldown.reason, colors.error)
-        }
-        if (verificationNeedsCredentials) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                AccountCredentialButtons(runtime, nav, account, loginIssue == null)
-            }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             when {
@@ -429,7 +426,7 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
                     }
                 }
             }
-            AccountActionsMenu(runtime, nav, account, running, credentialActionsOnCard = !signedIn || verificationNeedsCredentials)
+            AccountActionsMenu(runtime, nav, account, running, credentialActionsOnCard = !signedIn)
         }
     }
 }

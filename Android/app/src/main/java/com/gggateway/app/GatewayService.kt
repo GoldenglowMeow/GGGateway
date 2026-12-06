@@ -9,13 +9,18 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.gggateway.gateway.Appearance
+import com.gggateway.gateway.CloudflareTunnelClient
+import com.gggateway.gateway.CloudflareTunnelPhase
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationStatus
+import com.gggateway.gateway.LocalApiKey
 import com.gggateway.gateway.LogLevel
 import com.gggateway.gateway.OverlayStyle
 import kotlinx.coroutines.CancellationException
@@ -26,6 +31,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -43,6 +50,11 @@ class GatewayService : Service() {
     private var running: Job? = null
     private var notificationUpdates: Job? = null
     private var overlayUpdates: Job? = null
+    private var tunnelUpdates: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var reconnectDebounce: Job? = null
+    private var lastSeenNetworkId: Long? = null
+    private var networkLostSinceLastAvailable: Boolean = false
     private var overlay: FloatingOverlayController? = null
     private var overlayOpListener: AppOpsManager.OnOpChangedListener? = null
     private var cleanup: Job? = null
@@ -135,15 +147,45 @@ class GatewayService : Service() {
         }
         notificationUpdates?.cancel()
         notificationUpdates = scope.launch {
-            runtime.gateway.phase.combine(runtime.state.state) { phase, settings ->
+            combine(runtime.gateway.phase, runtime.state.state, runtime.tunnelStatus) { phase, settings, tunnel ->
                 when {
                     settings.regionPause != null -> "调用已暂停，检查出口网络"
+                    phase == GatewayPhase.RUNNING && tunnel.phase == CloudflareTunnelPhase.CONNECTED && tunnel.hostnames.isNotEmpty() ->
+                        "运行中 · https://${tunnel.hostnames.first()}"
+                    phase == GatewayPhase.RUNNING && tunnel.phase == CloudflareTunnelPhase.CONNECTED ->
+                        "运行中 · ${settings.config.baseUrl}（公网隧道已连接）"
                     phase == GatewayPhase.RUNNING && settings.config.allowLan -> "运行中 · ${settings.config.baseUrl}（含局域网）"
                     phase == GatewayPhase.RUNNING -> "运行中 · ${settings.config.baseUrl}"
                     else -> "正在启动本地服务…"
                 }
             }.distinctUntilChanged().collect { text ->
                 if (owns(command)) getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+            }
+        }
+        tunnelUpdates?.cancel()
+        watchNetworkChanges(true)
+        tunnelUpdates = scope.launch {
+            combine(
+                runtime.gateway.phase,
+                runtime.state.state.map { settings ->
+                    val cfg = settings.config
+                    val validKey = LocalApiKey.valid(LocalApiKey.normalize(cfg.apiKey))
+                    Triple(
+                        cfg.cloudflareTunnelEnabled && validKey,
+                        cfg.cloudflareTunnelToken.trim(),
+                        cfg.cloudflareTunnelConnections.coerceIn(CloudflareTunnelClient.MIN_CONNECTIONS, CloudflareTunnelClient.MAX_CONNECTIONS),
+                    )
+                },
+            ) { phase, (enabled, token, connections) ->
+                if (phase == GatewayPhase.RUNNING && enabled && token.isNotBlank()) token to connections else null
+            }.distinctUntilChanged().collect { active ->
+                if (!owns(command)) return@collect
+                if (active != null) {
+                    runCatching { runtime.tunnel.start(active.first, active.second) }
+                        .onFailure { error -> runtime.logs.log("Tunnel", "启动 Cloudflare 隧道失败：${error.message}", LogLevel.WARN) }
+                } else {
+                    runtime.tunnel.stop()
+                }
             }
         }
         overlayUpdates?.cancel()
@@ -191,6 +233,8 @@ class GatewayService : Service() {
         running = null
         notificationUpdates?.cancel()
         overlayUpdates?.cancel()
+        tunnelUpdates?.cancel()
+        watchNetworkChanges(false)
         watchOverlayPermission(false)
         overlay?.hide()
         val earlierCleanup = cleanup
@@ -212,6 +256,7 @@ class GatewayService : Service() {
         val stopping = cleanup
         val command = receivedCommand
         scope.cancel()
+        watchNetworkChanges(false)
         watchOverlayPermission(false)
         overlay?.hide()
         overlay = null
@@ -255,8 +300,72 @@ class GatewayService : Service() {
 
     private fun owns(command: Long): Boolean = runtime.serviceOwner === owner && runtime.isServiceCommand(command)
 
+    private fun watchNetworkChanges(active: Boolean) {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        if (!active) {
+            reconnectDebounce?.cancel()
+            reconnectDebounce = null
+            lastSeenNetworkId = null
+            networkLostSinceLastAvailable = false
+            networkCallback?.let { cb -> runCatching { cm.unregisterNetworkCallback(cb) } }
+            networkCallback = null
+            return
+        }
+        if (networkCallback != null) return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val id = network.networkHandle
+                scope.launch {
+                    val previous = lastSeenNetworkId
+                    val hadLoss = networkLostSinceLastAvailable
+                    lastSeenNetworkId = id
+                    networkLostSinceLastAvailable = false
+                    if (previous != null && (previous != id || hadLoss)) {
+                        scheduleTunnelReconnect()
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                val id = network.networkHandle
+                scope.launch {
+                    if (lastSeenNetworkId == id) {
+                        networkLostSinceLastAvailable = true
+                    }
+                }
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
+            networkCallback = cb
+        }
+    }
+
+    private fun scheduleTunnelReconnect() {
+        val phase = runtime.tunnelStatus.value.phase
+        if (phase != CloudflareTunnelPhase.CONNECTED &&
+            phase != CloudflareTunnelPhase.CONNECTING &&
+            phase != CloudflareTunnelPhase.RECONNECTING
+        ) return
+        reconnectDebounce?.cancel()
+        reconnectDebounce = scope.launch {
+            delay(1_000)
+            val current = runtime.tunnelStatus.value.phase
+            if (current == CloudflareTunnelPhase.CONNECTED ||
+                current == CloudflareTunnelPhase.CONNECTING ||
+                current == CloudflareTunnelPhase.RECONNECTING
+            ) {
+                runtime.logs.log("Tunnel", "检测到网络切换，正在重连 Cloudflare 隧道")
+                runtime.tunnel.triggerReconnect()
+            }
+        }
+    }
+
     private suspend fun closeGateway() = withContext(NonCancellable) {
-        try { runtime.gateway.stop() } finally { runtime.signers.stop() }
+        coroutineScope {
+            val stopTunnel = launch { runCatching { runtime.tunnel.stop() } }
+            try { runtime.gateway.stop() } finally { runtime.signers.stop() }
+            stopTunnel.join()
+        }
     }
 
     private fun notification(text: String): Notification {

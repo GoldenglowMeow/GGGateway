@@ -153,15 +153,48 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
             return (error["message"].text ?: rpc[1].text)?.takeIf(String::isNotBlank) ?: raw.trim().ifEmpty { "Upstream HTTP $status" }
         }
 
+        internal fun httpStatusForRpcCode(code: Int): Int = when (code) {
+            1 -> 503 // CANCELLED (upstream cancelled, distinct from local client 499)
+            2 -> 500 // UNKNOWN
+            3 -> 400 // INVALID_ARGUMENT
+            4 -> 504 // DEADLINE_EXCEEDED
+            5 -> 404 // NOT_FOUND
+            6 -> 409 // ALREADY_EXISTS
+            7 -> 403 // PERMISSION_DENIED
+            8 -> 429 // RESOURCE_EXHAUSTED
+            9 -> 400 // FAILED_PRECONDITION
+            10 -> 409 // ABORTED
+            11 -> 400 // OUT_OF_RANGE
+            12 -> 501 // UNIMPLEMENTED
+            13 -> 500 // INTERNAL
+            14 -> 503 // UNAVAILABLE
+            15 -> 500 // DATA_LOSS
+            16 -> 401 // UNAUTHENTICATED
+            else -> 502
+        }
+
+        internal fun fromRpcStatus(code: Int, rawStatusJson: String): UpstreamFailure =
+            UpstreamFailure(httpStatusForRpcCode(code), rawStatusJson)
+
         private fun rpcName(raw: String): String? {
             val (error, rpc) = parse(raw)
             return error["status"].text ?: when (rpc[0].integer) {
+                1 -> "CANCELLED"
+                2 -> "UNKNOWN"
                 3 -> "INVALID_ARGUMENT"
                 4 -> "DEADLINE_EXCEEDED"
                 5 -> "NOT_FOUND"
+                6 -> "ALREADY_EXISTS"
+                7 -> "PERMISSION_DENIED"
+                8 -> "RESOURCE_EXHAUSTED"
                 9 -> "FAILED_PRECONDITION"
+                10 -> "ABORTED"
                 11 -> "OUT_OF_RANGE"
+                12 -> "UNIMPLEMENTED"
                 13 -> "INTERNAL"
+                14 -> "UNAVAILABLE"
+                15 -> "DATA_LOSS"
+                16 -> "UNAUTHENTICATED"
                 else -> null
             }
         }

@@ -134,6 +134,36 @@ struct GatewayTag: View {
     }
 }
 
+struct StatusCodeTag: View {
+    let title: String
+    let color: Color
+    var fixedThreeDigitSize: Bool = true
+
+    var body: some View {
+        if fixedThreeDigitSize {
+            Text("325")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .hidden()
+                .accessibilityHidden(true)
+                .overlay {
+                    Text(title)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .foregroundStyle(color)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                .fixedSize()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(title)
+        } else {
+            GatewayTag(title: title, color: color)
+        }
+    }
+}
+
 struct GatewayNotice<Actions: View>: View {
     let title: String
     let message: String

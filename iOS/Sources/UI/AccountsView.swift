@@ -493,7 +493,10 @@ struct AccountsView: View {
         if account.loginRequired == true {
             message("认证失败，请重新登录。", tone: AppTheme.warning)
         } else if let message = account.verificationRequiredMessage {
-            self.message(message, tone: AppTheme.warning)
+            self.message(
+                "\(message)\n完成 Google 账号验证后点击「已验证，恢复使用」即可。",
+                tone: AppTheme.warning
+            )
         } else if let cooldown = account.activeCooldown(for: "") {
             message(cooldown.reason, tone: AppTheme.danger)
         }
@@ -523,8 +526,6 @@ struct AccountsView: View {
                 if showsWebInspector {
                     action("查看网页", icon: "macwindow", tint: AppTheme.warning) { actions.openWeb(account.id) }
                         .disabled(!server.isRunning)
-                } else {
-                    action("重新登录", icon: "safari", tint: AppTheme.warning) { actions.login(account.id) }
                 }
                 action("已验证，恢复使用", icon: "checkmark.shield", tint: accent) { pool.clearVerificationRequired(for: account.id) }
             case .cooldown, .ready:
@@ -597,10 +598,8 @@ struct AccountActionsMenu<LabelContent: View>: View {
         Menu {
             Section {
                 if cardActions != .login {
-                    if !(cardActions == .verification && !showsWebInspector) {
-                        Button(account.hasUsableLogin || account.loginRequired == true ? "重新登录" : "网页登录", systemImage: "safari") {
-                            actions.login(account.id)
-                        }
+                    Button(account.hasUsableLogin || account.loginRequired == true ? "重新登录" : "网页登录", systemImage: "safari") {
+                        actions.login(account.id)
                     }
                     Button("导入 Cookie", systemImage: "square.and.arrow.down") { actions.importCookies(account.id) }
                 }

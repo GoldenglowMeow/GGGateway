@@ -1016,6 +1016,95 @@ class ProtocolTest {
         assertEquals("STOP", chunks[1].finish)
     }
 
+    @Test fun midStreamAndEnvelopeRpcStatusTrailersDecodeAsUpstreamFailure() = runBlocking {
+        val midStreamPayload = """[[[[[[[[null,"**Analyzing User Input**\n",null,null,null,null,null,null,null,null,null,null,1]],"model"]]],null,[263249,null,263484,null,[[1,263249]],null,null,null,null,235],null,null,null,null,"v1_test"],[[[[[[null,"**Processing**\n",null,null,null,null,null,null,null,null,null,null,1]],"model"]]],null,[263249,null,263702,null,[[1,263249]],null,null,null,null,453],null,null,null,null,"v1_test"]],[14,"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"]]]]"""
+        val seen = mutableListOf<GenerationChunk>()
+        val midError = assertFailsWith<UpstreamFailure> {
+            WireDecoder().consume(midStreamPayload.byteInputStream()) { seen.add(it) }
+        }
+        assertEquals(2, seen.size)
+        assertEquals(503, midError.status)
+        assertEquals("UNAVAILABLE", midError.rpcStatus)
+        assertEquals(UpstreamFailureKind.HIGH_DEMAND, midError.kind)
+        assertNull(midError.cooldown("gemini-4-neon"))
+        assertContains(midError.message.orEmpty(), "high demand")
+
+        for (envelope in listOf(
+            """[[],[14,"This model is currently experiencing high demand. Please try again later.",[]]]""",
+            """[null,[14,"This model is currently experiencing high demand. Please try again later.",[]]]""",
+            """[,[14,"This model is currently experiencing high demand. Please try again later.",[]]]""",
+            """)]}'
+[14,"This model is currently experiencing high demand. Please try again later.",[]]""",
+        )) {
+            val err = assertFailsWith<UpstreamFailure> {
+                WireDecoder().consume(envelope.byteInputStream()) {}
+            }
+            assertEquals(503, err.status)
+            assertEquals("UNAVAILABLE", err.rpcStatus)
+            assertEquals(UpstreamFailureKind.HIGH_DEMAND, err.kind)
+        }
+
+        val badStream = assertFailsWith<GatewayFailure> {
+            WireDecoder().consume("""[["not-an-error"]]""".byteInputStream()) {}
+        }
+        assertEquals(502, badStream.status)
+        assertContains(badStream.message.orEmpty(), "无效的 MakerSuite 数据流")
+    }
+
+    @Test fun sanitizesLoneSurrogatesInJsonStringsWithoutCorruptingValidPairsOrEscapes() {
+        val raw = """{"low":"hi \ude08","high":"hi \ud83d","pair":"hi \ud83d\ude08","doubleHigh":"a \ud83d\ud83d\ude08","reversed":"\ude08\ud83d","escapedBackslash":"\\ude08","escapedPlusLone":"\\\ude08","key\ude08":"ok"}"""
+        val parsed = assertNotNull(parseStrictJsonOrNull(raw) as? JsonObject)
+        assertEquals("hi \uFFFD", parsed["low"].text)
+        assertEquals("hi \uFFFD", parsed["high"].text)
+        assertEquals("hi \uD83D\uDE08", parsed["pair"].text)
+        assertEquals("a \uFFFD\uD83D\uDE08", parsed["doubleHigh"].text)
+        assertEquals("\uFFFD\uFFFD", parsed["reversed"].text)
+        assertEquals("\\ude08", parsed["escapedBackslash"].text)
+        assertEquals("\\\uFFFD", parsed["escapedPlusLone"].text)
+        assertEquals("ok", parsed["key\uFFFD"].text)
+
+        // Upstream MakerSuite chunk parsed through parseJson() also sanitizes lone surrogates.
+        val upstreamChunk = batch(frame("PLACEHOLDER", 1)).replace("PLACEHOLDER", """stream \ude08 ok""")
+        val upstreamDecoded = mutableListOf<GenerationChunk>()
+        runBlocking {
+            WireDecoder().consume(upstreamChunk.byteInputStream()) { upstreamDecoded.add(it) }
+        }
+        assertEquals(1, upstreamDecoded.size)
+        assertEquals("stream \uFFFD ok", upstreamDecoded[0].parts.first()["text"].text)
+
+        // Nesting depth guard blocks excessively deep arrays/objects before recursive parser can stack-overflow,
+        // while allowing strings containing many literal brackets and nesting up to MAX_JSON_NESTING_DEPTH.
+        val atLimit = "[".repeat(MAX_JSON_NESTING_DEPTH) + "\"ok \\ude08\"" + "]".repeat(MAX_JSON_NESTING_DEPTH)
+        assertFalse(exceedsJsonNestingDepth(atLimit))
+        assertNotNull(parseStrictJsonOrNull(atLimit))
+        val overLimit = "[".repeat(MAX_JSON_NESTING_DEPTH + 1) + "1" + "]".repeat(MAX_JSON_NESTING_DEPTH + 1)
+        assertTrue(exceedsJsonNestingDepth(overLimit))
+        assertNull(parseStrictJsonOrNull(overLimit))
+        val deepArrRaw = "[".repeat(5_000) + "1" + "]".repeat(5_000)
+        assertNull(parseStrictJsonOrNull(deepArrRaw))
+        val bracketsInsideString = "{\"s\":\"${"[".repeat(1_000)}\\\"[[[\"}"
+        assertFalse(exceedsJsonNestingDepth(bracketsInsideString))
+        assertNotNull(parseStrictJsonOrNull(bracketsInsideString))
+
+        // Iterative sanitizer handles 5,000-level deep objects and arrays without StackOverflowError.
+        val depth = 5_000
+        var deepObj: JsonElement = JsonPrimitive("deep \uDE08")
+        repeat(depth) { deepObj = JsonObject(mapOf("a" to deepObj)) }
+        var currentObj = sanitizeJsonLoneSurrogates(deepObj)
+        repeat(depth) {
+            currentObj = (currentObj as JsonObject).getValue("a")
+        }
+        assertEquals("deep \uFFFD", currentObj.text)
+
+        var deepArr: JsonElement = JsonPrimitive("arr \uDE08")
+        repeat(depth) { deepArr = JsonArray(listOf(deepArr)) }
+        var currentArr = sanitizeJsonLoneSurrogates(deepArr)
+        repeat(depth) {
+            currentArr = (currentArr as JsonArray).first()
+        }
+        assertEquals("arr \uFFFD", currentArr.text)
+    }
+
     private fun model(name: String, continuationLimit: Long? = null) = CatalogModel(name, outputLimit = 32_768, continuationLimit = continuationLimit)
 }
 

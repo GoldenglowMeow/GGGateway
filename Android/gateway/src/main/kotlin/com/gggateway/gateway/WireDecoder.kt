@@ -86,32 +86,60 @@ internal class WireDecoder {
         }
         expect(first, '[')
         var batch = next(input)
+        if (batch == ','.code) {
+            // Sparse JSPB error envelope: [,[code,"message",...]]
+            batch = next(input)
+        }
+        if (batch in '0'.code..'9'.code || batch == '-'.code) {
+            handleRpcStatusTrailer(readRawArray(input, firstByte = batch))
+            throw GatewayFailure(502, "上游在返回完整生成结果前结束了响应。")
+        }
         while (batch != ']'.code) {
-            expect(batch, '[')
-            var frame = next(input)
-            while (frame != ']'.code) {
-                expect(frame, '[')
-                currentCoroutineContext().ensureActive()
-                val raw = readFrame(input)
-                decode(raw)?.let {
-                    if (it.finish != null || it.promptBlocked) sawTerminal = true
-                    emit(it)
+            if (batch == 'n'.code) {
+                for (character in "ull") expect(input.read(), character)
+            } else {
+                expect(batch, '[')
+                var frame = next(input)
+                if (frame != ']'.code && frame != '['.code) {
+                    if (frame in '0'.code..'9'.code || frame == '-'.code) {
+                        handleRpcStatusTrailer(readRawArray(input, firstByte = frame))
+                    } else {
+                        throw GatewayFailure(502, "上游返回了无效的 MakerSuite 数据流。")
+                    }
+                } else {
+                    while (frame != ']'.code) {
+                        expect(frame, '[')
+                        currentCoroutineContext().ensureActive()
+                        val raw = readFrame(input)
+                        decode(raw)?.let {
+                            if (it.finish != null || it.promptBlocked) sawTerminal = true
+                            emit(it)
+                        }
+                        chunks++
+                        val separator = next(input)
+                        if (separator == ']'.code) break
+                        expect(separator, ',')
+                        frame = next(input)
+                        expect(frame, '[')
+                    }
                 }
-                chunks++
-                val separator = next(input)
-                if (separator == ']'.code) break
-                expect(separator, ',')
-                frame = next(input)
-                expect(frame, '[')
             }
             val separator = next(input)
             if (separator == ']'.code) break
             expect(separator, ',')
             batch = next(input)
-            expect(batch, '[')
+            if (batch == ']'.code) expect(batch, '[')
         }
         if (next(input) != -1 || chunks == 0 || !sawTerminal) {
             throw GatewayFailure(502, "上游在返回完整生成结果前结束了响应。")
+        }
+    }
+
+    private fun handleRpcStatusTrailer(raw: Pair<String, JsonArray>) {
+        val (text, array) = raw
+        val code = array.at(0).integer ?: throw GatewayFailure(502, "上游返回了无效的 MakerSuite 数据流。")
+        if (code != 0) {
+            throw UpstreamFailure.fromRpcStatus(code, text)
         }
     }
 
@@ -126,15 +154,15 @@ internal class WireDecoder {
         if (actual != expected.code) throw GatewayFailure(502, "上游返回了无效的 MakerSuite 数据流。")
     }
 
-    private suspend fun readFrame(input: InputStream): JsonArray {
+    private suspend fun readFrame(input: InputStream): JsonArray = readRawArray(input).second
+
+    private suspend fun readRawArray(input: InputStream, firstByte: Int? = null): Pair<String, JsonArray> {
         val bytes = ByteArrayOutputStream()
         bytes.write('['.code)
         var depth = 1
         var quoted = false
         var escaped = false
-        while (depth != 0) {
-            if (bytes.size() % 65536 == 0) currentCoroutineContext().ensureActive()
-            val byte = input.read()
+        fun consumeByte(byte: Int) {
             if (byte == -1 || bytes.size() >= 16 * 1024 * 1024 || depth > 256) {
                 throw GatewayFailure(502, "上游响应分片不完整或超出处理上限。")
             }
@@ -147,11 +175,18 @@ internal class WireDecoder {
                 !quoted && (byte == ']'.code || byte == '}'.code) -> depth--
             }
         }
-        return try {
-            parseJson(bytes.toByteArray().decodeToString()) as JsonArray
+        if (firstByte != null) consumeByte(firstByte)
+        while (depth != 0) {
+            if (bytes.size() % 65536 == 0) currentCoroutineContext().ensureActive()
+            consumeByte(input.read())
+        }
+        val text = bytes.toByteArray().decodeToString()
+        val parsed = try {
+            parseJson(text) as? JsonArray ?: throw GatewayFailure(502, "上游返回了无法解析的响应分片。")
         } catch (error: IllegalArgumentException) {
             throw GatewayFailure(502, "上游返回了无法解析的响应分片。")
         }
+        return text to parsed
     }
 
     internal fun decode(frame: JsonArray): GenerationChunk? {

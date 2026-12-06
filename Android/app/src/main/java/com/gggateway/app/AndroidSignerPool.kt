@@ -67,6 +67,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -181,10 +183,7 @@ class AndroidSignerPool(
     internal fun loginIssue(accountId: String?, support: WebViewSupport? = detectedSupport.value): String? {
         if (support == null) return "正在检查系统 WebView。"
         if (!support.available) return "无法使用 Android System WebView，请安装或更新后重新打开应用。"
-        val owner = defaultAccount()
-        return if (!support.profiles && !support.cookieInfo && owner?.signedIn == true && owner.id != accountId) {
-            defaultLoginLimit(owner)
-        } else null
+        return null
     }
 
     internal fun requiresReloginConfirmation(account: Account): Boolean =
@@ -202,7 +201,7 @@ class AndroidSignerPool(
         state.snapshot.accounts.firstOrNull { it.cookieSource == AccountCookieSource.DEFAULT_WEBVIEW }
 
     private fun defaultLoginLimit(account: Account) =
-        "当前设备仅支持保留一个网页登录账号（${account.label}）。其他账号请使用「导入 Cookie」，或先删除该账号后再网页登录。"
+        "无法导出账号「${account.label}」当前的网页登录状态，请先重新登录或删除该账号，或改用「导入 Cookie」。"
 
     suspend fun start() = onMain {
         if (detectedSupport.value == null) throw GatewayFailure(503, "正在检查系统 WebView。")
@@ -524,7 +523,9 @@ class AndroidSignerPool(
         internal val page: SignerPage,
         internal val edit: CredentialEdit?,
         internal val browserLease: Any?,
-    )
+    ) {
+        internal var activeExport: Job? = null
+    }
 
     private suspend fun requireBrowserRoute(isCurrent: () -> Boolean) {
         currentCoroutineContext().ensureActive()
@@ -599,26 +600,111 @@ class AndroidSignerPool(
         return original
     }
 
-    private fun exportDefaultCookies(account: Account): List<CookieSeed>? {
-        if (detectedSupport.value?.cookieInfo != true) return null
-        return runCatching {
-            val manager = CookieManager.getInstance()
-            val urls = listOf(
-                generationUrl, Playground.ORIGIN, Playground.chatUrl(account.authUser),
-                "${Playground.RPC}/ListModels", "${Playground.RPC}/GetAiStudioBenefitTier",
-                WaaProtocol.LOGGING_CONTEXT_URL, WaaProtocol.ACCEPT_TERMS_URL, WaaProtocol.CREATE_URL,
-                "https://accounts.google.com/",
-            )
-            val records = urls.fold(emptyList<CookieSeed>()) { cookies, url ->
-                AccountCookieJar.restore(cookies, url, CookieManagerCompat.getCookieInfo(manager, url))
+    private suspend fun exportDefaultCookies(
+        account: Account,
+        shouldContinue: () -> Boolean = { true },
+    ): List<CookieSeed>? {
+        val manager = CookieManager.getInstance()
+        val supportCookieInfo = detectedSupport.value?.cookieInfo == true
+        val urls = defaultExportUrls(account)
+        return withContext(Dispatchers.IO) {
+            exportDefaultCookiesOnIo(manager, supportCookieInfo, account, urls, shouldContinue)
+        }
+    }
+
+    private suspend fun exportDefaultCookiesForDraft(draft: LoginDraft, account: Account): List<CookieSeed>? {
+        draft.activeExport?.let { existing ->
+            if (existing.isActive) throw GatewayFailure(409, "正在保存账号登录状态，请稍候。")
+            existing.join()
+            if (draft.activeExport === existing) draft.activeExport = null
+            if (!draft.page.alive || loginDrafts[draft.id] !== draft) throw GatewayFailure(503, "登录页面已关闭。")
+        }
+        val manager = CookieManager.getInstance()
+        val supportCookieInfo = detectedSupport.value?.cookieInfo == true
+        val urls = defaultExportUrls(account)
+        val deferred = scope.async(Dispatchers.IO) {
+            exportDefaultCookiesOnIo(manager, supportCookieInfo, account, urls) {
+                draft.page.alive && loginDrafts[draft.id] === draft
             }
-            val material = buildMaterial(account.copy(cookieSource = AccountCookieSource.JAR, storedCookies = records), null)
-            records.takeIf {
-                material.hasLogin && urls.all { url ->
-                    AccountCookieJar.matchesBrowserAuthentication(records, url, manager.getCookie(url).orEmpty())
+        }
+        draft.activeExport = deferred
+        return try {
+            deferred.await()
+        } catch (error: CancellationException) {
+            deferred.cancel()
+            currentCoroutineContext().ensureActive()
+            throw GatewayFailure(503, "登录页面已关闭。")
+        } finally {
+            if (draft.activeExport === deferred && deferred.isCompleted) draft.activeExport = null
+        }
+    }
+
+    private fun defaultExportUrls(account: Account): List<String> = listOf(
+        generationUrl, Playground.ORIGIN, Playground.chatUrl(account.authUser),
+        "${Playground.RPC}/ListModels", "${Playground.RPC}/GetAiStudioBenefitTier",
+        WaaProtocol.LOGGING_CONTEXT_URL, WaaProtocol.ACCEPT_TERMS_URL, WaaProtocol.CREATE_URL,
+        "https://accounts.google.com/",
+    )
+
+    private suspend fun exportDefaultCookiesOnIo(
+        manager: CookieManager,
+        supportCookieInfo: Boolean,
+        account: Account,
+        urls: List<String>,
+        shouldContinue: () -> Boolean,
+    ): List<CookieSeed>? {
+        val job = currentCoroutineContext()[Job]
+        fun checkActive() {
+            job?.ensureActive()
+            if (!shouldContinue()) throw CancellationException("登录页面已关闭。")
+        }
+        if (supportCookieInfo) {
+            val fullExport = try {
+                val records = urls.fold(emptyList<CookieSeed>()) { cookies, url ->
+                    checkActive()
+                    AccountCookieJar.restore(cookies, url, CookieManagerCompat.getCookieInfo(manager, url))
                 }
+                validatedExport(account, manager, urls, records, ::checkActive)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
             }
-        }.getOrNull()
+            if (fullExport != null) return fullExport
+        }
+        return try {
+            val records = AccountCookieJar.fromBrowserCookieLookup(urls) { url ->
+                checkActive()
+                manager.getCookie(url).orEmpty()
+            }
+            validatedExport(account, manager, urls, records, ::checkActive)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun validatedExport(
+        account: Account,
+        manager: CookieManager,
+        urls: List<String>,
+        records: List<CookieSeed>,
+        checkActive: () -> Unit,
+    ): List<CookieSeed>? {
+        val hasLogin = SessionMaterial(
+            upstreamCookies = AccountCookieJar.header(records, generationUrl),
+            studioCookies = AccountCookieJar.header(records, Playground.ORIGIN),
+            authUser = account.authUser,
+            userAgent = "",
+            apiKey = "",
+        ).hasLogin
+        return records.takeIf {
+            hasLogin && urls.all { url ->
+                checkActive()
+                AccountCookieJar.matchesBrowserAuthentication(records, url, manager.getCookie(url).orEmpty())
+            }
+        }
     }
 
     suspend fun finishLogin(draft: LoginDraft): String = onMain {
@@ -630,8 +716,11 @@ class AndroidSignerPool(
         var account = draft.staged.copy(signedIn = true, email = meta.email, authUser = meta.authUser ?: draft.staged.authUser)
         if (!page.alive || loginDrafts[draft.id] !== draft) throw GatewayFailure(503, "登录页面已关闭。")
         browserCookies(draft.staged)?.flush()
-        if (draft.browserLease != null) exportDefaultCookies(account)?.let {
-            account = account.copy(cookieSource = AccountCookieSource.JAR, storedCookies = it)
+        if (draft.browserLease != null) {
+            exportDefaultCookiesForDraft(draft, account)?.let {
+                account = account.copy(cookieSource = AccountCookieSource.JAR, storedCookies = it)
+            }
+            if (!page.alive || loginDrafts[draft.id] !== draft) throw GatewayFailure(503, "登录页面已关闭。")
         }
         loginDrafts.remove(draft.id)
         withContext(NonCancellable) {
@@ -649,12 +738,20 @@ class AndroidSignerPool(
 
     suspend fun cancelLogin(id: String) = onMain {
         val draft = loginDrafts.remove(id) ?: return@onMain
+        draft.activeExport?.cancel()
         closeLogin(draft, GatewayFailure(502, "登录页面已关闭。"))
     }
 
     private suspend fun closeLogin(draft: LoginDraft, reason: Exception) = withContext(NonCancellable) {
         try {
-            draft.page.destroy(reason)
+            try {
+                draft.page.destroy(reason)
+            } finally {
+                draft.activeExport?.let { exportJob ->
+                    exportJob.cancelAndJoin()
+                    if (draft.activeExport === exportJob) draft.activeExport = null
+                }
+            }
             if (draft.staged.cookieSource == AccountCookieSource.PROFILE &&
                 state.account(draft.staged.id)?.profileId != draft.staged.profileId) retireProfile(draft.staged.profileName)
         } finally {
@@ -1606,6 +1703,7 @@ class AndroidSignerPool(
                 destroy(reason, rendererGone = true)
                 loginDrafts.values.firstOrNull { it.page === this@SignerPage }?.let { draft ->
                     loginDrafts.remove(draft.id)
+                    draft.activeExport?.cancel()
                     scope.launch(Dispatchers.Main) { closeLogin(draft, reason) }
                 }
                 if (!login && !standaloneDisplay) {

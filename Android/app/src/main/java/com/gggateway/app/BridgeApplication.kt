@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.core.content.ContextCompat
 import com.gggateway.gateway.Account
+import com.gggateway.gateway.CloudflareTunnelClient
 import com.gggateway.gateway.DiagnosticRedaction
 import com.gggateway.gateway.GatewayConfig
 import com.gggateway.gateway.GatewayFailure
@@ -113,6 +114,14 @@ class BridgeRuntime(val context: Context) {
     )
     val gateway = LocalGateway(state, client, invocations, logs, captures, RequestPower(context),
         elapsedTime = SystemClock::elapsedRealtime)
+    val tunnel = CloudflareTunnelClient(
+        localPortProvider = { gateway.boundPort },
+        apiKeyProvider = { state.snapshot.config.apiKey },
+        tunnelOriginToken = gateway.tunnelOriginToken,
+        logs = logs,
+        clientArch = "android_${android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "arm64" }}",
+    )
+    val tunnelStatus = tunnel.status
     val serviceStartedAt = gateway.runningSince
 
     private val initialize = scope.async {

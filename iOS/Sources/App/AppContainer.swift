@@ -2,6 +2,27 @@ import Combine
 import Foundation
 import UIKit
 
+private final class TunnelRuntimeSnapshot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var port: UInt16?
+    private var apiKey: String = ""
+
+    func update(port: UInt16?, apiKey: String) {
+        lock.withLock {
+            self.port = port
+            self.apiKey = apiKey
+        }
+    }
+
+    func currentPort() -> UInt16? {
+        lock.withLock { port }
+    }
+
+    func currentAPIKey() -> String {
+        lock.withLock { apiKey }
+    }
+}
+
 @MainActor
 final class AppContainer: ObservableObject {
     @Published var config: ProxyConfig {
@@ -12,8 +33,11 @@ final class AppContainer: ObservableObject {
             server.updateConfig(config, restartIfRunning: true)
             updateLogStoragePolicies(config)
             keepAlive.sync(mode: config.keepAliveMode, enabled: config.keepAliveEnabled && (server.isRunning || server.isStarting))
+            syncTunnelRuntime()
         }
     }
+
+    @Published private(set) var cloudflareTunnelToken: String = ""
 
     let store = SessionStore.shared
     let quotaStore = ModelQuotaStore()
@@ -24,7 +48,12 @@ final class AppContainer: ObservableObject {
     let pool: WebViewSignerPool
     let upstream: MakerSuiteClient
     let server: LocalHTTPServer
+    let tunnel: CloudflareTunnelClient
     let keepAlive: BackgroundKeepAlive
+
+    private let tunnelSnapshot = TunnelRuntimeSnapshot()
+    private var activeTunnelToken: String?
+    private var activeTunnelConnections: Int = 0
 
     enum LocationKeepAliveAction {
         case selectMode
@@ -51,10 +80,19 @@ final class AppContainer: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     init() {
-        let initialConfig = SessionStore.shared.loadOrCreateConfig()
+        var initialConfig = SessionStore.shared.loadOrCreateConfig()
+        let savedTunnelToken = SessionStore.shared.loadCloudflareTunnelToken()
+        let cleanedTunnelToken = CloudflareTunnelToken.extractRawToken(from: savedTunnelToken) ?? ""
+        let hasValidTunnelToken = !cleanedTunnelToken.isEmpty && (try? CloudflareTunnelToken.parse(cleanedTunnelToken)) != nil
+        let hasValidAPIKey = !LocalAPIKey.normalized(initialConfig.localAPIKey).isEmpty
+        if initialConfig.cloudflareTunnelEnabled && (!hasValidTunnelToken || !hasValidAPIKey) {
+            initialConfig.cloudflareTunnelEnabled = false
+            SessionStore.shared.saveConfig(initialConfig)
+        }
         let backgroundKeepAlive = BackgroundKeepAlive()
 
         self.config = initialConfig
+        self.cloudflareTunnelToken = cleanedTunnelToken
         let signerPool = WebViewSignerPool(config: initialConfig)
         let upstreamClient = MakerSuiteClient(pool: signerPool, config: initialConfig)
         let recordDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -67,11 +105,19 @@ final class AppContainer: ObservableObject {
             retentionDays: initialConfig.invocationRetentionDays
         )
         let httpServer = LocalHTTPServer(config: initialConfig, pool: signerPool, upstream: upstreamClient, invocations: invocations)
+        let snapshot = self.tunnelSnapshot
+        snapshot.update(port: nil, apiKey: LocalAPIKey.normalized(initialConfig.localAPIKey))
+        let tunnelClient = CloudflareTunnelClient(
+            localPortProvider: { snapshot.currentPort() },
+            apiKeyProvider: { snapshot.currentAPIKey() },
+            tunnelOriginToken: httpServer.tunnelOriginToken
+        )
 
         self.invocations = invocations
         self.pool = signerPool
         self.upstream = upstreamClient
         self.server = httpServer
+        self.tunnel = tunnelClient
         self.keepAlive = backgroundKeepAlive
 
         updateLogStoragePolicies(initialConfig)
@@ -90,6 +136,12 @@ final class AppContainer: ObservableObject {
             .sink { [weak self] serviceActive in
                 guard let self else { return }
                 self.keepAlive.sync(mode: self.config.keepAliveMode, enabled: serviceActive && self.config.keepAliveEnabled)
+            }
+            .store(in: &cancellables)
+        Publishers.CombineLatest(httpServer.$isRunning, httpServer.$boundPort)
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+            .sink { [weak self] running, port in
+                self?.syncTunnelRuntime(serverRunning: running, boundPort: port)
             }
             .store(in: &cancellables)
         httpServer.$isRunning.removeDuplicates().dropFirst().sink { [weak self] _ in
@@ -200,10 +252,106 @@ final class AppContainer: ObservableObject {
 
     func toggleService() {
         if server.isRunning || server.isStarting {
+            activeTunnelToken = nil
+            Task { await tunnel.stop() }
             server.stop()
             return
         }
         server.start()
+    }
+
+    enum TunnelTokenStorageError: LocalizedError {
+        case saveFailed
+        case clearFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .saveFailed: return "无法保存 Tunnel Token，请检查系统钥匙串或设备存储空间。"
+            case .clearFailed: return "无法清除 Tunnel Token，请重试。"
+            }
+        }
+    }
+
+    var hasValidCloudflareTunnelToken: Bool {
+        !cloudflareTunnelToken.isEmpty && (try? CloudflareTunnelToken.parse(cloudflareTunnelToken)) != nil
+    }
+
+    func saveCloudflareTunnelToken(_ rawInput: String, enableTunnelIfValid: Bool = false) throws {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            guard store.saveCloudflareTunnelToken("") else {
+                throw TunnelTokenStorageError.clearFailed
+            }
+            cloudflareTunnelToken = ""
+            if config.cloudflareTunnelEnabled {
+                config.cloudflareTunnelEnabled = false
+            } else {
+                syncTunnelRuntime()
+            }
+            return
+        }
+        let parsed = try CloudflareTunnelToken.parse(trimmed)
+        guard store.saveCloudflareTunnelToken(parsed.rawToken) else {
+            throw TunnelTokenStorageError.saveFailed
+        }
+        cloudflareTunnelToken = parsed.rawToken
+        if enableTunnelIfValid {
+            var updated = config
+            if LocalAPIKey.normalized(updated.localAPIKey).isEmpty {
+                updated.localAPIKey = LocalAPIKey.generate()
+            }
+            updated.cloudflareTunnelEnabled = true
+            config = updated
+        } else {
+            syncTunnelRuntime()
+        }
+    }
+
+    func retryCloudflareTunnel() {
+        guard server.isRunning, config.cloudflareTunnelEnabled, hasValidCloudflareTunnelToken else { return }
+        let apiKey = LocalAPIKey.normalized(config.localAPIKey)
+        guard !apiKey.isEmpty else { return }
+        let desiredConnections = min(
+            ProxyConfig.cloudflareTunnelConnectionsRange.upperBound,
+            max(ProxyConfig.cloudflareTunnelConnectionsRange.lowerBound, config.cloudflareTunnelConnections)
+        )
+        tunnelSnapshot.update(port: server.boundPort, apiKey: apiKey)
+        activeTunnelToken = cloudflareTunnelToken
+        activeTunnelConnections = desiredConnections
+        do {
+            try tunnel.start(rawToken: cloudflareTunnelToken, connectionCount: desiredConnections)
+        } catch {
+            logger.warn("Tunnel", "重启 Cloudflare 隧道失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func syncTunnelRuntime(serverRunning: Bool? = nil, boundPort: UInt16? = nil) {
+        let isRunning = serverRunning ?? server.isRunning
+        let port = boundPort ?? server.boundPort
+        let apiKey = LocalAPIKey.normalized(config.localAPIKey)
+        tunnelSnapshot.update(port: isRunning ? port : nil, apiKey: apiKey)
+
+        let desiredToken: String? = (isRunning && config.cloudflareTunnelEnabled && !apiKey.isEmpty && hasValidCloudflareTunnelToken)
+            ? cloudflareTunnelToken
+            : nil
+        let desiredConnections = desiredToken == nil
+            ? 0
+            : min(
+                ProxyConfig.cloudflareTunnelConnectionsRange.upperBound,
+                max(ProxyConfig.cloudflareTunnelConnectionsRange.lowerBound, config.cloudflareTunnelConnections)
+            )
+        guard desiredToken != activeTunnelToken || desiredConnections != activeTunnelConnections else { return }
+        activeTunnelToken = desiredToken
+        activeTunnelConnections = desiredConnections
+        if let token = desiredToken {
+            do {
+                try tunnel.start(rawToken: token, connectionCount: desiredConnections)
+            } catch {
+                logger.warn("Tunnel", "启动 Cloudflare 隧道失败：\(error.localizedDescription)")
+            }
+        } else {
+            Task { await tunnel.stop() }
+        }
     }
 
     func handleDidBecomeActive() {

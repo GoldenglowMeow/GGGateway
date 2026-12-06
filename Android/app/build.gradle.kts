@@ -20,8 +20,8 @@ android {
         applicationId = "com.gggateway.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.1.6"
+        versionCode = 8
+        versionName = "0.2.0"
         resValue("string", "gg_release_repository", releaseRepository.get())
     }
 
@@ -61,7 +61,13 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging.dex.useLegacyPackaging = true
-    packaging.resources.excludes += setOf("META-INF/INDEX.LIST", "META-INF/DEPENDENCIES", "META-INF/AL2.0", "META-INF/LGPL2.1")
+    packaging.resources.excludes += setOf(
+        "META-INF/INDEX.LIST",
+        "META-INF/DEPENDENCIES",
+        "META-INF/AL2.0",
+        "META-INF/LGPL2.1",
+        "META-INF/io.netty.versions.properties",
+    )
 }
 
 kotlin {

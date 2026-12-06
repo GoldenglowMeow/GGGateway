@@ -590,8 +590,7 @@ struct LogsView: View {
     private func rawCaptureRow(_ item: RawCaptureSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
-                GatewayTag(title: "\(item.httpStatus)", color: item.httpStatus == 200 ? AppTheme.success : AppTheme.danger)
-                    .fixedSize()
+                CaptureStatusTagView(code: item.httpStatus)
                 Text(item.model.isEmpty ? item.clientPath : item.model)
                     .font(.system(.footnote, design: .monospaced).weight(.semibold))
                     .foregroundStyle(AppTheme.textPrimary)
@@ -661,6 +660,26 @@ private struct RawCaptureDetailSheet: View {
     }
 }
 
+private struct CaptureStatusTagView: View {
+    let code: Int
+    var showsProtocol: Bool = false
+
+    var body: some View {
+        let color: Color = switch code {
+        case 200..<400: AppTheme.success
+        case 429: AppTheme.warning
+        case 0, 499: AppTheme.textSecondary
+        default: AppTheme.danger
+        }
+        let label: String = switch code {
+        case 499: "取消"
+        case 0: "—"
+        default: showsProtocol ? "HTTP \(code)" : "\(code)"
+        }
+        StatusCodeTag(title: label, color: color, fixedThreeDigitSize: !showsProtocol)
+    }
+}
+
 struct RawCaptureDetailView: View {
     let summary: RawCaptureSummary
     var linksToInvocation = true
@@ -701,7 +720,7 @@ struct RawCaptureDetailView: View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
                 HStack {
-                    GatewayTag(title: "HTTP \(summary.httpStatus)", color: summary.httpStatus < 400 ? AppTheme.success : AppTheme.danger)
+                    CaptureStatusTagView(code: summary.httpStatus, showsProtocol: true)
                     Text(summary.protocolKind)
                     Spacer()
                     Text(GatewayTime.latency(summary.durationMs))

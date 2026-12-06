@@ -919,13 +919,13 @@ class WaaNetworkClient(
         val scoped = client.newBuilder().callTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
         val call = scoped.newCall(request)
         val response = suspendCancellableCoroutine<Response> { continuation ->
-            continuation.invokeOnCancellation { call.cancel() }
+            continuation.invokeOnCancellation { cancelCallOffMain(call) }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     continuation.resumeWithException(e)
                 }
                 override fun onResponse(call: Call, response: Response) {
-                    continuation.resume(response) { _, value, _ -> value.close() }
+                    continuation.resume(response) { _, value, _ -> closeResponseOffMain(value) }
                 }
             })
         }

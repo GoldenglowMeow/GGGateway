@@ -119,6 +119,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.gggateway.gateway.Account
 import com.gggateway.gateway.AccountTier
 import com.gggateway.gateway.Catalog
+import com.gggateway.gateway.CloudflareTunnelPhase
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.GatewayPreferences
 import com.gggateway.gateway.InvocationRecord
@@ -174,6 +175,7 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
     val startedAt by runtime.serviceStartedAt.collectAsStateWithLifecycle()
     val startupFailure by runtime.startupFailure.collectAsStateWithLifecycle()
     val storageFailure by runtime.storageFailure.collectAsStateWithLifecycle()
+    val tunnelStatus by runtime.tunnelStatus.collectAsStateWithLifecycle()
     val needsRecovery by runtime.settingsRecoveryRequired.collectAsStateWithLifecycle()
     val webViewIssue by runtime.webViewSupportIssue.collectAsStateWithLifecycle()
     val key = LocalApiKey.normalize(preferences.config.apiKey).takeIf { !needsRecovery && LocalApiKey.valid(it) }
@@ -298,6 +300,41 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
                                     copyText(context, "局域网地址", lanUrl)
                                     toast("已复制局域网地址")
                                 }) { Icon(BridgeIcons.Copy, "复制局域网地址") }
+                            }
+                        }
+                    }
+                    if (preferences.config.cloudflareTunnelEnabled) {
+                        HorizontalDivider()
+                        val publicUrl = tunnelStatus.hostnames.firstOrNull()
+                            ?.takeIf { running && tunnelStatus.phase == CloudflareTunnelPhase.CONNECTED }
+                            ?.let { "https://$it" }
+                        val tunnelLabel = when {
+                            !running -> "服务启动后自动连接"
+                            publicUrl != null -> publicUrl
+                            tunnelStatus.phase == CloudflareTunnelPhase.CONNECTED ->
+                                "已连接（未配置域名）"
+                            tunnelStatus.phase == CloudflareTunnelPhase.FAILED ->
+                                "连接失败"
+                            else -> "${tunnelStatus.phase.label}…"
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("公网地址", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                tunnelLabel,
+                                modifier = Modifier.weight(1f),
+                                fontFamily = if (publicUrl != null) FontFamily.Monospace else null,
+                                color = if (running && tunnelStatus.phase == CloudflareTunnelPhase.FAILED) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                overflow = TextOverflow.MiddleEllipsis,
+                            )
+                            if (publicUrl != null) {
+                                IconButton(onClick = {
+                                    copyText(context, "公网地址", publicUrl)
+                                    toast("已复制公网地址")
+                                }) { Icon(BridgeIcons.Copy, "复制公网地址") }
                             }
                         }
                     }
@@ -667,7 +704,7 @@ private fun DashboardAccountRow(account: Account, position: Int, status: Account
 }
 
 @Composable
-private fun rememberLanAddress(enabled: Boolean, phase: GatewayPhase): String? {
+internal fun rememberLanAddress(enabled: Boolean, phase: GatewayPhase): String? {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val address by produceState<String?>(null, enabled, phase, owner, context) {

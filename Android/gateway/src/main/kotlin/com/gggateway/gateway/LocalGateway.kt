@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 
 package com.gggateway.gateway
 
@@ -41,6 +41,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -76,6 +78,8 @@ class LocalGateway(
     val captures: RawTrafficStore,
     private val streamPower: StreamPower = StreamPower { AutoCloseable {} },
     private val elapsedTime: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val sseKeepaliveIntervalMs: Long = 25_000L,
+    private val ssePreHeaderKeepaliveMs: Long = 100_000L,
 ) {
     private val lifecycle = Mutex()
     private val listeners = mutableListOf<EmbeddedServer<GatewayCioEngine, CIOApplicationEngine.Configuration>>()
@@ -87,7 +91,13 @@ class LocalGateway(
     @Volatile private var generation = 0L
     @Volatile var boundPort: Int? = null
         private set
+    val tunnelOriginToken: String = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it) }
     private val signatures = ThoughtSignatures()
+
+    companion object {
+        const val TUNNEL_ORIGIN_HEADER = "X-GG-Tunnel-Origin"
+    }
 
     suspend fun start() {
         val session = lifecycle.withLock {
@@ -145,14 +155,14 @@ class LocalGateway(
         startedAt.value = null
         boundPort = null
         val pending = synchronized(requests) { requests.toList().also { requests.clear() } }
-        pending.forEach { it.cancel() }
-        try {
-            withContext(Dispatchers.IO) {
+        withContext(cleanupDispatcher) {
+            pending.forEach { it.cancel() }
+            try {
                 listeners.forEach { runCatching { it.stop(0, 1000) } }
                 listeners.clear()
+            } finally {
+                upstream.stop()
             }
-        } finally {
-            upstream.stop()
         }
         if (active) logs.log("HTTP", "本地服务已停止")
     }
@@ -232,7 +242,7 @@ class LocalGateway(
             }
             val query = call.request.queryParameters.entries().mapNotNull { (key, values) -> values.firstOrNull()?.let { key to it } }.toMap()
             if (!validKey(call, query["key"], config.apiKey)) {
-                throw GatewayFailure(401, "Invalid local API key")
+                throw GatewayFailure(401, "Invalid API key")
             }
             if (status.value != GatewayPhase.RUNNING) throw GatewayFailure(503, "本地服务正在启动，正在加载模型目录。")
             val catalog = upstream.catalog()
@@ -304,7 +314,9 @@ class LocalGateway(
         try {
             try {
                 if (capturesOn) {
-                    val headers = call.request.headers.entries().joinToString("\n") { (key, fields) -> "$key: ${fields.joinToString(", ")}" }
+                    val headers = call.request.headers.entries()
+                        .filterNot { (key, _) -> key.equals(TUNNEL_ORIGIN_HEADER, ignoreCase = true) }
+                        .joinToString("\n") { (key, fields) -> "$key: ${fields.joinToString(", ")}" }
                     capture = RequestCapture(DiagnosticRedaction.sanitize(headers))
                 }
                 val request = readRequest(call, contentLength, trace.record.id.takeIf { capturesOn })
@@ -427,10 +439,31 @@ class LocalGateway(
                     }
                 }
                 try {
-                    // Only a frame the client can use should commit the successful response.
-                    val first = messages.receiveCatching().getOrNull()
+                    val config = state.snapshot.config
+                    val fromTunnel = isFromLocalTunnel(call)
+                    val preHeaderKeepaliveMs =
+                        if (delivery == Delivery.SSE && fromTunnel && config.tunnelPreHeaderKeepalive && ssePreHeaderKeepaliveMs > 0L) {
+                            ssePreHeaderKeepaliveMs
+                        } else 0L
+
+                    // Wait up to preHeaderKeepaliveMs before committing 200 (tunnel SSE only) so normal upstream errors keep their real HTTP status code.
+                    var committedEarly = false
+                    val first: Message? = if (preHeaderKeepaliveMs > 0L) {
+                        val initial = select<kotlinx.coroutines.channels.ChannelResult<Message>?> {
+                            messages.onReceiveCatching { it }
+                            onTimeout(preHeaderKeepaliveMs) { null }
+                        }
+                        if (initial == null) {
+                            committedEarly = true
+                            null
+                        } else {
+                            initial.getOrNull()
+                        }
+                    } else {
+                        messages.receiveCatching().getOrNull()
+                    }
                     first?.failure?.let { throw it }
-                    val immediateFinish = if (first == null) {
+                    val immediateFinish = if (!committedEarly && first == null) {
                         disarmDisconnect()
                         ensureLive(id)
                         buildList { conversion.finish(::add) }.ifEmpty { throw GatewayFailure(502, "上游响应为空。") }
@@ -474,9 +507,33 @@ class LocalGateway(
                                     }
                                 }
                             }
-                            if (first != null) {
-                                first.event?.let { writeStreamEvent(it) }
-                                for (message in messages) {
+                            if (committedEarly) {
+                                ensureLive(id)
+                                writeFrame(": keepalive\n\n")
+                            }
+                            if (first != null || committedEarly) {
+                                first?.event?.let { writeStreamEvent(it) }
+                                while (true) {
+                                    // Pre-header keepalive pulses ONLY until the first real event arrives (`!any`);
+                                    // once real output starts, mid-stream heartbeats are governed strictly by `config.sseKeepalive`.
+                                    val waitKeepaliveMs =
+                                        if (delivery == Delivery.SSE && sseKeepaliveIntervalMs > 0L &&
+                                            (config.sseKeepalive || (committedEarly && !any))
+                                        ) sseKeepaliveIntervalMs else 0L
+                                    val received = if (waitKeepaliveMs > 0L) {
+                                        select<kotlinx.coroutines.channels.ChannelResult<Message>?> {
+                                            messages.onReceiveCatching { it }
+                                            onTimeout(waitKeepaliveMs) { null }
+                                        }
+                                    } else {
+                                        messages.receiveCatching()
+                                    }
+                                    if (received == null) {
+                                        ensureLive(id)
+                                        writeFrame(": keepalive\n\n")
+                                        continue
+                                    }
+                                    val message = received.getOrNull() ?: break
                                     message.failure?.let { failure = it }
                                     message.event?.let { writeStreamEvent(it) }
                                 }
@@ -486,8 +543,13 @@ class LocalGateway(
                             val error = failure
                             if (error != null) {
                                 write(OutputEvent(clientError(protocol, error)))
-                            } else if (first != null) {
+                            } else if (first != null || committedEarly) {
                                 conversion.finish { writeStreamEvent(it) }
+                                if (committedEarly && !any) {
+                                    val emptyError = GatewayFailure(502, "上游响应为空。")
+                                    failure = emptyError
+                                    write(OutputEvent(clientError(protocol, emptyError)))
+                                }
                             } else {
                                 for (event in immediateFinish) writeStreamEvent(event)
                             }
@@ -592,6 +654,8 @@ class LocalGateway(
 
     private class RequestBody : ByteArrayOutputStream() {
         fun open() = ByteArrayInputStream(buf, 0, count)
+        fun exceedsNestingDepth(maxDepth: Int = MAX_JSON_NESTING_DEPTH): Boolean =
+            exceedsJsonNestingDepth(buf, count, maxDepth)
     }
 
     private suspend fun readRequest(call: ApplicationCall, length: Long?, captureId: String?): JsonObject {
@@ -603,8 +667,12 @@ class LocalGateway(
                 logs.log("Capture", "原始请求保存失败（${error.javaClass.simpleName}）", LogLevel.WARN)
             }
         }
+        if (body.exceedsNestingDepth()) {
+            throw GatewayFailure(400, "JSON nesting depth exceeds limit")
+        }
         return try {
-            body.open().use { gatewayJson.decodeFromStream<JsonObject>(it) }
+            val decoded = body.open().use { gatewayJson.decodeFromStream<JsonObject>(it) }
+            sanitizeJsonLoneSurrogates(decoded) as JsonObject
         } catch (_: IllegalArgumentException) {
             throw GatewayFailure(400, "Request body must be a JSON object")
         }
@@ -646,6 +714,17 @@ class LocalGateway(
         }
         val candidates = bearer + headers.getAll("x-api-key").orEmpty() + headers.getAll("x-goog-api-key").orEmpty()
         return candidates.any { LocalApiKey.matches(expected, it) } || LocalApiKey.matches(expected, queryKey)
+    }
+
+    private fun isFromLocalTunnel(call: ApplicationCall): Boolean {
+        val remoteIp = call.request.local.remoteAddress.trim()
+        val isLoopback = remoteIp == "127.0.0.1" || parseIPv6Address(remoteIp)?.isLoopbackAddress == true
+        if (!isLoopback) return false
+        val provided = call.request.headers[TUNNEL_ORIGIN_HEADER]?.trim() ?: return false
+        return java.security.MessageDigest.isEqual(
+            tunnelOriginToken.toByteArray(Charsets.UTF_8),
+            provided.toByteArray(Charsets.UTF_8),
+        )
     }
 
     private fun diagnosticField(value: String, limit: Int): String = DiagnosticRedaction.sanitize(value.takeUtf16Safe(limit * 2))

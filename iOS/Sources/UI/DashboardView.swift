@@ -4,6 +4,7 @@ import UIKit
 struct DashboardView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var server: LocalHTTPServer
+    @EnvironmentObject private var tunnel: CloudflareTunnelClient
     @EnvironmentObject private var pool: WebViewSignerPool
     @EnvironmentObject private var keepAlive: BackgroundKeepAlive
     @EnvironmentObject private var invocations: InvocationStore
@@ -365,6 +366,41 @@ struct DashboardView: View {
                         .truncationMode(.middle)
                     if let lanURL {
                         Button("复制局域网地址", systemImage: "doc.on.doc") { copy(lanURL, message: "已复制局域网地址") }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                    }
+                }
+            }
+
+            if container.config.cloudflareTunnelEnabled {
+                Divider()
+                let publicHost = tunnel.status.phase == .connected ? tunnel.status.hostnames.first : nil
+                let publicURL = publicHost.map { "https://\($0)" }
+                let fallbackText: String = {
+                    if !running { return "服务启动后自动连接" }
+                    switch tunnel.status.phase {
+                    case .connected:
+                        return "已连接（未配置域名）"
+                    case .failed:
+                        return "连接失败"
+                    default:
+                        return "\(tunnel.status.phase.label)…"
+                    }
+                }()
+                HStack(spacing: 6) {
+                    Text("公网地址").font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    Text(publicURL ?? fallbackText)
+                        .font(publicURL == nil ? .caption : .system(.caption, design: .monospaced))
+                        .foregroundStyle(
+                            tunnel.status.phase == .failed && running
+                                ? AppTheme.danger
+                                : (publicURL == nil ? AppTheme.textMuted : AppTheme.textSecondary)
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let publicURL {
+                        Button("复制公网地址", systemImage: "doc.on.doc") { copy(publicURL, message: "已复制公网地址") }
                             .labelStyle(.iconOnly)
                             .buttonStyle(.borderless)
                     }

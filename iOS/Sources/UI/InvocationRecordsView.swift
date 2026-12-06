@@ -863,14 +863,18 @@ struct InvocationStatusTag: View {
     let record: RequestRecord
 
     var body: some View {
-        let label = record.httpStatus.map { String($0) } ?? (record.stream ? record.delivery.shortLabel : "进行中")
+        let isCancelled = record.status == .cancelled || record.httpStatus == 499
+        let label = isCancelled
+            ? "取消"
+            : (record.httpStatus.map { String($0) } ?? (record.stream ? record.delivery.shortLabel : "进行中"))
         let color: Color = switch record.status {
         case .active: AppTheme.accent
         case .success: record.matchesSafetyBlock ? AppTheme.warning : AppTheme.success
         case .error: record.httpStatus == 429 ? AppTheme.warning : AppTheme.danger
         case .cancelled: AppTheme.textSecondary
         }
-        GatewayTag(title: label, color: color)
+        let fixedBox = isCancelled || record.httpStatus != nil || label.count <= 2
+        StatusCodeTag(title: label, color: color, fixedThreeDigitSize: fixedBox)
     }
 }
 

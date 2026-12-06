@@ -3,6 +3,7 @@ package com.gggateway.gateway
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
@@ -10,6 +11,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
@@ -34,6 +36,7 @@ import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlin.coroutines.resumeWithException
 import kotlin.math.ceil
 
@@ -44,20 +47,29 @@ class PlaygroundClient(
     private val captures: RawTrafficStore,
     private val rpcBase: String = Playground.RPC,
     private val onRegionPaused: (suspend (String) -> Unit)? = null,
+    private val socketFactory: SocketFactory? = null,
 ) {
     private val connectionPool = ConnectionPool()
-    private val http = OkHttpClient.Builder().connectionPool(connectionPool).cookieJar(CookieJar.NO_COOKIES)
+    internal val http = OkHttpClient.Builder().connectionPool(connectionPool).cookieJar(CookieJar.NO_COOKIES)
+        .apply { socketFactory?.let(::socketFactory) }
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(1_800, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS).writeTimeout(300, TimeUnit.SECONDS).readTimeout(1_800, TimeUnit.SECONDS)
         .callTimeout(1_800, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS)
         .eventListener(object : EventListener() {
             override fun connectionReleased(call: Call, connection: Connection) {
-                if (!enabled || state.snapshot.regionPause != null) connectionPool.evictAll()
+                if (!enabled || state.snapshot.regionPause != null || active[call]?.transportFailed == true) {
+                    connectionPool.evictAll()
+                }
             }
         }).build()
-    private val metadataClient = http.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
+    internal val metadataClient = http.newBuilder()
+        .writeTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .build()
     private class ActiveCall(val accountId: String) {
         @Volatile var accountCancelled = false
+        @Volatile var transportFailed = false
     }
 
     private class AccountUnavailable : Exception()
@@ -67,24 +79,30 @@ class PlaygroundClient(
         private set
 
     fun enable() { enabled = true }
-    fun stop() {
+    suspend fun stop() {
         enabled = false
-        active.keys.forEach(Call::cancel)
-        http.connectionPool.evictAll()
+        withContext(NonCancellable + cleanupDispatcher) {
+            active.keys.forEach { runCatching { it.cancel() } }
+            http.connectionPool.evictAll()
+        }
     }
 
-    fun cancelAllForRegion() {
-        active.keys.forEach(Call::cancel)
-        http.connectionPool.evictAll()
+    suspend fun cancelAllForRegion() {
+        withContext(NonCancellable + cleanupDispatcher) {
+            active.keys.forEach { runCatching { it.cancel() } }
+            http.connectionPool.evictAll()
+        }
     }
 
     fun cancelAccount(account: String) {
+        val toCancel = ArrayList<Call>()
         active.forEach { (call, request) ->
             if (request.accountId == account) {
                 request.accountCancelled = true
-                call.cancel()
+                toCancel.add(call)
             }
         }
+        cancelCallsOffMain(toCancel)
     }
 
     internal fun catalog(): Catalog = Catalog.merge(
@@ -354,6 +372,9 @@ class PlaygroundClient(
                         break
                     }
                     val failure = error as? GatewayFailure ?: classifyUpstreamTransportFailure(error, hadOutput = roundProduced)
+                    if (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.REGION) {
+                        pauseForRegion()
+                    }
                     last = failure
                     logs.log("Upstream", "[${account.label}] HTTP ${failure.status} ${failure.message}", LogLevel.WARN)
                     val isTransient404 = failure is UpstreamFailure && failure.status == 404 && failure.kind == UpstreamFailureKind.HIGH_DEMAND
@@ -451,17 +472,23 @@ class PlaygroundClient(
         }
     }
 
+    private suspend fun pauseForRegion(excludingCall: Call? = null): Nothing {
+        val message = Playground.REGION_PAUSE_NOTICE
+        state.update { it.copy(regionPause = message) }
+        withContext(NonCancellable + cleanupDispatcher) {
+            active.keys.filterNot { it == excludingCall }.forEach { runCatching { it.cancel() } }
+            http.connectionPool.evictAll()
+        }
+        onRegionPaused?.invoke(message)
+        logs.log("Upstream", message, LogLevel.ERROR)
+        throw RegionPaused(message)
+    }
+
     private suspend fun requireSuccess(call: Call, response: Response, body: String) {
         if (response.isSuccessful) return
         val failure = UpstreamFailure(response.code, body)
         if (failure.kind == UpstreamFailureKind.REGION) {
-            val message = Playground.REGION_PAUSE_NOTICE
-            state.update { it.copy(regionPause = message) }
-            active.keys.filterNot { it == call }.forEach(Call::cancel)
-            http.connectionPool.evictAll()
-            onRegionPaused?.invoke(message)
-            logs.log("Upstream", message, LogLevel.ERROR)
-            throw RegionPaused(message)
+            pauseForRegion(excludingCall = call)
         }
         throw failure
     }
@@ -484,7 +511,7 @@ class PlaygroundClient(
 
     private suspend fun <T> exchange(account: Account, session: SessionMaterial, endpoint: String, wire: String,
         client: OkHttpClient, canUse: () -> Boolean = { true }, allowDisabled: Boolean = false,
-        requireEnabled: Boolean = true, process: suspend (Call, Response) -> T): T = coroutineScope {
+        requireEnabled: Boolean = true, process: suspend (Call, Response) -> T): T = withContext(Dispatchers.IO) {
         ensureEnabled(requireEnabled)
         val latestAccount = currentAccount(account, allowDisabled) ?: throw AccountUnavailable()
         if (!canUse()) throw AccountUnavailable()
@@ -497,36 +524,48 @@ class PlaygroundClient(
         val call = client.newCall(request)
         val activeCall = ActiveCall(account.id)
         active[call] = activeCall
-        val watcher = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
+        val watcher = launch(cleanupDispatcher, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                cancelCallOffMain(call)
+            }
+        }
         try {
             ensureCallActive(call, account, allowDisabled, requireEnabled)
             if (!canUse()) throw AccountUnavailable()
             val response = await(call)
-            withContext(Dispatchers.IO) {
-                response.use {
-                    ensureCallActive(call, account, allowDisabled, requireEnabled)
-                    process(call, it).also { ensureCallActive(call, account, allowDisabled, requireEnabled) }
-                }
+            response.use {
+                ensureCallActive(call, account, allowDisabled, requireEnabled)
+                process(call, it).also { ensureCallActive(call, account, allowDisabled, requireEnabled) }
             }
         } catch (error: Exception) {
             if (error !is CancellationException && activeCall.accountCancelled) throw AccountUnavailable()
+            if (error !is CancellationException && currentCoroutineContext().isActive &&
+                error !is ClientDisconnected && error !is AccountUnavailable &&
+                error !is GatewayFailure && error !is RegionPaused
+            ) {
+                activeCall.transportFailed = true
+            }
             throw error
         } finally {
-            call.cancel()
-            watcher.cancel()
-            active.remove(call)
-            if (!enabled || state.snapshot.regionPause != null) {
-                http.connectionPool.evictAll()
+            withContext(NonCancellable + cleanupDispatcher) {
+                runCatching { call.cancel() }
+                watcher.cancel()
+                active.remove(call)
+                if (activeCall.transportFailed || !enabled || state.snapshot.regionPause != null) {
+                    connectionPool.evictAll()
+                }
             }
         }
     }
 
     private suspend fun await(call: Call): Response = suspendCancellableCoroutine { continuation ->
-        continuation.invokeOnCancellation { call.cancel() }
+        continuation.invokeOnCancellation { cancelCallOffMain(call) }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) { continuation.resumeWithException(e) }
             override fun onResponse(call: Call, response: Response) {
-                continuation.resume(response) { _, value, _ -> value.close() }
+                continuation.resume(response) { _, value, _ -> closeResponseOffMain(value) }
             }
         })
     }

@@ -21,8 +21,8 @@ settings:
     CODE_SIGN_IDENTITY: ""
     DEVELOPMENT_TEAM: ""
     GENERATE_INFOPLIST_FILE: "NO"
-    MARKETING_VERSION: "0.1.4"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "6"
     GG_RELEASE_REPOSITORY: "GoldenglowMeow/GGGateway"
     DEVELOPMENT_LANGUAGE: zh_CN
     ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -33,12 +33,40 @@ settings:
     Release:
       PRODUCT_BUNDLE_IDENTIFIER: com.gggateway.app
       APP_DISPLAY_NAME: GG Gateway
+      SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+      SWIFT_COMPILATION_MODE: wholemodule
+      DEAD_CODE_STRIPPING: "YES"
+      DEPLOYMENT_POSTPROCESSING: "YES"
+      STRIP_INSTALLED_PRODUCT: "YES"
+      STRIP_STYLE: all
+      STRIP_SWIFT_SYMBOLS: "YES"
+      COPY_PHASE_STRIP: "YES"
+
+packages:
+  swift-nio:
+    url: https://github.com/apple/swift-nio.git
+    from: 2.105.3
+  swift-nio-http2:
+    url: https://github.com/apple/swift-nio-http2.git
+    from: 1.46.1
+  swift-nio-transport-services:
+    url: https://github.com/apple/swift-nio-transport-services.git
+    from: 1.28.0
 
 targets:
   GGGateway:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
+    dependencies:
+      - package: swift-nio
+        product: NIOCore
+      - package: swift-nio-http2
+        product: NIOHTTP2
+      - package: swift-nio-http2
+        product: NIOHPACK
+      - package: swift-nio-transport-services
+        product: NIOTransportServices
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets

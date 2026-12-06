@@ -93,8 +93,9 @@ struct InvocationHistoryFilter: Equatable, Hashable, Sendable {
         }
         guard scopeMatched else { return false }
 
+        let statusLabel = record.status == .cancelled || record.httpStatus == 499 ? "取消" : ""
         return text.isEmpty || [record.model, record.upstreamModel, record.accountLabel, record.id, record.errorMessage ?? "",
-                               record.errorStatus ?? "", record.httpStatus.map(String.init) ?? ""]
+                               record.errorStatus ?? "", record.httpStatus.map(String.init) ?? "", statusLabel]
             .contains { $0.localizedCaseInsensitiveContains(text) }
     }
 

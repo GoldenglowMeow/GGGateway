@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 
 final class MakerSuiteClient: @unchecked Sendable {
     enum UpstreamError: LocalizedError {
@@ -56,6 +57,43 @@ final class MakerSuiteClient: @unchecked Sendable {
             let nsError = error as NSError
             let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let isFakeIP = detail.range(of: #"\b198\.1[89]\.\d{1,3}\.\d{1,3}\b"#, options: .regularExpression) != nil
+
+            if let h2Error = error as? HTTP2UpstreamError {
+                switch h2Error {
+                case .connectTimeout(let host):
+                    return .transportError(status: 504, message: "连接上游超时（\(host)）")
+                case .requestTimeout(let seconds):
+                    return .transportError(status: 504, message: "上游等待响应超时（超过 \(seconds) 秒）")
+                case .streamReset, .pingTimeout, .connectionClosed, .responseHeadersMissing:
+                    return .transportError(
+                        status: 502,
+                        message: hadOutput ? "上游或代理在生成中途断开连接（\(detail)）" : "上游或代理连接中断（\(detail)）"
+                    )
+                case .invalidURL, .nonHTTP2Negotiated:
+                    return .transportError(status: 502, message: "上游连接失败：\(detail)")
+                }
+            }
+            if let nwError = error as? NWError {
+                switch nwError {
+                case .tls:
+                    return .transportError(status: 502, message: "上游 TLS 安全连接失败，请检查代理节点或系统时间（\(detail)）")
+                case .dns:
+                    return .transportError(status: 502, message: "无法解析上游域名，请检查网络连接或代理配置（\(detail)）")
+                case .posix(let code):
+                    if code == .ECONNABORTED || code == .ENETUNREACH || code == .EHOSTUNREACH {
+                        return .transportError(status: 502, message: "本机网络中断，常见于切后台、切网或代理重启（\(detail)）")
+                    }
+                    if code == .ETIMEDOUT {
+                        return .transportError(status: 504, message: "上游连接或等待响应超时（\(detail)）")
+                    }
+                    return .transportError(
+                        status: 502,
+                        message: hadOutput ? "上游或代理在生成中途断开连接（\(detail)）" : "上游或代理连接中断（\(detail)）"
+                    )
+                default:
+                    return .transportError(status: 502, message: "上游连接失败：\(detail)")
+                }
+            }
 
             if nsError.domain == NSURLErrorDomain {
                 switch URLError.Code(rawValue: nsError.code) {
@@ -166,6 +204,7 @@ final class MakerSuiteClient: @unchecked Sendable {
     private let callsLock = NSLock()
     private var config: ProxyConfig
     private var activeCalls: [UUID: ActiveCallHandle] = [:]
+    private let h2Transport = HTTP2UpstreamTransport()
     @MainActor private var accountSessions: [UUID: AccountURLSessionEntry] = [:]
 
     @MainActor
@@ -542,6 +581,7 @@ final class MakerSuiteClient: @unchecked Sendable {
             while true {
                 let rebootstrapThisAttempt = forceRebootstrap
                 forceRebootstrap = false
+                var capturedUpstreamBytes = false
 
                 do {
                     if !(index == 0 && attempt == 0 && !rebootstrapThisAttempt && firstAccountPrechecked) {
@@ -570,6 +610,7 @@ final class MakerSuiteClient: @unchecked Sendable {
                         capture: capture,
                         trace: trace,
                         hasYieldedAnyChunk: &hasYieldedAnyChunk,
+                        capturedUpstreamBytes: &capturedUpstreamBytes,
                         continuation: continuation
                     )
                     if let token = try round.nextToken() {
@@ -606,7 +647,9 @@ final class MakerSuiteClient: @unchecked Sendable {
                     if case .httpError(let response)? = reportedError as? UpstreamError {
                         failure = response
                         logger.warn("Upstream", "[\(requestID)] 第 \(attempt) 次尝试收到 HTTP \(response.statusCode)，账号[\(account.label)]，原因 \(response.kind)")
-                        capture?.appendUpstreamData(Data(response.rawBody.utf8))
+                        if !capturedUpstreamBytes {
+                            capture?.appendUpstreamData(Data(response.rawBody.utf8))
+                        }
 
                         if response.kind == .dailyQuota {
                             let relevant = response.matchingDailyQuotas(for: spec.upstreamModel)
@@ -708,6 +751,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         capture: UpstreamCaptureCollector?,
         trace: InvocationTrace,
         hasYieldedAnyChunk: inout Bool,
+        capturedUpstreamBytes: inout Bool,
         continuation: AsyncThrowingStream<GeminiDecodedChunk, Error>.Continuation
     ) async throws -> MakerSuiteOutputContinuation.Round {
         let accountID = account.id
@@ -799,8 +843,14 @@ final class MakerSuiteClient: @unchecked Sendable {
 
         for try await dataChunk in byteStream {
             try Task.checkCancellation()
+            capturedUpstreamBytes = true
             capture?.appendUpstreamData(dataChunk)
-            let decodedChunks = try decoder.feed(dataChunk)
+            let decodedChunks: [GeminiDecodedChunk]
+            do {
+                decodedChunks = try decoder.feed(dataChunk)
+            } catch WireStreamDecoder.DecodeError.upstreamStatus(let failure) {
+                throw UpstreamError.httpError(failure)
+            }
             for decoded in decodedChunks {
                 guard let chunk = try round.process(decoded) else { continue }
                 trace.observe(chunk)
@@ -824,9 +874,16 @@ final class MakerSuiteClient: @unchecked Sendable {
                 }
                 continuation.yield(chunk)
             }
+            if let trailingFailure = decoder.takePendingUpstreamStatus() {
+                throw UpstreamError.httpError(trailingFailure)
+            }
         }
         try Task.checkCancellation()
-        try decoder.finish()
+        do {
+            try decoder.finish()
+        } catch WireStreamDecoder.DecodeError.upstreamStatus(let failure) {
+            throw UpstreamError.httpError(failure)
+        }
         if let finish = round.finalChunk() {
             trace.observe(finish)
             hasYieldedAnyChunk = true
@@ -991,6 +1048,7 @@ final class MakerSuiteClient: @unchecked Sendable {
 
     @MainActor
     private func invalidateAccountSession(for accountID: UUID?, cancelInFlight: Bool) {
+        h2Transport.invalidate(accountID: accountID, cancelInFlight: cancelInFlight)
         if let accountID {
             guard let removed = accountSessions.removeValue(forKey: accountID) else { return }
             if cancelInFlight {
@@ -1021,7 +1079,18 @@ final class MakerSuiteClient: @unchecked Sendable {
     ) throws -> AsyncThrowingStream<Data, Error> {
         try checkAccountAvailability(accountID, revision: revision, model: model)
         let entry = accountSession(for: accountID, revision: revision)
-        return entry.multiplexer.openStream(request, on: entry.session, onResponseHeaders: onResponseHeaders)
+        let session = entry.session
+        let multiplexer = entry.multiplexer
+        if let h2Stream = h2Transport.openStreamIfEligible(
+            request,
+            for: accountID,
+            revision: revision,
+            onResponseHeaders: onResponseHeaders,
+            fallback: { multiplexer.openStream(request, on: session, onResponseHeaders: onResponseHeaders) }
+        ) {
+            return h2Stream
+        }
+        return multiplexer.openStream(request, on: session, onResponseHeaders: onResponseHeaders)
     }
 }
 
@@ -1036,9 +1105,11 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
 
     private struct TaskState {
         let mode: TaskMode
+        let endpointName: String
         var statusCode = 200
         var response: HTTPURLResponse?
         var buffer = Data()
+        var metricsSummary: String?
     }
 
     private let lock = NSLock()
@@ -1049,11 +1120,15 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
         on session: URLSession,
         onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void
     ) -> AsyncThrowingStream<Data, Error> {
-        AsyncThrowingStream { continuation in
+        let endpoint = request.url?.lastPathComponent ?? "RPC"
+        return AsyncThrowingStream { continuation in
             let task = session.dataTask(with: request)
             let taskID = task.taskIdentifier
             lock.lock()
-            tasks[taskID] = TaskState(mode: .stream(continuation: continuation, onResponseHeaders: onResponseHeaders))
+            tasks[taskID] = TaskState(
+                mode: .stream(continuation: continuation, onResponseHeaders: onResponseHeaders),
+                endpointName: endpoint
+            )
             lock.unlock()
             continuation.onTermination = { [weak self] _ in
                 self?.cancelStreamTask(taskID)
@@ -1064,12 +1139,13 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
     }
 
     func performOneShot(_ request: URLRequest, on session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        let endpoint = request.url?.lastPathComponent ?? "RPC"
         let task = session.dataTask(with: request)
         let taskID = task.taskIdentifier
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                tasks[taskID] = TaskState(mode: .oneShot(continuation: continuation))
+                tasks[taskID] = TaskState(mode: .oneShot(continuation: continuation), endpointName: endpoint)
                 lock.unlock()
                 if Task.isCancelled {
                     task.cancel()
@@ -1139,6 +1215,16 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
         streamYield?.yield(data)
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let summary = Self.formatMetricsSummary(metrics)
+        lock.lock()
+        if var state = tasks[task.taskIdentifier] {
+            state.metricsSummary = summary
+            tasks[task.taskIdentifier] = state
+        }
+        lock.unlock()
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         guard let state = tasks.removeValue(forKey: task.taskIdentifier) else {
@@ -1146,6 +1232,10 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
             return
         }
         lock.unlock()
+
+        if let error {
+            Self.logTransportFailure(error, endpoint: state.endpointName, metricsSummary: state.metricsSummary)
+        }
 
         switch state.mode {
         case .stream(let continuation, _):
@@ -1171,5 +1261,52 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
             }
             continuation.resume(returning: (state.buffer, http))
         }
+    }
+
+    private static func formatMetricsSummary(_ metrics: URLSessionTaskMetrics) -> String {
+        guard let tx = metrics.transactionMetrics.last else {
+            return "txCount=0 taskMs=\(Int(metrics.taskInterval.duration * 1000))"
+        }
+        let proto = tx.networkProtocolName ?? "unknown"
+        let reused = tx.isReusedConnection
+        let proxy = tx.isProxyConnection
+        let cellular = tx.isCellular
+        let taskMs = Int(max(0, metrics.taskInterval.duration) * 1000)
+        var parts = [
+            "proto=\(proto)",
+            "reused=\(reused)",
+            "proxy=\(proxy)",
+            "cellular=\(cellular)",
+            "taskMs=\(taskMs)"
+        ]
+        if let reqEnd = tx.requestEndDate {
+            let waitEnd = tx.responseStartDate ?? metrics.taskInterval.end
+            let waitMs = Int(max(0, waitEnd.timeIntervalSince(reqEnd)) * 1000)
+            parts.append("waitMs=\(waitMs)")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func logTransportFailure(_ error: Error, endpoint: String, metricsSummary: String?) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain, nsError.code == URLError.cancelled.rawValue {
+            return
+        }
+        var parts = [
+            "endpoint=\(endpoint)",
+            "domain=\(nsError.domain)",
+            "code=\(nsError.code)"
+        ]
+        if let cfDomain = nsError.userInfo["_kCFStreamErrorDomainKey"],
+           let cfCode = nsError.userInfo["_kCFStreamErrorCodeKey"] {
+            parts.append("cf=\(cfDomain):\(cfCode)")
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            parts.append("underlying=\(underlying.domain):\(underlying.code)")
+        }
+        if let metricsSummary {
+            parts.append(metricsSummary)
+        }
+        DiagnosticLogger.shared.warn("UpstreamNet", "上游传输中断 \(parts.joined(separator: " "))")
     }
 }

@@ -101,7 +101,7 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
         }
 
         private suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation { cancel() }
+            continuation.invokeOnCancellation { cancelCallOffMain(this) }
             enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (!continuation.isCancelled) continuation.resumeWithException(e)
@@ -111,7 +111,7 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
                     if (continuation.isCancelled) {
                         response.close()
                     } else {
-                        continuation.resume(response)
+                        continuation.resume(response) { _, value, _ -> closeResponseOffMain(value) }
                     }
                 }
             })

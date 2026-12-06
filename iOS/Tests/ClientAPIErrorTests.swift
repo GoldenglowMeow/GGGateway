@@ -12,10 +12,10 @@ final class ClientAPIErrorTests: XCTestCase {
             XCTAssertEqual(ClientAPIError.inferredProtocolKind(path: path), expected)
         }
 
-        let gemini = ClientAPIError.response(kind: .gemini, status: 401, message: "Invalid local API key")
+        let gemini = ClientAPIError.response(kind: .gemini, status: 401, message: "Invalid API key")
         XCTAssertEqual(gemini["error"]?["code"], .int(401))
         XCTAssertEqual(gemini["error"]?["status"], .string("UNAUTHENTICATED"))
-        let openAI = ClientAPIError.response(kind: .openAI, status: 401, message: "Invalid local API key")
+        let openAI = ClientAPIError.response(kind: .openAI, status: 401, message: "Invalid API key")
         XCTAssertEqual(openAI["error"]?["type"], .string("authentication_error"))
         XCTAssertEqual(openAI["error"]?["code"], .null)
     }

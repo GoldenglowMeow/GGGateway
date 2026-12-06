@@ -16,6 +16,7 @@ final class SessionStore: @unchecked Sendable {
     private let roundRobinDefaultsKey = "com.gggateway.app.roundRobinCursor"
     private let keychainService = "com.gggateway.app.session"
     private let poolAccountKey = "primary-pool-v2"
+    private let tunnelTokenAccountKey = "cloudflare-tunnel-token-v1"
 
     private let poolQueue = DispatchQueue(label: "com.gggateway.app.account-store", qos: .userInitiated)
     private var poolReadFailed = false
@@ -174,6 +175,70 @@ final class SessionStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - Cloudflare Tunnel Token Persistence (Keychain + Protected Fallback)
+
+    private var protectedTunnelTokenURL: URL? {
+        storageDirectory?.appendingPathComponent("Tunnel", isDirectory: true)
+            .appendingPathComponent("token.dat")
+    }
+
+    func loadCloudflareTunnelToken() -> String {
+        poolQueue.sync {
+            if let fallbackURL = protectedTunnelTokenURL,
+               let data = try? readFallback(at: fallbackURL),
+               let text = String(data: data, encoding: .utf8) {
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let data = try? readKeychain(account: tunnelTokenAccountKey),
+               let text = String(data: data, encoding: .utf8) {
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return ""
+        }
+    }
+
+    @discardableResult
+    func saveCloudflareTunnelToken(_ rawToken: String) -> Bool {
+        let cleaned = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return poolQueue.sync {
+            if cleaned.isEmpty {
+                let kcStatus = deleteKeychain(account: tunnelTokenAccountKey)
+                let kcCleared = kcStatus == errSecSuccess || kcStatus == errSecItemNotFound
+                let fallbackCleared = removeFallback(at: protectedTunnelTokenURL)
+                if !kcCleared || !fallbackCleared {
+                    DiagnosticLogger.shared.warn("Tunnel", "清除 Cloudflare Tunnel Token 失败（OSStatus \(kcStatus)）。")
+                    return false
+                }
+                return true
+            }
+            let data = Data(cleaned.utf8)
+            let hasFallback = protectedTunnelTokenURL.map {
+                FileManager.default.fileExists(atPath: $0.path)
+            } ?? false
+            if hasFallback, let url = protectedTunnelTokenURL {
+                guard (try? writeProtectedFile(data, to: url)) != nil else { return false }
+            }
+            let status = writeKeychain(data, account: tunnelTokenAccountKey)
+            if status == errSecSuccess {
+                // Both Keychain (and any pre-existing fallback updated above) now hold the new token,
+                // so startup will read the saved token even if removing the fallback file fails.
+                if !removeFallback(at: protectedTunnelTokenURL) {
+                    DiagnosticLogger.shared.warn("Tunnel", "已保存 Cloudflare Tunnel Token，但移除旧回退文件失败。")
+                }
+                return true
+            }
+            if let url = protectedTunnelTokenURL, (try? writeProtectedFile(data, to: url)) != nil {
+                let delStatus = deleteKeychain(account: tunnelTokenAccountKey)
+                if delStatus != errSecSuccess && delStatus != errSecItemNotFound {
+                    DiagnosticLogger.shared.warn("Tunnel", "清理旧 Keychain Tunnel Token 失败（OSStatus \(delStatus)）。")
+                }
+                return true
+            }
+            DiagnosticLogger.shared.warn("Tunnel", "保存 Cloudflare Tunnel Token 失败（OSStatus \(status)）。")
+            return false
+        }
+    }
+
     // MARK: - Keychain + Fallback
 
     private var storageDirectory: URL? {
@@ -219,9 +284,18 @@ final class SessionStore: @unchecked Sendable {
         try url.setResourceValues(values)
     }
 
-    private func removeFallback(at url: URL?) {
-        guard let url else { return }
-        try? FileManager.default.removeItem(at: url)
+    @discardableResult
+    private func removeFallback(at url: URL?) -> Bool {
+        guard let url else { return true }
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func readKeychain(account: String) throws -> Data? {
@@ -260,12 +334,13 @@ final class SessionStore: @unchecked Sendable {
         return status
     }
 
-    private func deleteKeychain(account: String) {
+    @discardableResult
+    private func deleteKeychain(account: String) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
+        return SecItemDelete(query as CFDictionary)
     }
 }

@@ -125,6 +125,11 @@ data class GatewayConfig(
     val ipv6Loopback: Boolean = true,
     val allowLan: Boolean = false,
     val compatibleRoutes: Boolean = true,
+    val sseKeepalive: Boolean = true,
+    val tunnelPreHeaderKeepalive: Boolean = true,
+    val cloudflareTunnelEnabled: Boolean = false,
+    val cloudflareTunnelToken: String = "",
+    val cloudflareTunnelConnections: Int = 1,
     val apiKey: String = LocalApiKey.generate(),
     val routing: RoutingStrategy = RoutingStrategy.STICKY,
     val autoRetry: Boolean = false,
@@ -151,8 +156,14 @@ data class GatewayConfig(
     }
 
     fun normalized(): GatewayConfig {
-        val key = LocalApiKey.normalize(apiKey)
-        return copy(port = port.takeIf { it in PORT_RANGE } ?: DEFAULT_PORT, apiKey = key.takeIf(LocalApiKey::valid) ?: LocalApiKey.generate(),
+        val key = LocalApiKey.normalize(apiKey).takeIf(LocalApiKey::valid) ?: LocalApiKey.generate()
+        val rawTunnel = cloudflareTunnelToken.trim()
+        val cleanedTunnel = if (rawTunnel.isEmpty()) "" else (CloudflareTunnelToken.extractRawToken(rawTunnel) ?: rawTunnel)
+        val validTunnel = cleanedTunnel.isNotEmpty() && runCatching { CloudflareTunnelToken.parse(cleanedTunnel) }.isSuccess
+        return copy(port = port.takeIf { it in PORT_RANGE } ?: DEFAULT_PORT, apiKey = key,
+            cloudflareTunnelEnabled = cloudflareTunnelEnabled && validTunnel && LocalApiKey.valid(key),
+            cloudflareTunnelToken = cleanedTunnel,
+            cloudflareTunnelConnections = cloudflareTunnelConnections.coerceIn(1, 4),
             retryCount = retryCount.coerceIn(1, 5), retryIntervalMs = retryIntervalMs.coerceIn(0, 60_000),
             activeWebViews = activeWebViews.coerceIn(1, 4), invocationDays = invocationDays.coerceIn(1, 365),
             invocationLimitMB = invocationLimitMB.coerceIn(1, 1024),

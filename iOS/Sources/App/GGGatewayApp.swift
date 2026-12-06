@@ -29,6 +29,7 @@ private struct ApplicationRoot: View {
             .environmentObject(container.quotaStore)
             .environmentObject(container.updateChecker)
             .environmentObject(container.server)
+            .environmentObject(container.tunnel)
             .environmentObject(container.pool)
             .environmentObject(container.keepAlive)
             .environmentObject(container.logger)

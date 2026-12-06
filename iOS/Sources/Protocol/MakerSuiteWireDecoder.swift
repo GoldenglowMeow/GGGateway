@@ -56,6 +56,16 @@ struct GeminiPartDecoded: Equatable, Sendable {
     var executableCode: (language: String, code: String)?
     var codeExecutionResult: (outcome: String, output: String)?
 
+    var isTextOnly: Bool {
+        text != nil
+            && inlineData == nil
+            && fileData == nil
+            && functionCall == nil
+            && functionResponse == nil
+            && executableCode == nil
+            && codeExecutionResult == nil
+    }
+
     static func == (lhs: GeminiPartDecoded, rhs: GeminiPartDecoded) -> Bool {
         lhs.text == rhs.text &&
         lhs.thought == rhs.thought &&
@@ -190,14 +200,18 @@ final class WireStreamDecoder {
     enum DecodeError: LocalizedError {
         case bufferOverflow
         case malformedStream(String)
+        case upstreamStatus(MakerSuiteHTTPError)
 
         var errorDescription: String? {
             switch self {
             case .bufferOverflow: return "Upstream wire buffer exceeded maximum allowed size"
             case .malformedStream(let msg): return "Malformed MakerSuite wire stream: \(msg)"
+            case .upstreamStatus(let failure): return failure.message
             }
         }
     }
+
+    private static let nullTail: [UInt8] = Array("ull".utf8)
 
     private let maxBufferedBytes = 16 * 1024 * 1024
     private var buffer = Data()
@@ -210,12 +224,28 @@ final class WireStreamDecoder {
     private var opened = false
     private var closed = false
     private var chunkCount = 0
+    private var topLevelElements = 0
+    private var batchHasFrames = false
+    private var nullTailIndex = 0
+    private var capturingStatus = false
+    private var statusTargetDepth = 0
+    private var statusBytes = Data()
+    private var pendingUpstreamStatus: MakerSuiteHTTPError?
     private var frames = [Frame(), Frame()]
     private var activeGenerationID: Int?
     private var sawFinishReason = false
     private var sawPromptBlock = false
 
+    func takePendingUpstreamStatus() -> MakerSuiteHTTPError? {
+        let status = pendingUpstreamStatus
+        pendingUpstreamStatus = nil
+        return status
+    }
+
     func feed(_ fragment: Data) throws -> [GeminiDecodedChunk] {
+        if let pending = takePendingUpstreamStatus() {
+            throw DecodeError.upstreamStatus(pending)
+        }
         guard fragment.count <= maxBufferedBytes - buffer.count else {
             throw DecodeError.bufferOverflow
         }
@@ -242,6 +272,80 @@ final class WireStreamDecoder {
             let i = scanned
             let ch = buffer[buffer.startIndex + i]
             scanned += 1
+
+            if capturingStatus {
+                guard statusBytes.count < maxBufferedBytes else {
+                    throw DecodeError.bufferOverflow
+                }
+                statusBytes.append(ch)
+                consumed = i + 1
+                if escape {
+                    escape = false
+                    continue
+                }
+                if ch == UInt8(ascii: "\\") && inString {
+                    escape = true
+                    continue
+                }
+                if ch == UInt8(ascii: "\"") {
+                    inString.toggle()
+                    continue
+                }
+                if inString {
+                    continue
+                }
+                if ch == UInt8(ascii: "[") || ch == UInt8(ascii: "{") {
+                    depth += 1
+                } else if ch == UInt8(ascii: "]") || ch == UInt8(ascii: "}") {
+                    depth -= 1
+                    if depth == statusTargetDepth {
+                        capturingStatus = false
+                        let parsed: JSONValue
+                        do {
+                            parsed = try JSONValue.parse(statusBytes)
+                        } catch {
+                            throw DecodeError.malformedStream("invalid rpc status trailer")
+                        }
+                        guard case .array(let items) = parsed, let code = items.first?.intValue else {
+                            throw DecodeError.malformedStream("invalid rpc status trailer")
+                        }
+                        let rawStatus = String(data: statusBytes, encoding: .utf8) ?? ""
+                        statusBytes.removeAll(keepingCapacity: false)
+                        if code != 0 {
+                            let failure = MakerSuiteHTTPError.fromRPCStatus(code: code, rawBody: rawStatus)
+                            if chunks.isEmpty {
+                                throw DecodeError.upstreamStatus(failure)
+                            }
+                            // Deliver already-decoded chunks from this batch first so framing boundaries
+                            // never drop output or falsely classify mid-stream errors as pre-first-chunk.
+                            pendingUpstreamStatus = failure
+                            break
+                        }
+                        if statusTargetDepth == 0 {
+                            closed = true
+                        } else {
+                            frames[0].needComma = true
+                        }
+                    }
+                }
+                continue
+            }
+
+            if nullTailIndex > 0 {
+                guard ch == Self.nullTail[nullTailIndex - 1] else {
+                    throw DecodeError.malformedStream("wire batch or chunk is not an array")
+                }
+                consumed = i + 1
+                if nullTailIndex == Self.nullTail.count {
+                    nullTailIndex = 0
+                    frames[0].needComma = true
+                    frames[0].afterComma = false
+                    topLevelElements += 1
+                } else {
+                    nullTailIndex += 1
+                }
+                continue
+            }
 
             if start < 0 {
                 if ch == 0x20 || ch == 0x09 || ch == 0x0d || ch == 0x0a {
@@ -283,14 +387,49 @@ final class WireStreamDecoder {
                     continue
                 }
 
+                let isStatusLeadByte = (ch >= UInt8(ascii: "0") && ch <= UInt8(ascii: "9")) || ch == UInt8(ascii: "-")
+                if depth == 1 && topLevelElements == 0 && !frames[0].afterComma && ch == UInt8(ascii: ",") {
+                    // Sparse JSPB error envelope: [,[code,"message",...]]
+                    topLevelElements = 1
+                    frames[0].afterComma = true
+                    consumed = i + 1
+                    continue
+                }
+                if depth == 1 && ch == UInt8(ascii: "n") {
+                    nullTailIndex = 1
+                    consumed = i + 1
+                    continue
+                }
+                if depth == 1 && topLevelElements == 0 && !frames[0].afterComma && isStatusLeadByte {
+                    capturingStatus = true
+                    statusTargetDepth = 0
+                    statusBytes = Data([UInt8(ascii: "["), ch])
+                    inString = false
+                    escape = false
+                    consumed = i + 1
+                    continue
+                }
+                if depth == 2 && !batchHasFrames && !frames[1].afterComma && isStatusLeadByte {
+                    capturingStatus = true
+                    statusTargetDepth = 1
+                    statusBytes = Data([UInt8(ascii: "["), ch])
+                    inString = false
+                    escape = false
+                    consumed = i + 1
+                    continue
+                }
+
                 if ch != UInt8(ascii: "[") {
                     throw DecodeError.malformedStream("wire batch or chunk is not an array")
                 }
                 depth += 1
                 frames[frameIdx].afterComma = false
                 if depth == 3 {
+                    batchHasFrames = true
                     start = i
                 } else {
+                    topLevelElements += 1
+                    batchHasFrames = false
                     frames[1] = Frame()
                     consumed = i + 1
                 }
@@ -349,8 +488,11 @@ final class WireStreamDecoder {
     }
 
     func finish() throws {
+        if let pending = takePendingUpstreamStatus() {
+            throw DecodeError.upstreamStatus(pending)
+        }
         let remainder = buffer.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0d && $0 != 0x0a }
-        if !closed || depth != 0 || inString || chunkCount == 0 || !remainder.isEmpty {
+        if !closed || depth != 0 || inString || capturingStatus || nullTailIndex != 0 || chunkCount == 0 || !remainder.isEmpty {
             throw DecodeError.malformedStream("empty or incomplete wire response")
         }
         guard sawFinishReason || sawPromptBlock else {
@@ -438,61 +580,50 @@ enum MakerSuiteWireDecoder {
     }
 
     static func mergeChunks(_ chunks: [GeminiDecodedChunk], coalesceSignedTail: Bool = false) -> JSONValue {
-        var allParts: [GeminiPartDecoded] = []
-        var finishReason: String?
-        var finishMessage: String?
-        var responseID: String?
-        var usage = GeminiUsageMetadata()
-        var hasUsage = false
-        var feedback: GeminiPromptFeedback?
-        var grounding = GeminiGroundingMetadata()
-        let hasGrounding = chunks.contains { $0.groundingMetadata != nil }
-
+        var merger = MakerSuiteChunkMerger(coalesceSignedTail: coalesceSignedTail)
         for chunk in chunks {
-            if let pf = chunk.promptFeedback { feedback = pf }
-            if chunk.hasCandidate {
-                if hasGrounding {
-                    appendGroundedParts(chunk.parts, to: &allParts, coalesceSignedTail: coalesceSignedTail)
-                } else {
-                    allParts.append(contentsOf: chunk.parts)
-                }
-                if let r = chunk.finishReason, !r.isEmpty { finishReason = r }
-                if let m = chunk.finishMessage, !m.isEmpty { finishMessage = m }
-            }
-            if let metadata = chunk.groundingMetadata { grounding.merge(metadata) }
-            if let u = chunk.usageMetadata {
-                hasUsage = true
-                usage.promptTokenCount = max(usage.promptTokenCount, u.promptTokenCount)
-                usage.candidatesTokenCount = max(usage.candidatesTokenCount, u.candidatesTokenCount)
-                usage.thoughtsTokenCount = max(usage.thoughtsTokenCount, u.thoughtsTokenCount)
-                usage.toolUsePromptTokenCount = max(usage.toolUsePromptTokenCount, u.toolUsePromptTokenCount)
-                usage.cachedContentTokenCount = max(usage.cachedContentTokenCount, u.cachedContentTokenCount)
-                usage.totalTokenCount = max(usage.totalTokenCount, u.totalTokenCount)
-            }
-            if let rid = chunk.responseID, !rid.isEmpty { responseID = rid }
+            merger.append(chunk)
         }
-
-        return GeminiDecodedChunk(
-            parts: allParts, finishReason: finishReason, finishMessage: finishMessage, promptFeedback: feedback,
-            usageMetadata: hasUsage ? usage : nil, responseID: responseID, hasCandidate: true
-        ).toGeminiJSONValue(grounding: grounding.toJSONValue())
+        return merger.buildJSONValue()
     }
 
-    // Search offsets refer to logical text parts. OpenAI can join a signed tail for citation coordinates.
-    static func appendGroundedParts(
+    // Coalesce adjacent text-only parts sharing the same `thought` flag while preserving
+    // non-text parts and thought-signature boundaries (OpenAI may join a signed tail for citation coordinates).
+    static func appendMergedParts(
         _ parts: [GeminiPartDecoded], to output: inout [GeminiPartDecoded], coalesceSignedTail: Bool = false
     ) {
         for part in parts {
-            guard let last = output.last, let text = part.text, last.text != nil, part.thought == last.thought,
-                  last.thoughtSignature?.isEmpty != false,
-                  coalesceSignedTail || part.thoughtSignature?.isEmpty != false else {
+            guard canCoalesce(part, onto: output.last, coalesceSignedTail: coalesceSignedTail),
+                  let text = part.text else {
                 output.append(part)
                 continue
             }
             let index = output.count - 1
             output[index].text?.append(contentsOf: text)
-            output[index].thoughtSignature = part.thoughtSignature
+            if let signature = part.thoughtSignature, !signature.isEmpty {
+                output[index].thoughtSignature = signature
+            }
         }
+    }
+
+    static func appendGroundedParts(
+        _ parts: [GeminiPartDecoded], to output: inout [GeminiPartDecoded], coalesceSignedTail: Bool = false
+    ) {
+        appendMergedParts(parts, to: &output, coalesceSignedTail: coalesceSignedTail)
+    }
+
+    fileprivate static func canCoalesce(
+        _ part: GeminiPartDecoded, onto last: GeminiPartDecoded?, coalesceSignedTail: Bool
+    ) -> Bool {
+        guard let last,
+              part.isTextOnly,
+              last.isTextOnly,
+              part.thought == last.thought,
+              last.thoughtSignature?.isEmpty != false,
+              coalesceSignedTail || part.thoughtSignature?.isEmpty != false else {
+            return false
+        }
+        return true
     }
 
     // MARK: - Helpers
@@ -724,6 +855,226 @@ enum MakerSuiteWireDecoder {
             return true
         default:
             return false
+        }
+    }
+}
+
+struct MakerSuiteChunkMerger: Sendable {
+    let coalesceSignedTail: Bool
+    private let maxBytes: Int?
+    private let maxParts: Int?
+    private var contentBytesUsed = 0
+    private var scalarBytesUsed = 0
+    private(set) var wasTruncated = false
+    private(set) var hasAnyChunk = false
+
+    private var bytesUsed: Int { contentBytesUsed + scalarBytesUsed }
+
+    private var parts: [GeminiPartDecoded] = []
+    private var finishReason: String?
+    private var finishMessage: String?
+    private var responseID: String?
+    private var usage = GeminiUsageMetadata()
+    private var hasUsage = false
+    private var feedback: GeminiPromptFeedback?
+    private var grounding = GeminiGroundingMetadata()
+
+    init(coalesceSignedTail: Bool = false, maxBytes: Int? = nil, maxParts: Int? = nil) {
+        self.coalesceSignedTail = coalesceSignedTail
+        self.maxBytes = maxBytes
+        self.maxParts = maxParts
+    }
+
+    mutating func append(_ chunk: GeminiDecodedChunk) {
+        hasAnyChunk = true
+        if let pf = chunk.promptFeedback {
+            setPromptFeedback(pf)
+        }
+        if chunk.hasCandidate {
+            if !wasTruncated {
+                appendParts(chunk.parts)
+            }
+            if let r = chunk.finishReason, !r.isEmpty {
+                finishReason = boundedScalar(replacing: finishReason, with: r, fieldLimit: 128)
+            }
+            if let m = chunk.finishMessage, !m.isEmpty {
+                finishMessage = boundedScalar(replacing: finishMessage, with: m, fieldLimit: 1_024)
+            }
+        }
+        if let metadata = chunk.groundingMetadata {
+            if let maxBytes {
+                if !wasTruncated {
+                    let cost = metadata.estimatedByteCount
+                    if bytesUsed + cost <= maxBytes {
+                        grounding.merge(metadata)
+                        contentBytesUsed += cost
+                    } else {
+                        wasTruncated = true
+                    }
+                }
+            } else {
+                grounding.merge(metadata)
+            }
+        }
+        if let u = chunk.usageMetadata {
+            hasUsage = true
+            usage.promptTokenCount = max(usage.promptTokenCount, u.promptTokenCount)
+            usage.candidatesTokenCount = max(usage.candidatesTokenCount, u.candidatesTokenCount)
+            usage.thoughtsTokenCount = max(usage.thoughtsTokenCount, u.thoughtsTokenCount)
+            usage.toolUsePromptTokenCount = max(usage.toolUsePromptTokenCount, u.toolUsePromptTokenCount)
+            usage.cachedContentTokenCount = max(usage.cachedContentTokenCount, u.cachedContentTokenCount)
+            usage.totalTokenCount = max(usage.totalTokenCount, u.totalTokenCount)
+        }
+        if let rid = chunk.responseID, !rid.isEmpty {
+            responseID = boundedScalar(replacing: responseID, with: rid, fieldLimit: 256)
+        }
+    }
+
+    private mutating func boundedScalar(replacing current: String?, with incoming: String, fieldLimit: Int) -> String? {
+        guard let maxBytes else {
+            return incoming
+        }
+        let previousCost = current?.utf8.count ?? 0
+        let cap = min(fieldLimit, max(0, maxBytes))
+        let bounded: String
+        if incoming.utf8.count > cap {
+            bounded = CaptureText.decodePrefix(incoming.utf8.prefix(cap))
+            wasTruncated = true
+        } else {
+            bounded = incoming
+        }
+        let newCost = bounded.utf8.count
+        let remainingForThisField = max(0, maxBytes - (bytesUsed - previousCost))
+        if newCost <= remainingForThisField {
+            scalarBytesUsed = scalarBytesUsed - previousCost + newCost
+            return bounded
+        } else if cap > 0 && previousCost == 0 {
+            // Keep a short bounded prefix when content already saturated the budget so finishReason/responseID survive.
+            let emergencyCap = min(cap, 128)
+            let trimmed = incoming.utf8.count > emergencyCap
+                ? CaptureText.decodePrefix(incoming.utf8.prefix(emergencyCap))
+                : bounded
+            if trimmed.utf8.count < incoming.utf8.count { wasTruncated = true }
+            scalarBytesUsed += trimmed.utf8.count
+            return trimmed
+        } else if newCost < previousCost {
+            scalarBytesUsed = scalarBytesUsed - previousCost + newCost
+            return bounded
+        } else {
+            wasTruncated = true
+            return current
+        }
+    }
+
+    private mutating func setPromptFeedback(_ incoming: GeminiPromptFeedback) {
+        guard let maxBytes else {
+            feedback = incoming
+            return
+        }
+        let previousCost = feedback.map { $0.blockReason.utf8.count + $0.blockReasonMessage.utf8.count } ?? 0
+        let reasonCap = min(128, max(0, maxBytes))
+        let messageCap = min(1_024, max(0, maxBytes))
+        var reason = incoming.blockReason
+        var message = incoming.blockReasonMessage
+        if reason.utf8.count > reasonCap {
+            reason = CaptureText.decodePrefix(reason.utf8.prefix(reasonCap))
+            wasTruncated = true
+        }
+        if message.utf8.count > messageCap {
+            message = CaptureText.decodePrefix(message.utf8.prefix(messageCap))
+            wasTruncated = true
+        }
+        let remaining = max(0, maxBytes - (bytesUsed - previousCost))
+        if reason.utf8.count + message.utf8.count > remaining {
+            let allowedMessage = max(0, remaining - reason.utf8.count)
+            if message.utf8.count > allowedMessage {
+                message = CaptureText.decodePrefix(message.utf8.prefix(allowedMessage))
+                wasTruncated = true
+            }
+        }
+        let newCost = reason.utf8.count + message.utf8.count
+        scalarBytesUsed = scalarBytesUsed - previousCost + newCost
+        feedback = GeminiPromptFeedback(blockReason: reason, blockReasonMessage: message)
+    }
+
+    func buildJSONValue() -> JSONValue {
+        GeminiDecodedChunk(
+            parts: parts,
+            finishReason: finishReason,
+            finishMessage: finishMessage,
+            promptFeedback: feedback,
+            usageMetadata: hasUsage ? usage : nil,
+            responseID: responseID,
+            hasCandidate: true
+        ).toGeminiJSONValue(grounding: grounding.toJSONValue())
+    }
+
+    private mutating func appendParts(_ incoming: [GeminiPartDecoded]) {
+        for part in incoming {
+            if MakerSuiteWireDecoder.canCoalesce(part, onto: parts.last, coalesceSignedTail: coalesceSignedTail),
+               let text = part.text {
+                let deltaCost = text.utf8.count + (part.thoughtSignature?.utf8.count ?? 0)
+                if let maxBytes, bytesUsed + deltaCost > maxBytes {
+                    wasTruncated = true
+                    return
+                }
+                let index = parts.count - 1
+                parts[index].text?.append(contentsOf: text)
+                if let signature = part.thoughtSignature, !signature.isEmpty {
+                    parts[index].thoughtSignature = signature
+                }
+                contentBytesUsed += deltaCost
+            } else {
+                let partCost = Self.estimatedByteCost(of: part)
+                if (maxParts != nil && parts.count >= maxParts!) || (maxBytes != nil && bytesUsed + partCost > maxBytes!) {
+                    wasTruncated = true
+                    return
+                }
+                parts.append(part)
+                contentBytesUsed += partCost
+            }
+        }
+    }
+
+    private static func estimatedByteCost(of part: GeminiPartDecoded) -> Int {
+        var cost = 32
+        if let text = part.text { cost += text.utf8.count }
+        if let sig = part.thoughtSignature { cost += sig.utf8.count }
+        if let inline = part.inlineData { cost += inline.mimeType.utf8.count + inline.data.utf8.count }
+        if let file = part.fileData { cost += file.mimeType.utf8.count + file.fileUri.utf8.count }
+        if let fc = part.functionCall {
+            cost += (fc.id?.utf8.count ?? 0) + fc.name.utf8.count + estimatedJSONBytes(fc.args, limit: 1_048_576)
+        }
+        if let fr = part.functionResponse {
+            cost += (fr.id?.utf8.count ?? 0) + fr.name.utf8.count + estimatedJSONBytes(fr.response, limit: 1_048_576)
+        }
+        if let code = part.executableCode { cost += code.language.utf8.count + code.code.utf8.count }
+        if let res = part.codeExecutionResult { cost += res.outcome.utf8.count + res.output.utf8.count }
+        return cost
+    }
+
+    static func estimatedJSONBytes(_ value: JSONValue, limit: Int, depth: Int = 0) -> Int {
+        guard depth < 64 else { return limit }
+        switch value {
+        case .null: return 4
+        case .bool: return 5
+        case .int: return 12
+        case .double: return 16
+        case .string(let s): return s.utf8.count + 2
+        case .array(let items):
+            var total = 2
+            for item in items {
+                total += estimatedJSONBytes(item, limit: limit, depth: depth + 1) + 1
+                if total >= limit { return limit }
+            }
+            return total
+        case .object(let dict):
+            var total = 2
+            for (k, v) in dict {
+                total += k.utf8.count + 4 + estimatedJSONBytes(v, limit: limit, depth: depth + 1)
+                if total >= limit { return limit }
+            }
+            return total
         }
     }
 }

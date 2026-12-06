@@ -148,6 +148,10 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     var bindIPv6Loopback: Bool = true
     var allowLANAccess: Bool = false
     var compatibleRoutes: Bool = true
+    var sseKeepaliveEnabled: Bool = true
+    var tunnelPreHeaderKeepaliveEnabled: Bool = true
+    var cloudflareTunnelEnabled: Bool = false
+    var cloudflareTunnelConnections: Int = 1
     var localAPIKey: String = ""
     var keepAliveEnabled: Bool = true
     var keepAliveMode: KeepAliveMode = .silentAudio
@@ -174,9 +178,11 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     static let autoRetryCountRange = 1...5
     static let autoRetryIntervalMillisecondsRange = 0...60_000
     static let activeWebViewRange = 1...4
+    static let cloudflareTunnelConnectionsRange = 1...4
 
     enum CodingKeys: String, CodingKey {
         case port, bindIPv6Loopback, allowLANAccess, compatibleRoutes, localAPIKey, keepAliveEnabled
+        case sseKeepaliveEnabled, tunnelPreHeaderKeepaliveEnabled, cloudflareTunnelEnabled, cloudflareTunnelConnections
         case keepAliveMode, hasAcceptedLocationKeepAliveDisclosure
         case upstreamProxyHint, rawCaptureEnabled
         case retainInvocationHistory, invocationMaxStorageMB, invocationRetentionDays
@@ -195,6 +201,11 @@ struct ProxyConfig: Codable, Equatable, Sendable {
         bindIPv6Loopback = try c.decodeIfPresent(Bool.self, forKey: .bindIPv6Loopback) ?? true
         allowLANAccess = try c.decodeIfPresent(Bool.self, forKey: .allowLANAccess) ?? false
         compatibleRoutes = try c.decodeIfPresent(Bool.self, forKey: .compatibleRoutes) ?? Self.default.compatibleRoutes
+        sseKeepaliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .sseKeepaliveEnabled) ?? Self.default.sseKeepaliveEnabled
+        tunnelPreHeaderKeepaliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .tunnelPreHeaderKeepaliveEnabled) ?? Self.default.tunnelPreHeaderKeepaliveEnabled
+        cloudflareTunnelEnabled = try c.decodeIfPresent(Bool.self, forKey: .cloudflareTunnelEnabled) ?? Self.default.cloudflareTunnelEnabled
+        let rawConnections = try c.decodeIfPresent(Int.self, forKey: .cloudflareTunnelConnections) ?? Self.default.cloudflareTunnelConnections
+        cloudflareTunnelConnections = min(Self.cloudflareTunnelConnectionsRange.upperBound, max(Self.cloudflareTunnelConnectionsRange.lowerBound, rawConnections))
         localAPIKey = LocalAPIKey.normalized(try c.decodeIfPresent(String.self, forKey: .localAPIKey) ?? "")
         keepAliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? Self.default.keepAliveEnabled
         keepAliveMode = (try? c.decode(String.self, forKey: .keepAliveMode))

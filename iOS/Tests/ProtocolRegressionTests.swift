@@ -243,4 +243,34 @@ final class ProtocolRegressionTests: XCTestCase {
             MakerSuiteWireEncoder.sha256Hex("hello AQID drive-doc-id    done")
         )
     }
+
+    func testJSONValueParseSanitizesLoneSurrogatesWithoutCorruptingValidPairsOrEscapes() throws {
+        let payload = Data(
+            #"{"low":"hi \ude08","high":"hi \ud83d","pair":"hi \ud83d\ude08","doubleHigh":"a \ud83d\ud83d\ude08","reversed":"\ude08\ud83d","escapedBackslash":"\\ude08","escapedPlusLone":"\\\ude08","key\ude08":"ok"}"#.utf8
+        )
+        let parsed = try JSONValue.parse(payload)
+        XCTAssertEqual(parsed["low"]?.stringValue, "hi \u{FFFD}")
+        XCTAssertEqual(parsed["high"]?.stringValue, "hi \u{FFFD}")
+        XCTAssertEqual(parsed["pair"]?.stringValue, "hi 😈")
+        XCTAssertEqual(parsed["doubleHigh"]?.stringValue, "a \u{FFFD}😈")
+        XCTAssertEqual(parsed["reversed"]?.stringValue, "\u{FFFD}\u{FFFD}")
+        XCTAssertEqual(parsed["escapedBackslash"]?.stringValue, #"\ude08"#)
+        XCTAssertEqual(parsed["escapedPlusLone"]?.stringValue, "\\\u{FFFD}")
+        XCTAssertEqual(parsed["key\u{FFFD}"]?.stringValue, "ok")
+
+        // Raw WTF-8 / CESU-8 3-byte surrogate inside JSON string literal.
+        var rawWtf8 = Data(#"{"raw":""#.utf8)
+        rawWtf8.append(contentsOf: [0xED, 0xB8, 0x88]) // U+DE08 in WTF-8
+        rawWtf8.append(Data(#""}"#.utf8))
+        let parsedRaw = try JSONValue.parse(rawWtf8)
+        XCTAssertEqual(parsedRaw["raw"]?.stringValue, "\u{FFFD}")
+
+        // Valid JSON without lone surrogates incurs zero rewrite.
+        let clean = Data(#"{"ok":"hello \ud83d\ude08 \\ude08"}"#.utf8)
+        XCTAssertNil(JSONValue.sanitizingLoneSurrogates(in: clean))
+
+        // Genuinely invalid JSON still throws.
+        XCTAssertThrowsError(try JSONValue.parse(Data(#"{"bad": "\uZZZZ"}"#.utf8)))
+        XCTAssertThrowsError(try JSONValue.parse(Data("{broken".utf8)))
+    }
 }

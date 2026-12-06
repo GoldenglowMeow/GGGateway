@@ -5,13 +5,18 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.net.BindException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -22,9 +27,11 @@ import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -888,6 +895,189 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun upstreamClientConfiguresLongWriteTimeoutAndShortMetadataTimeouts() = runBlocking {
+        fixture(emptyList()) { service ->
+            val upstream = service.gateway.upstream
+            assertEquals(15_000, upstream.http.connectTimeoutMillis)
+            assertEquals(300_000, upstream.http.writeTimeoutMillis)
+            assertEquals(1_800_000, upstream.http.readTimeoutMillis)
+            assertEquals(1_800_000, upstream.http.callTimeoutMillis)
+            assertEquals(30_000, upstream.http.pingIntervalMillis)
+            assertEquals(12_000, upstream.metadataClient.writeTimeoutMillis)
+            assertEquals(12_000, upstream.metadataClient.readTimeoutMillis)
+            assertEquals(12_000, upstream.metadataClient.callTimeoutMillis)
+        }
+    }
+
+    @Test fun upstreamTransportFailureEvictsIdlePooledConnectionsBeforeFailover() = runBlocking {
+        val root = Files.createTempDirectory("android-gateway-pool-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val executor = Executors.newCachedThreadPool()
+        val remote = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        remote.executor = executor
+        val warmArrived = CountDownLatch(2)
+        val mode = AtomicReference("warm")
+        val idleBeforeSecondSign = AtomicInteger(-1)
+        lateinit var upstream: PlaygroundClient
+
+        remote.createContext("/") { exchange ->
+            exchange.requestBody.use { it.readBytes() }
+            val cookie = exchange.requestHeaders.getFirst("Cookie").orEmpty()
+            when {
+                exchange.requestURI.path == "/GetAiStudioBenefitTier" -> {
+                    val bytes = "[1]".toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                exchange.requestURI.path == "/ListModels" -> {
+                    val bytes = wireList(wireList(wire(0 to value("models/gemini-4-neon"), 3 to value("Neon"), 6 to value(65_536),
+                        7 to wireList(value("generateContent")), 64 to wireList(value(1), value(91)), 85 to value(1_048_576)))).toString().toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                mode.get() == "warm" -> {
+                    warmArrived.countDown()
+                    warmArrived.await(5, TimeUnit.SECONDS)
+                    val bytes = batch(frame("warm", 1, Usage(5, 1, 1, 0, 0, 6))).toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                mode.get() == "http400" -> {
+                    val bytes = """{"error":{"message":"bad request"}}""".toByteArray()
+                    exchange.sendResponseHeaders(400, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                mode.get() == "transport-failover" && cookie.contains("first") -> {
+                    // Announce a 100-byte body then close immediately so OkHttp fails with an upstream transport EOF.
+                    exchange.sendResponseHeaders(200, 100L)
+                    exchange.close()
+                }
+                else -> {
+                    val bytes = batch(frame("recovered output", 1, Usage(5, 2, 1, 0, 0, 7))).toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+            }
+        }
+        remote.start()
+
+        val first = Account(id = "acct-first", label = "first", signedIn = true, tier = AccountTier.PRO)
+        val second = Account(id = "acct-second", label = "second", signedIn = true, tier = AccountTier.PRO)
+        val port = ServerSocket(0).use { it.localPort }
+        val config = GatewayConfig(port = port, ipv6Loopback = false, routing = RoutingStrategy.STICKY, autoRetry = false)
+        val state = GatewayState(GatewayPreferences(config, listOf(first, second))) {}
+        val logs = RuntimeLogStore(root.resolve("logs"), { state.snapshot.config }, scope)
+        val captures = RawTrafficStore(root.resolve("captures")) { state.snapshot.config }
+        val invocations = InvocationStore(root.resolve("invocations")) { state.snapshot.config }
+        val signer = object : AccountSigner {
+            override suspend fun material(account: Account) =
+                SessionMaterial("SAPISID=fixture-${account.label}", "", 0, "FixtureBrowser/1.0", "fixture-key")
+            override suspend fun sign(account: Account, digest: String, reload: Boolean, promptSample: String): SignedRequest {
+                if (mode.get() == "transport-failover" && account.id == second.id) {
+                    idleBeforeSecondSign.set(upstream.http.connectionPool.idleConnectionCount())
+                }
+                return SignedRequest("!fixture-proof", material(account))
+            }
+            override suspend fun acceptCookies(account: Account, url: String, headers: List<String>) = Unit
+        }
+        upstream = PlaygroundClient(state, signer, logs, captures, "http://127.0.0.1:${remote.address.port}")
+        val gateway = LocalGateway(state, upstream, invocations, logs, captures)
+        try {
+            gateway.start()
+            upstream.refreshAll()
+            upstream.http.connectionPool.evictAll()
+            val boundPort = assertNotNull(gateway.boundPort)
+            val httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build()
+            fun postChat(): HttpResponse<String> {
+                val req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$boundPort/v1/chat/completions"))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("x-api-key", config.apiKey)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(chat))
+                    .build()
+                return httpClient.send(req, HttpResponse.BodyHandlers.ofString())
+            }
+
+            // Warm two concurrent keep-alive connections into PlaygroundClient's connection pool.
+            val w1 = async(Dispatchers.IO) { postChat() }
+            val w2 = async(Dispatchers.IO) { postChat() }
+            assertEquals(200, w1.await().statusCode())
+            assertEquals(200, w2.await().statusCode())
+            assertEquals(2, upstream.http.connectionPool.idleConnectionCount())
+
+            // Application-level HTTP errors (GatewayFailure) must not evict healthy pooled connections.
+            mode.set("http400")
+            assertEquals(400, postChat().statusCode())
+            assertEquals(2, upstream.http.connectionPool.idleConnectionCount())
+
+            // Transport failures must evict idle pooled connections before failing over to the next account.
+            mode.set("transport-failover")
+            val recovered = postChat()
+            assertEquals(200, recovered.statusCode())
+            assertContains(recovered.body(), "recovered output")
+            assertEquals(0, idleBeforeSecondSign.get())
+            assertEquals(1, upstream.http.connectionPool.idleConnectionCount())
+        } finally {
+            gateway.stop()
+            remote.stop(0)
+            executor.shutdownNow()
+            scope.cancel()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun http200RpcStatusTrailerHighDemandRetriesAndReports503AfterPartialOutput() = runBlocking {
+        val account = Account(label = "primary", signedIn = true, tier = AccountTier.PRO)
+        val attempt = AtomicInteger(0)
+        fixture(
+            accounts = listOf(account),
+            benefitTierReply = { 200 to "[1]" },
+            settings = { it.copy(autoRetry = true, retryCount = 1, retryIntervalMs = 10) },
+            generationReply = {
+                when (attempt.incrementAndGet()) {
+                    1 -> 200 to """[[],[14,"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"]]]]"""
+                    2 -> 200 to batch(frame("retried ok", 1, Usage(5, 2, 7, 0, 0, 7)))
+                    else -> 200 to """[[[[[[[[null,"thinking...",null,null,null,null,null,null,null,null,null,null,1]],"model"]]],null,[10,null,12,null,null,null,null,null,null,2],null,null,null,null,"v1_mid"]],[14,"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"]]]]"""
+                }
+            },
+        ) { service ->
+            val recovered = service.request("/v1/chat/completions", chat)
+            assertEquals(200, recovered.statusCode())
+            assertContains(recovered.body(), "retried ok")
+            assertEquals(2, attempt.get())
+            assertNull(service.state.account(account.id)?.cooldown("gemini-4-neon"))
+
+            val midStream = service.request(
+                "/v1/chat/completions",
+                """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":true}""",
+            )
+            assertEquals(200, midStream.statusCode())
+            assertContains(midStream.body(), "thinking...")
+            assertContains(midStream.body(), "high demand")
+            assertFalse(midStream.body().contains("无效的 MakerSuite 数据流"))
+            assertNull(service.state.account(account.id)?.cooldown("gemini-4-neon"))
+        }
+    }
+
+    @Test fun rejectsExcessivelyNestedArrayRequestWith400AndSanitizesLoneSurrogates() = runBlocking {
+        val account = Account(label = "primary", signedIn = true, tier = AccountTier.PRO)
+        fixture(
+            accounts = listOf(account),
+            benefitTierReply = { 200 to "[1]" },
+            generationReply = { 200 to batch(frame("ok", 1, Usage(5, 2, 7, 0, 0, 7))) },
+        ) { service ->
+            val deepArrayBody = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"extra":""" +
+                "[".repeat(5_000) + "1" + "]".repeat(5_000) + "}"
+            val tooDeep = service.request("/v1/chat/completions", deepArrayBody)
+            assertEquals(400, tooDeep.statusCode())
+            assertContains(tooDeep.body(), "nesting depth")
+
+            val loneSurrogateBody = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi \ude08 ${"[".repeat(500)}"}]}"""
+            val sanitized = service.request("/v1/chat/completions", loneSurrogateBody)
+            assertEquals(200, sanitized.statusCode())
+        }
+    }
+
     private class Fixture(val key: String, val upstreamRequests: AtomicInteger, val invocations: InvocationStore,
         val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState) {
         val port: Int get() = gateway.boundPort ?: state.snapshot.config.port
@@ -954,6 +1144,7 @@ class LocalGatewayTest {
         onAfterFirstGenerationAttempt: (((String, String) -> Unit) -> Unit)? = null,
         onGenerationExchange: ((com.sun.net.httpserver.HttpExchange) -> Boolean)? = null,
         generationReply: ((String) -> Pair<Int, String>)? = null, onGenerationTierHeader: (String?) -> Unit = {},
+        upstreamSocketFactory: SocketFactory? = null,
         test: suspend (Fixture) -> Unit) {
         val root = Files.createTempDirectory("android-gateway-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -1017,7 +1208,14 @@ class LocalGatewayTest {
                 headers.lastOrNull()?.let { setDynamicCookie(account.id, it) }
             }
         }
-        val upstream = PlaygroundClient(state, signer, logs, captures, "http://127.0.0.1:${remote.address.port}")
+        val upstream = PlaygroundClient(
+            state,
+            signer,
+            logs,
+            captures,
+            "http://127.0.0.1:${remote.address.port}",
+            socketFactory = upstreamSocketFactory,
+        )
         val gateway = LocalGateway(state, upstream, invocations, logs, captures, power)
         try {
             for (attempt in 1..5) {
@@ -1036,6 +1234,187 @@ class LocalGatewayTest {
             remote.stop(0)
             scope.cancel()
             root.deleteRecursively()
+        }
+    }
+
+    @Test fun stoppingGatewayAndCancellingCallsFromMainThreadNeverClosesSocketsOnMainThread() = runBlocking {
+        val mainThreadRef = AtomicReference<Thread>()
+        val mainExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "simulated-main").also { mainThreadRef.set(it) }
+        }
+        val simulatedMain = mainExecutor.asCoroutineDispatcher()
+        val closedOffMainCount = AtomicInteger(0)
+        val mainThreadCloseViolation = AtomicReference<Throwable?>(null)
+
+        val guardedFactory = object : SocketFactory() {
+            private fun wrap(): Socket = object : Socket() {
+                override fun close() {
+                    if (Thread.currentThread() === mainThreadRef.get()) {
+                        val violation = AssertionError("Simulated NetworkOnMainThreadException: socket.close() invoked on simulated-main")
+                        mainThreadCloseViolation.compareAndSet(null, violation)
+                        throw violation
+                    }
+                    closedOffMainCount.incrementAndGet()
+                    super.close()
+                }
+            }
+
+            override fun createSocket(): Socket = wrap()
+            override fun createSocket(host: String?, port: Int): Socket =
+                wrap().apply { connect(InetSocketAddress(host, port)) }
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+                wrap().apply { bind(InetSocketAddress(localHost, localPort)); connect(InetSocketAddress(host, port)) }
+            override fun createSocket(host: InetAddress?, port: Int): Socket =
+                wrap().apply { connect(InetSocketAddress(host, port)) }
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                wrap().apply { bind(InetSocketAddress(localAddress, localPort)); connect(InetSocketAddress(address, port)) }
+        }
+
+        try {
+            val account = Account(label = "main-guard", signedIn = true)
+            val blockUpstream = AtomicInteger(0)
+            val upstreamBlocked = CompletableDeferred<Unit>()
+            val releaseBlocked = CountDownLatch(1)
+            fixture(
+                listOf(account),
+                upstreamSocketFactory = guardedFactory,
+                generationReply = {
+                    if (blockUpstream.get() == 1) {
+                        upstreamBlocked.complete(Unit)
+                        releaseBlocked.await(5, TimeUnit.SECONDS)
+                        200 to batch(frame("late", 1))
+                    } else {
+                        200 to batch(frame("ok", 1))
+                    }
+                },
+            ) { service ->
+                // 1. Make one request so OkHttp keeps a live pooled connection to upstream.
+                assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+                assertTrue(service.gateway.upstream.http.connectionPool.connectionCount() >= 1)
+
+                // 2. Calling cancelAllForRegion() from the simulated main thread must close sockets off-main.
+                withContext(simulatedMain) {
+                    service.gateway.upstream.cancelAllForRegion()
+                }
+                assertNull(mainThreadCloseViolation.get())
+                assertTrue(closedOffMainCount.get() >= 1)
+
+                // 3. Calling cancelAccount() from the simulated main thread while a call is in-flight must close sockets off-main.
+                blockUpstream.set(1)
+                val inflight = async(Dispatchers.IO) { service.request("/v1/chat/completions", chat) }
+                try {
+                    withTimeout(5_000) { upstreamBlocked.await() }
+                    withContext(simulatedMain) {
+                        service.gateway.upstream.cancelAccount(account.id)
+                    }
+                } finally {
+                    blockUpstream.set(0)
+                    releaseBlocked.countDown()
+                }
+                runCatching { withTimeout(5_000) { inflight.await() } }
+                assertNull(mainThreadCloseViolation.get())
+
+                // 4. Re-populate the connection pool, then stop the gateway from simulated main thread
+                // (matching GatewayService.shutDown() on Dispatchers.Main.immediate).
+                assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+                assertTrue(service.gateway.upstream.http.connectionPool.connectionCount() >= 1)
+                val closesBeforeStop = closedOffMainCount.get()
+                withContext(simulatedMain) {
+                    service.gateway.stop()
+                }
+                assertNull(mainThreadCloseViolation.get())
+                assertTrue(closedOffMainCount.get() > closesBeforeStop)
+            }
+        } finally {
+            simulatedMain.close()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test fun stoppingGatewaySucceedsPromptlyEvenWhenDefaultIoDispatcherIsFullySaturated() = runBlocking {
+        val ioParallelism = System.getProperty("kotlinx.coroutines.io.parallelism")?.toIntOrNull()
+            ?: maxOf(64, Runtime.getRuntime().availableProcessors())
+        val blockerCount = (ioParallelism - 1).coerceAtLeast(0)
+        val blockersReady = CountDownLatch(blockerCount)
+        val releaseBlockers = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        val firstChunkDelivered = CompletableDeferred<Unit>()
+        val clientExecutor = Executors.newSingleThreadExecutor { Thread(it, "test-sse-client") }
+        val clientDispatcher = clientExecutor.asCoroutineDispatcher()
+        val account = Account(label = "saturated-io", signedIn = true)
+        val streamChat = """{"model":"pg-gemini-4-neon","stream":true,"messages":[{"role":"user","content":"hi"}]}"""
+
+        try {
+            fixture(
+                listOf(account),
+                onGenerationExchange = { exchange ->
+                    exchange.sendResponseHeaders(200, 0)
+                    val out = exchange.responseBody
+                    out.write((")]}'\n[[" + frame("first", null) + ",").toByteArray())
+                    out.flush()
+                    // Hold the HTTP stream open so PlaygroundClient.exchange() stays blocked in source.read()
+                    // occupying 1 slot of Dispatchers.IO.
+                    releaseServer.await(15, TimeUnit.SECONDS)
+                    runCatching { out.close() }
+                    true
+                },
+            ) { service ->
+                val streamJob = async(clientDispatcher) {
+                    runCatching {
+                        val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
+                        val req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${service.port}/v1/chat/completions"))
+                            .header("Content-Type", "application/json")
+                            .header("Authorization", "Bearer ${service.key}")
+                            .POST(HttpRequest.BodyPublishers.ofString(streamChat))
+                            .build()
+                        val resp = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
+                        resp.body().bufferedReader().use { reader ->
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.contains("first")) {
+                                    firstChunkDelivered.complete(Unit)
+                                }
+                            }
+                        }
+                    }
+                }
+                val blockers = mutableListOf<kotlinx.coroutines.Job>()
+                var ioProbeJob: kotlinx.coroutines.Job? = null
+                try {
+                    // Wait until the upstream reader is actively blocked in source.read() on Dispatchers.IO.
+                    withTimeout(5_000) { firstChunkDelivered.await() }
+
+                    // Occupy every remaining slot of plain Dispatchers.IO so Dispatchers.IO is 100% saturated.
+                    repeat(blockerCount) {
+                        blockers += launch(Dispatchers.IO) {
+                            blockersReady.countDown()
+                            releaseBlockers.await(15, TimeUnit.SECONDS)
+                        }
+                    }
+                    assertTrue(blockersReady.await(5, TimeUnit.SECONDS), "Dispatchers.IO blockers failed to start")
+
+                    // Verify plain Dispatchers.IO is genuinely saturated right now.
+                    val ioProbe = CompletableDeferred<Unit>()
+                    ioProbeJob = launch(Dispatchers.IO) { ioProbe.complete(Unit) }
+                    delay(80)
+                    assertFalse(ioProbe.isCompleted, "Plain Dispatchers.IO should be fully saturated before stop()")
+
+                    // Stop the gateway; cleanupDispatcher must bypass saturated Dispatchers.IO,
+                    // cancel/close the upstream socket, and free the blocked reader's Dispatchers.IO slot.
+                    withTimeout(3_000) { service.gateway.stop() }
+                    withTimeout(3_000) { streamJob.await() }
+                    withTimeout(2_000) { ioProbe.await() }
+                } finally {
+                    releaseBlockers.countDown()
+                    releaseServer.countDown()
+                    ioProbeJob?.cancel()
+                    blockers.forEach { it.cancel() }
+                    streamJob.cancel()
+                }
+            }
+        } finally {
+            clientDispatcher.close()
+            clientExecutor.shutdownNow()
         }
     }
 

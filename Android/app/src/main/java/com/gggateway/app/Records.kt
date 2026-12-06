@@ -397,6 +397,7 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
                 (search.isEmpty() || listOf(
                     record.model, record.upstreamModel, record.accountLabel, record.id, record.path,
                     record.error.orEmpty(), record.errorStatus.orEmpty(), record.httpStatus?.toString().orEmpty(),
+                    invocationStatusLabel(record), record.status.label,
                 ).any { it.contains(search, ignoreCase = true) })
         }
     }
@@ -1355,12 +1356,23 @@ private fun InvocationTags(record: InvocationRecord, schedulingOnly: Boolean = f
     }
 }
 
+private fun isCancelledInvocation(record: InvocationRecord): Boolean =
+    record.status == InvocationStatus.CANCELLED || record.httpStatus == 499
+
+private fun invocationStatusLabel(record: InvocationRecord): String =
+    if (isCancelledInvocation(record)) {
+        "取消"
+    } else {
+        record.httpStatus?.toString() ?: if (record.status == InvocationStatus.ACTIVE && record.stream) {
+            deliveryShortLabel(record.delivery)
+        } else record.status.label
+    }
+
 @Composable
 private fun InvocationStatusTag(record: InvocationRecord) {
-    val label = record.httpStatus?.toString() ?: if (record.status == InvocationStatus.ACTIVE && record.stream) {
-        deliveryShortLabel(record.delivery)
-    } else record.status.label
-    Badge(label, invocationColor(record))
+    val label = invocationStatusLabel(record)
+    val fixedBox = isCancelledInvocation(record) || record.httpStatus != null || label.length <= 2
+    StatusCodeBadge(label, invocationColor(record), fixedThreeDigitSize = fixedBox)
 }
 
 @Composable
@@ -1715,11 +1727,13 @@ private fun CaptureStatusTag(code: Int, showsProtocol: Boolean = false) {
         0, 499 -> colors.onSurfaceVariant
         else -> colors.error
     }
-    Badge(when {
+    val label = when {
+        code == 499 -> "取消"
         code == 0 -> "—"
         showsProtocol -> "HTTP $code"
         else -> code.toString()
-    }, tone)
+    }
+    StatusCodeBadge(label, tone, fixedThreeDigitSize = !showsProtocol)
 }
 
 @Composable

@@ -1,6 +1,106 @@
 import Combine
 import Foundation
 import Network
+import Security
+
+enum AsyncChannelReceive<Element: Sendable>: Sendable {
+    case element(Element)
+    case closed
+    case timedOut
+}
+
+/// Single-lock async queue where buffer, close state, and active waiter share one lock,
+/// so concurrent push() and deadline timeout/cancellation can never drop an element.
+final class AsyncBufferedChannel<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer: [Element] = []
+    private var isClosed = false
+    private var nextWaiterID: UInt64 = 0
+    private var waiter: (id: UInt64, continuation: CheckedContinuation<AsyncChannelReceive<Element>, Error>)?
+
+    func push(_ element: Element) {
+        let cont: CheckedContinuation<AsyncChannelReceive<Element>, Error>? = lock.withLock {
+            guard !isClosed else { return nil }
+            if let current = waiter {
+                waiter = nil
+                return current.continuation
+            }
+            buffer.append(element)
+            return nil
+        }
+        cont?.resume(returning: .element(element))
+    }
+
+    func close() {
+        let cont: CheckedContinuation<AsyncChannelReceive<Element>, Error>? = lock.withLock {
+            isClosed = true
+            let current = waiter
+            waiter = nil
+            return current?.continuation
+        }
+        cont?.resume(returning: .closed)
+    }
+
+    private func finishWaiter(id: UInt64, result: Result<AsyncChannelReceive<Element>, Error>) {
+        let cont: CheckedContinuation<AsyncChannelReceive<Element>, Error>? = lock.withLock {
+            guard let current = waiter, current.id == id else { return nil }
+            waiter = nil
+            return current.continuation
+        }
+        cont?.resume(with: result)
+    }
+
+    func receive(deadline: ContinuousClock.Instant?) async throws -> AsyncChannelReceive<Element> {
+        try Task.checkCancellation()
+        let (immediate, waiterID) = lock.withLock { () -> (AsyncChannelReceive<Element>?, UInt64) in
+            if !buffer.isEmpty {
+                return (.element(buffer.removeFirst()), 0)
+            }
+            if isClosed {
+                return (.closed, 0)
+            }
+            nextWaiterID &+= 1
+            return (nil, nextWaiterID)
+        }
+        if let immediate { return immediate }
+
+        let timer: Task<Void, Never>? = if let deadline {
+            Task.detached { [weak self] in
+                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                self?.finishWaiter(id: waiterID, result: .success(.timedOut))
+            }
+        } else {
+            nil
+        }
+        defer { timer?.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let immediateResult: Result<AsyncChannelReceive<Element>, Error>? = lock.withLock {
+                    if Task.isCancelled {
+                        return .failure(CancellationError())
+                    }
+                    if !buffer.isEmpty {
+                        return .success(.element(buffer.removeFirst()))
+                    }
+                    if isClosed {
+                        return .success(.closed)
+                    }
+                    if let deadline, ContinuousClock.now >= deadline {
+                        return .success(.timedOut)
+                    }
+                    waiter = (waiterID, continuation)
+                    return nil
+                }
+                if let immediateResult {
+                    continuation.resume(with: immediateResult)
+                }
+            }
+        } onCancel: {
+            finishWaiter(id: waiterID, result: .failure(CancellationError()))
+        }
+    }
+}
 
 private final class ClientDisconnectWatch: @unchecked Sendable {
     @TaskLocal static var current: ClientDisconnectWatch?
@@ -63,6 +163,11 @@ final class LocalHTTPServer: ObservableObject {
     @Published private var cachedCatalogs: [UUID: CachedCatalog] = [:]
     private static let modelCacheKey = "GGGateway.accountModelCatalogs"
 
+    nonisolated static let tunnelOriginHeader = "x-gg-tunnel-origin"
+    nonisolated let tunnelOriginToken: String
+    private nonisolated let sseKeepaliveInterval: Duration
+    private nonisolated let ssePreHeaderKeepalive: Duration
+
     private struct CatalogAccount: Hashable, Sendable {
         let id: UUID
         let revision: UUID?
@@ -85,7 +190,19 @@ final class LocalHTTPServer: ObservableObject {
         }
     }
 
-    init(config: ProxyConfig, pool: WebViewSignerPool, upstream: MakerSuiteClient, invocations: InvocationStore) {
+    init(
+        config: ProxyConfig,
+        pool: WebViewSignerPool,
+        upstream: MakerSuiteClient,
+        invocations: InvocationStore,
+        sseKeepaliveInterval: Duration = .seconds(25),
+        ssePreHeaderKeepalive: Duration = .seconds(100)
+    ) {
+        var tokenBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, tokenBytes.count, &tokenBytes)
+        self.tunnelOriginToken = tokenBytes.map { String(format: "%02x", $0) }.joined()
+        self.sseKeepaliveInterval = sseKeepaliveInterval
+        self.ssePreHeaderKeepalive = ssePreHeaderKeepalive
         self.invocations = invocations
         self.config = config
         self.pool = pool
@@ -486,7 +603,7 @@ final class LocalHTTPServer: ObservableObject {
                 await LocalBrowserAccess.$allowedOrigin.withValue(origin) {
                     await sendJSON(
                         connection, status: 401,
-                        value: ClientAPIError.response(kind: ClientAPIError.inferredProtocolKind(path: effectivePath), status: 401, message: "Invalid local API key")
+                        value: ClientAPIError.response(kind: ClientAPIError.inferredProtocolKind(path: effectivePath), status: 401, message: "Invalid API key")
                     )
                 }
                 return
@@ -575,7 +692,7 @@ final class LocalHTTPServer: ObservableObject {
 
         let kind = ClientAPIError.inferredProtocolKind(path: effectivePath)
         if !validateLocalAuth(req) {
-            await rejectRequest(req, connection: connection, kind: kind, status: 401, message: "Invalid local API key")
+            await rejectRequest(req, connection: connection, kind: kind, status: 401, message: "Invalid API key")
             return
         }
 
@@ -677,7 +794,7 @@ final class LocalHTTPServer: ObservableObject {
         let recID = trace.id
         let capture = captureEnabled ? UpstreamCaptureCollector() : nil
         let reqHeadersText = captureEnabled ? formatSanitizedHeaders(req.headers) : ""
-        var responseCapture = captureEnabled ? ResponseCaptureBuffer() : nil
+        var responseCapture = captureEnabled ? ResponseCaptureBuffer(coalesceSignedTail: true) : nil
 
         var sseHeadersSent = false
         do {
@@ -696,33 +813,95 @@ final class LocalHTTPServer: ObservableObject {
                     includeUsage: includeUsage,
                     includeGrounding: hasSearch
                 )
+                let (sseKeepaliveOn, tunnelPreHeaderOn) = await MainActor.run {
+                    (config.sseKeepaliveEnabled, config.tunnelPreHeaderKeepaliveEnabled)
+                }
+                let fromTunnel = isFromLocalTunnel(req, connection: connection)
+                let preHeaderDeadline: ContinuousClock.Instant? =
+                    (fromTunnel && tunnelPreHeaderOn && ssePreHeaderKeepalive > .zero)
+                    ? ContinuousClock.now + ssePreHeaderKeepalive
+                    : nil
 
-                for try await chunk in upstreamStream {
-                    try Task.checkCancellation()
-                    responseCapture?.appendUpstreamChunk(chunk, forMerge: true)
-                    if let out = converter.convert(chunk) {
+                let channel = AsyncBufferedChannel<Result<GeminiDecodedChunk, Error>>()
+                let producer = Task {
+                    do {
+                        for try await chunk in upstreamStream {
+                            try Task.checkCancellation()
+                            channel.push(.success(chunk))
+                        }
+                    } catch is CancellationError {
+                        // Cancelled by client disconnect or shutdown.
+                    } catch {
+                        channel.push(.failure(error))
+                    }
+                    channel.close()
+                }
+                defer {
+                    producer.cancel()
+                    channel.close()
+                }
+
+                var committedEarly = false
+                var emittedAny = false
+                while true {
+                    let deadline: ContinuousClock.Instant?
+                    if !sseHeadersSent {
+                        deadline = preHeaderDeadline
+                    } else if sseKeepaliveInterval > .zero && (sseKeepaliveOn || (committedEarly && !emittedAny)) {
+                        deadline = ContinuousClock.now + sseKeepaliveInterval
+                    } else {
+                        deadline = nil
+                    }
+                    let next = try await channel.receive(deadline: deadline)
+                    switch next {
+                    case .timedOut:
                         if !sseHeadersSent {
+                            committedEarly = true
                             try await sendStreamHeaders(connection)
                             sseHeadersSent = true
                         }
-                        try await sendGenerationFrame("data: \(out.encodedString())\n\n", to: connection, capture: &responseCapture) {
-                            out.encodedString(pretty: true)
+                        try await sendBytes(connection, data: Data(": keepalive\n\n".utf8))
+                    case .closed:
+                        break
+                    case .element(.failure(let error)):
+                        throw error
+                    case .element(.success(let chunk)):
+                        try Task.checkCancellation()
+                        responseCapture?.appendUpstreamChunk(chunk, forMerge: true)
+                        if let out = converter.convert(chunk) {
+                            if !sseHeadersSent {
+                                try await sendStreamHeaders(connection)
+                                sseHeadersSent = true
+                            }
+                            try await sendGenerationFrame("data: \(out.encodedString())\n\n", to: connection, capture: &responseCapture) {
+                                out.encodedString(pretty: true)
+                            }
+                            emittedAny = true
                         }
                     }
+                    if case .closed = next { break }
                 }
                 ClientDisconnectWatch.current?.disarm()
                 try Task.checkCancellation()
-                if !sseHeadersSent {
-                    try await sendStreamHeaders(connection)
-                    sseHeadersSent = true
-                }
                 var terminalDelivered = false
                 if let stop = converter.finish() {
+                    if !sseHeadersSent {
+                        try await sendStreamHeaders(connection)
+                        sseHeadersSent = true
+                    }
                     try await sendGenerationFrame("data: \(stop.encodedString())\n\n", to: connection, capture: &responseCapture) {
                         stop.encodedString(pretty: true)
                     }
                     trace.setClientFinishReason(stop["choices"]?[0]?["finish_reason"]?.stringValue)
+                    emittedAny = true
                     terminalDelivered = true
+                }
+                if committedEarly && !emittedAny {
+                    throw HTTPRequestError(status: 502, message: "上游响应为空。")
+                }
+                if !sseHeadersSent {
+                    try await sendStreamHeaders(connection)
+                    sseHeadersSent = true
                 }
                 do {
                     if let trailingUsage = converter.trailingUsageChunkIfNeeded() {
@@ -738,7 +917,7 @@ final class LocalHTTPServer: ObservableObject {
                 }
                 await recordFinish(id: recID, status: .success, httpStatus: 200, error: nil)
 
-                let merged = responseCapture?.mergedUpstream(coalesceSignedTail: true)
+                let merged = responseCapture?.mergedUpstream()
                 let truncated = responseCapture?.mergeWasTruncated == true
                 let clientMerged = merged.flatMap { value in
                     responseCapture?.describe(APIConverters.openAINonStreamResponse(
@@ -772,13 +951,21 @@ final class LocalHTTPServer: ObservableObject {
                 )
                 try await writeJSON(connection, status: 200, value: openAIResp, listenerID: listenerID)
                 trace.setClientFinishReason(openAIResp["choices"]?[0]?["finish_reason"]?.stringValue)
-                responseCapture?.replaceClientResponse(openAIResp.encodedString(pretty: true))
                 await recordFinish(id: recID, status: .success, httpStatus: 200, error: nil)
+                let clientMerged: String?
+                if responseCapture != nil {
+                    let prettyOpenAI = openAIResp.encodedString(pretty: true)
+                    responseCapture?.replaceClientResponse(prettyOpenAI)
+                    clientMerged = responseCapture?.describe(openAIResp, preencoded: prettyOpenAI)
+                } else {
+                    clientMerged = nil
+                }
                 await saveChatCaptureIfNeeded(
                     invocationID: recID, capture: capture, kind: .openAI, model: spec.displayModel, accountLabel: trace.accountLabel, stream: false,
                     httpStatus: 200, startedAt: trace.startedAt, method: req.method, clientPath: req.path,
                     reqHeaders: reqHeadersText, clientReqBody: req.body,
                     response: responseCapture, upstreamMerged: responseCapture?.describe(merged) ?? "",
+                    clientMerged: clientMerged,
                     errorMessage: nil
                 )
             }
@@ -789,7 +976,7 @@ final class LocalHTTPServer: ObservableObject {
                 streamFrames: sseHeadersSent ? { ["data: \($0)\n\n", "data: [DONE]\n\n"] } : nil
             )
             let upMerged = responseCapture?.describe(
-                responseCapture?.mergedUpstream(coalesceSignedTail: true), truncated: responseCapture?.mergeWasTruncated == true
+                responseCapture?.mergedUpstream(), truncated: responseCapture?.mergeWasTruncated == true
             ) ?? ""
             await saveChatCaptureIfNeeded(
                 invocationID: recID, capture: capture, kind: .openAI, model: spec.displayModel, accountLabel: trace.accountLabel, stream: stream,
@@ -829,7 +1016,7 @@ final class LocalHTTPServer: ObservableObject {
         let recID = trace.id
         let capture = captureEnabled ? UpstreamCaptureCollector() : nil
         let reqHeadersText = captureEnabled ? formatSanitizedHeaders(req.headers) : ""
-        var responseCapture = captureEnabled ? ResponseCaptureBuffer() : nil
+        var responseCapture = captureEnabled ? ResponseCaptureBuffer(coalesceSignedTail: false) : nil
 
         var streamHeadersSent = false
         var beganJSONArray = false
@@ -845,36 +1032,93 @@ final class LocalHTTPServer: ObservableObject {
                 var grounding = GeminiGroundingMetadata()
                 var terminalDelivered = false
                 var clientClosedAfterTerminal = false
-                do {
-                    for try await chunk in upstreamStream {
-                        try Task.checkCancellation()
-                        responseCapture?.appendUpstreamChunk(chunk, forMerge: true)
-                        let groundingDelta = chunk.groundingMetadata.flatMap { grounding.streamDelta(merging: $0) }
-                        let item = chunk.toGeminiJSONValue(grounding: groundingDelta)
-                        guard item.objectValue?.isEmpty == false else { continue }
-                        if !streamHeadersSent {
-                            try await sendStreamHeaders(connection, asSSE: sseFormat)
-                            streamHeadersSent = true
-                        }
-                        let encoded = item.encodedString()
-                        let frame = sseFormat ? "data: \(encoded)\n\n" : (beganJSONArray ? "," : "[") + encoded
-                        let isTerminalSSE = sseFormat
-                            && (!(item["candidates"]?[0]?["finishReason"]?.stringValue?.isEmpty ?? true)
-                                || !(item["promptFeedback"]?["blockReason"]?.stringValue?.isEmpty ?? true))
-                        if isTerminalSSE {
-                            // Pause watch strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
+                var committedEarly = false
+                var emittedAny = false
+                let (sseKeepaliveOn, tunnelPreHeaderOn) = await MainActor.run {
+                    (config.sseKeepaliveEnabled, config.tunnelPreHeaderKeepaliveEnabled)
+                }
+                let fromTunnel = sseFormat && isFromLocalTunnel(req, connection: connection)
+                let preHeaderDeadline: ContinuousClock.Instant? =
+                    (sseFormat && fromTunnel && tunnelPreHeaderOn && ssePreHeaderKeepalive > .zero)
+                    ? ContinuousClock.now + ssePreHeaderKeepalive
+                    : nil
+
+                let channel = AsyncBufferedChannel<Result<GeminiDecodedChunk, Error>>()
+                let producer = Task {
+                    do {
+                        for try await chunk in upstreamStream {
                             try Task.checkCancellation()
-                            ClientDisconnectWatch.current?.disarm()
+                            channel.push(.success(chunk))
                         }
-                        try await sendGenerationFrame(frame, to: connection, capture: &responseCapture) {
-                            item.encodedString(pretty: true)
+                    } catch is CancellationError {
+                        // Cancelled by client disconnect or shutdown.
+                    } catch {
+                        channel.push(.failure(error))
+                    }
+                    channel.close()
+                }
+                defer {
+                    producer.cancel()
+                    channel.close()
+                }
+
+                do {
+                    while true {
+                        let deadline: ContinuousClock.Instant?
+                        if !sseFormat {
+                            deadline = nil
+                        } else if !streamHeadersSent {
+                            deadline = preHeaderDeadline
+                        } else if sseKeepaliveInterval > .zero && (sseKeepaliveOn || (committedEarly && !emittedAny)) {
+                            deadline = ContinuousClock.now + sseKeepaliveInterval
+                        } else {
+                            deadline = nil
                         }
-                        beganJSONArray = !sseFormat
-                        if isTerminalSSE {
-                            terminalDelivered = true
-                            // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
-                            try ClientDisconnectWatch.current?.arm(cancelling: connection)
+                        let next = try await channel.receive(deadline: deadline)
+                        switch next {
+                        case .timedOut:
+                            if !streamHeadersSent {
+                                committedEarly = true
+                                try await sendStreamHeaders(connection, asSSE: true)
+                                streamHeadersSent = true
+                            }
+                            try await sendBytes(connection, data: Data(": keepalive\n\n".utf8))
+                        case .closed:
+                            break
+                        case .element(.failure(let error)):
+                            throw error
+                        case .element(.success(let chunk)):
+                            try Task.checkCancellation()
+                            responseCapture?.appendUpstreamChunk(chunk, forMerge: true)
+                            let groundingDelta = chunk.groundingMetadata.flatMap { grounding.streamDelta(merging: $0) }
+                            let item = chunk.toGeminiJSONValue(grounding: groundingDelta)
+                            guard item.objectValue?.isEmpty == false else { continue }
+                            if !streamHeadersSent {
+                                try await sendStreamHeaders(connection, asSSE: sseFormat)
+                                streamHeadersSent = true
+                            }
+                            let encoded = item.encodedString()
+                            let frame = sseFormat ? "data: \(encoded)\n\n" : (beganJSONArray ? "," : "[") + encoded
+                            let isTerminalSSE = sseFormat
+                                && (!(item["candidates"]?[0]?["finishReason"]?.stringValue?.isEmpty ?? true)
+                                    || !(item["promptFeedback"]?["blockReason"]?.stringValue?.isEmpty ?? true))
+                            if isTerminalSSE {
+                                // Pause watch strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
+                                try Task.checkCancellation()
+                                ClientDisconnectWatch.current?.disarm()
+                            }
+                            try await sendGenerationFrame(frame, to: connection, capture: &responseCapture) {
+                                item.encodedString(pretty: true)
+                            }
+                            emittedAny = true
+                            beganJSONArray = !sseFormat
+                            if isTerminalSSE {
+                                terminalDelivered = true
+                                // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
+                                try ClientDisconnectWatch.current?.arm(cancelling: connection)
+                            }
                         }
+                        if case .closed = next { break }
                     }
                     ClientDisconnectWatch.current?.disarm()
                     try Task.checkCancellation()
@@ -882,6 +1126,9 @@ final class LocalHTTPServer: ObservableObject {
                     guard !(await hasStopped(listenerID: listenerID)) else { throw CancellationError() }
                     connection.cancel()
                     clientClosedAfterTerminal = true
+                }
+                if committedEarly && !emittedAny {
+                    throw HTTPRequestError(status: 502, message: "上游响应为空。")
                 }
                 if !clientClosedAfterTerminal {
                     if !streamHeadersSent {
@@ -916,13 +1163,21 @@ final class LocalHTTPServer: ObservableObject {
                 try Task.checkCancellation()
                 let merged = MakerSuiteWireDecoder.mergeChunks(chunks)
                 try await writeJSON(connection, status: 200, value: merged, listenerID: listenerID)
-                responseCapture?.replaceClientResponse(merged.encodedString(pretty: true))
                 await recordFinish(id: recID, status: .success, httpStatus: 200, error: nil)
+                let mergedText: String
+                if responseCapture != nil {
+                    let prettyMerged = merged.encodedString(pretty: true)
+                    responseCapture?.replaceClientResponse(prettyMerged)
+                    mergedText = responseCapture?.describe(merged, preencoded: prettyMerged) ?? ""
+                } else {
+                    mergedText = ""
+                }
                 await saveChatCaptureIfNeeded(
                     invocationID: recID, capture: capture, kind: .gemini, model: spec.displayModel, accountLabel: trace.accountLabel, stream: false,
                     httpStatus: 200, startedAt: trace.startedAt, method: req.method, clientPath: req.path,
                     reqHeaders: reqHeadersText, clientReqBody: req.body,
-                    response: responseCapture, upstreamMerged: responseCapture?.clientRawResponse ?? "",
+                    response: responseCapture, upstreamMerged: mergedText,
+                    clientMerged: mergedText.isEmpty ? nil : mergedText,
                     errorMessage: nil
                 )
             }
@@ -1124,8 +1379,12 @@ final class LocalHTTPServer: ObservableObject {
         return (status, payload, upstreamError?.retryAfterSeconds)
     }
 
-    private nonisolated func formatSanitizedHeaders(_ headers: [String: String]) -> String {
-        let text = headers.keys.sorted().map { "\($0): \(headers[$0] ?? "")" }.joined(separator: "\n")
+    internal nonisolated func formatSanitizedHeaders(_ headers: [String: String]) -> String {
+        let text = headers.keys
+            .filter { $0.lowercased() != Self.tunnelOriginHeader }
+            .sorted()
+            .map { "\($0): \(headers[$0] ?? "")" }
+            .joined(separator: "\n")
         return DiagnosticRedaction.sanitize(text)
     }
 
@@ -1160,23 +1419,51 @@ final class LocalHTTPServer: ObservableObject {
         logger.info("HTTP", "[\(id)] 请求结束 HTTP \(httpStatus)")
     }
 
-    private func validateLocalAuth(_ req: ParsedHTTPRequest) -> Bool {
+    func validateLocalAuth(_ req: ParsedHTTPRequest) -> Bool {
         let expected = LocalAPIKey.normalized(config.localAPIKey)
-        if expected.isEmpty { return !config.allowLANAccess }
+        if expected.isEmpty { return !config.allowLANAccess && !config.cloudflareTunnelEnabled }
         if let auth = req.headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
-            let token = String(auth.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if token == expected { return true }
+            let token = String(auth.dropFirst("bearer ".count))
+            if LocalAPIKey.matches(expected, candidate: token) { return true }
         }
-        if let xKey = req.headers["x-api-key"]?.trimmingCharacters(in: .whitespacesAndNewlines), xKey == expected {
+        if LocalAPIKey.matches(expected, candidate: req.headers["x-api-key"]) {
             return true
         }
-        if let gKey = req.headers["x-goog-api-key"]?.trimmingCharacters(in: .whitespacesAndNewlines), gKey == expected {
+        if LocalAPIKey.matches(expected, candidate: req.headers["x-goog-api-key"]) {
             return true
         }
-        if let qKey = req.query["key"]?.trimmingCharacters(in: .whitespacesAndNewlines), qKey == expected {
+        if LocalAPIKey.matches(expected, candidate: req.query["key"]) {
             return true
         }
         return false
+    }
+
+    private nonisolated func isFromLocalTunnel(_ req: ParsedHTTPRequest, connection: NWConnection) -> Bool {
+        let isLoopback: Bool
+        if case .hostPort(let host, _) = connection.endpoint {
+            switch host {
+            case .ipv4(let addr):
+                let bytes = addr.rawValue
+                isLoopback = bytes.count == 4 && bytes[0] == 127 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 1
+            case .ipv6(let addr):
+                let bytes = addr.rawValue
+                let isV6Loopback = bytes.count == 16 && bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+                let isV4MappedLoopback = bytes.count == 16
+                    && bytes.prefix(10).allSatisfy { $0 == 0 }
+                    && bytes[10] == 0xff && bytes[11] == 0xff
+                    && bytes[12] == 127 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 1
+                isLoopback = isV6Loopback || isV4MappedLoopback
+            case .name(let name, _):
+                let lower = name.lowercased()
+                isLoopback = lower == "127.0.0.1" || lower == "::1" || lower == "localhost"
+            @unknown default:
+                isLoopback = false
+            }
+        } else {
+            isLoopback = false
+        }
+        guard isLoopback else { return false }
+        return LocalAPIKey.matches(tunnelOriginToken, candidate: req.headers[Self.tunnelOriginHeader])
     }
 
     // MARK: - Raw TCP HTTP/1.1 Writing

@@ -78,11 +78,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -91,6 +93,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -150,6 +153,15 @@ internal sealed interface Page {
     data class Invocation(val id: String) : Page { override val title = "调用详情" }
     data class Capture(val id: String) : Page { override val title = "请求与响应" }
     data object Key : Page { override val title = "编辑 API Key" }
+    data object CloudflareTunnel : Page { override val title = "Cloudflare Tunnel" }
+    data object SettingsAccess : Page { override val title = "服务与接入" }
+    data object SettingsTunnel : Page { override val title = "Cloudflare Tunnel" }
+    data object SettingsBackground : Page { override val title = "后台运行" }
+    data object SettingsSigningRetry : Page { override val title = "签名与重试" }
+    data object SettingsInvocations : Page { override val title = "调用记录" }
+    data object SettingsLogs : Page { override val title = "运行日志" }
+    data object SettingsCaptures : Page { override val title = "请求与响应" }
+    data object SettingsAbout : Page { override val title = "关于" }
     data object QuotaSettings : Page { override val title = "配额上限" }
     data class QuotaEdit(val upstreamModel: String, val tier: AccountTier) : Page { override val title = "编辑上限" }
 }
@@ -174,6 +186,7 @@ internal class BridgeNavigation {
     var showEmail by mutableStateOf(false)
     var pageBusy by mutableStateOf(false)
     var keyDraft by mutableStateOf("")
+    var tunnelTokenDraft by mutableStateOf("")
     var cookieDraft by mutableStateOf("")
     var quotaEditCanSave by mutableStateOf(false)
     var quotaEditSave by mutableStateOf<(() -> Unit)?>(null)
@@ -222,6 +235,7 @@ internal class BridgeNavigation {
         if (history.isEmpty()) return
         val removed = history.removeAt(history.lastIndex)
         if (removed == Page.Key) keyDraft = ""
+        if (removed == Page.CloudflareTunnel) tunnelTokenDraft = ""
         if (removed is Page.Import) cookieDraft = ""
         if (removed is Page.QuotaEdit) {
             quotaEditCanSave = false
@@ -388,6 +402,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                             when (nav.page) {
                                 Page.Models -> CatalogToolbar(catalogAccounts, phase)
                                 Page.Key -> KeyEditorToolbar(runtime, nav)
+                                Page.CloudflareTunnel -> CloudflareTunnelToolbar(runtime, nav)
                                 is Page.QuotaEdit -> TextButton(
                                     onClick = { nav.quotaEditSave?.invoke() },
                                     enabled = nav.quotaEditCanSave && !nav.pageBusy,
@@ -431,6 +446,15 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         is Page.Invocation -> InvocationScreen(runtime, nav, page.id)
                         is Page.Capture -> CaptureScreen(runtime, nav, page.id)
                         Page.Key -> KeyEditor(nav)
+                        Page.CloudflareTunnel -> CloudflareTunnelEditor(runtime, nav, settings.config)
+                        Page.SettingsAccess -> SettingsAccessScreen(runtime, nav, settings.config)
+                        Page.SettingsTunnel -> SettingsTunnelScreen(runtime, nav, settings.config)
+                        Page.SettingsBackground -> SettingsBackgroundScreen(runtime, settings.config)
+                        Page.SettingsSigningRetry -> SettingsSigningRetryScreen(runtime, settings.config)
+                        Page.SettingsInvocations -> SettingsInvocationsScreen(runtime, settings.config)
+                        Page.SettingsLogs -> SettingsLogsScreen(runtime, nav, settings.config)
+                        Page.SettingsCaptures -> SettingsCapturesScreen(runtime, settings.config)
+                        Page.SettingsAbout -> SettingsAboutScreen(runtime)
                         Page.QuotaSettings -> QuotaSettingsScreen(runtime, nav, catalogAccounts)
                         is Page.QuotaEdit -> QuotaEditScreen(runtime, nav, page)
                         null -> when (nav.tab) {
@@ -568,6 +592,54 @@ internal fun Badge(text: String, color: Color = MaterialTheme.colorScheme.primar
     Surface(shape = RoundedCornerShape(6.dp), color = color.copy(alpha = 0.12f)) {
         Text(text, Modifier.padding(horizontal = 6.dp, vertical = 3.dp), style = MaterialTheme.typography.labelSmall,
             color = color, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+internal fun StatusCodeBadge(
+    text: String,
+    color: Color = MaterialTheme.colorScheme.primary,
+    fixedThreeDigitSize: Boolean = true,
+) {
+    if (!fixedThreeDigitSize) {
+        Badge(text, color)
+        return
+    }
+    val referenceStyle = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
+    val displayStyle = if (text.all { it.code < 128 }) {
+        referenceStyle
+    } else {
+        referenceStyle.copy(
+            fontSize = referenceStyle.fontSize * 0.88f,
+            letterSpacing = 0.sp,
+        )
+    }
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = color.copy(alpha = 0.12f),
+        modifier = Modifier.clearAndSetSemantics { contentDescription = text },
+    ) {
+        Box(Modifier.padding(horizontal = 6.dp, vertical = 3.dp), contentAlignment = Alignment.Center) {
+            Text(
+                "799",
+                modifier = Modifier.alpha(0f),
+                style = referenceStyle,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text,
+                    style = displayStyle,
+                    color = color,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
     }
 }
 

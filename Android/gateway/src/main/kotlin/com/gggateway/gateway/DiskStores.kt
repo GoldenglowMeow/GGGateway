@@ -36,7 +36,7 @@ import java.util.PriorityQueue
 import java.util.UUID
 
 object DiagnosticRedaction {
-    private const val HEADERS = "authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-goog-api-key"
+    private const val HEADERS = "authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-goog-api-key|x-gg-tunnel-origin"
     private const val SENSITIVE_COOKIES =
         "SID(?:CC|TS|RTS)?|HSID|SSID|LSID|APISID|SAPISID|__Secure-(?:[13]P)?(?:APISID|SID(?:CC|TS|RTS)?)"
     private val patterns = listOf(
@@ -47,6 +47,8 @@ object DiagnosticRedaction {
         Regex("""(?i)("name"\s*:\s*"(?:$SENSITIVE_COOKIES)"[^{}]{0,256}?"value"\s*:\s*")(?![^"\r\n]*")[^"\r\n]+"""),
         Regex("""(?i)(?<![\w-])((?:Bearer|SAPISID(?:[13]P)?HASH)[ \t]+)(?:<[^<>\s]+>|[A-Za-z0-9._~+/=-]+)"""),
         Regex("""(?i)([?&](?:amp;)?key=)[^&#\s"'<>\\\]}]+"""),
+        Regex("""(?i)((?:--token|service\s+install)[ \t]+)(?:eyJ[A-Za-z0-9+/_-]{16,}={0,2})"""),
+        Regex("""()(?<![A-Za-z0-9+/_-])eyJ(?:h|0|z)Ijoi[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_-])"""),
     )
     private val reverseJsonCookiePattern =
         Regex("""(?i)("value"\s*:\s*")(?:[^"\\\r\n]|\\[^\r\n])*("[^{}]{0,256}?"name"\s*:\s*"(?:$SENSITIVE_COOKIES)")""")

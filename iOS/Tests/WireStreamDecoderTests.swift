@@ -113,6 +113,110 @@ final class WireStreamDecoderTests: XCTestCase {
         XCTAssertNotEqual(first, GeminiPartDecoded())
     }
 
+    func testMidStreamAndEnvelopeRPCStatusTrailersThrowUpstreamStatus() throws {
+        let midStream = Data(#"[[[[[[[[null,"**Analyzing User Input**\n",null,null,null,null,null,null,null,null,null,null,1]],"model"]]],null,[263249,null,263484,null,[[1,263249]],null,null,null,null,235],null,null,null,null,"v1_test"],[[[[[[null,"**Processing**\n",null,null,null,null,null,null,null,null,null,null,1]],"model"]]],null,[263249,null,263702,null,[[1,263249]],null,null,null,null,453],null,null,null,null,"v1_test"]],[14,"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"]]]]"#.utf8)
+
+        for step in [1, 7, midStream.count] {
+            let decoder = WireStreamDecoder()
+            var emitted: [GeminiDecodedChunk] = []
+            var caught: MakerSuiteHTTPError?
+            var offset = 0
+            while offset < midStream.count {
+                let end = min(offset + step, midStream.count)
+                do {
+                    emitted.append(contentsOf: try decoder.feed(midStream.subdata(in: offset..<end)))
+                } catch WireStreamDecoder.DecodeError.upstreamStatus(let failure) {
+                    caught = failure
+                    break
+                }
+                offset = end
+            }
+            if caught == nil {
+                do {
+                    try decoder.finish()
+                } catch WireStreamDecoder.DecodeError.upstreamStatus(let failure) {
+                    caught = failure
+                }
+            }
+            XCTAssertEqual(emitted.count, 2, "Must deliver both thought chunks regardless of step=\(step)")
+            let failure = try XCTUnwrap(caught)
+            XCTAssertEqual(failure.statusCode, 503)
+            XCTAssertEqual(failure.rpcStatus, "UNAVAILABLE")
+            XCTAssertEqual(failure.kind, .highDemand)
+            XCTAssertNil(failure.modelCooldown(for: "gemini-4-neon"))
+            XCTAssertTrue(failure.message.contains("high demand"))
+        }
+
+        let envelopes = [
+            #"[[],[14,"This model is currently experiencing high demand. Please try again later.",[]]]"#,
+            #"[null,[14,"This model is currently experiencing high demand. Please try again later.",[]]]"#,
+            #"[,[14,"This model is currently experiencing high demand. Please try again later.",[]]]"#,
+            ")]}'\n" + #"[14,"This model is currently experiencing high demand. Please try again later.",[]]"#
+        ]
+        for raw in envelopes {
+            let data = Data(raw.utf8)
+            for step in [1, data.count] {
+                let decoder = WireStreamDecoder()
+                var caught: MakerSuiteHTTPError?
+                var offset = 0
+                while offset < data.count {
+                    let end = min(offset + step, data.count)
+                    do {
+                        _ = try decoder.feed(data.subdata(in: offset..<end))
+                    } catch WireStreamDecoder.DecodeError.upstreamStatus(let failure) {
+                        caught = failure
+                        break
+                    }
+                    offset = end
+                }
+                let failure = try XCTUnwrap(caught, "Expected upstreamStatus for \(raw)")
+                XCTAssertEqual(failure.statusCode, 503)
+                XCTAssertEqual(failure.rpcStatus, "UNAVAILABLE")
+                XCTAssertEqual(failure.kind, .highDemand)
+            }
+        }
+
+        let invalidDecoder = WireStreamDecoder()
+        XCTAssertThrowsError(try invalidDecoder.feed(Data(#"[["not-an-error"]]"#.utf8))) { error in
+            guard case WireStreamDecoder.DecodeError.malformedStream = error else {
+                return XCTFail("Expected malformedStream, got \(error)")
+            }
+        }
+    }
+
+    func testMergeChunksCoalescesAdjacentTextAndThoughtWithoutGroundingAndPreservesBoundaries() throws {
+        let chunks: [GeminiDecodedChunk] = [
+            GeminiDecodedChunk(parts: [GeminiPartDecoded(text: "思", thought: true)], hasCandidate: true),
+            GeminiDecodedChunk(parts: [GeminiPartDecoded(text: "考", thought: true)], hasCandidate: true),
+            GeminiDecodedChunk(parts: [GeminiPartDecoded(text: "你")], hasCandidate: true),
+            GeminiDecodedChunk(parts: [GeminiPartDecoded(text: "好")], hasCandidate: true),
+            GeminiDecodedChunk(parts: [GeminiPartDecoded(text: "！", thoughtSignature: "sig-1")], hasCandidate: true),
+            GeminiDecodedChunk(parts: [GeminiPartDecoded(functionCall: (id: "call_1", name: "lookup", args: .object([:])))], hasCandidate: true),
+            GeminiDecodedChunk(parts: [GeminiPartDecoded(text: "继续")], finishReason: "STOP", hasCandidate: true)
+        ]
+
+        let native = MakerSuiteWireDecoder.mergeChunks(chunks, coalesceSignedTail: false)
+        let nativeParts = native["candidates"]?[0]?["content"]?["parts"]?.arrayValue ?? []
+        XCTAssertEqual(nativeParts.count, 5)
+        XCTAssertEqual(nativeParts[0]["text"], .string("思考"))
+        XCTAssertEqual(nativeParts[0]["thought"], .bool(true))
+        XCTAssertEqual(nativeParts[1]["text"], .string("你好"))
+        XCTAssertNil(nativeParts[1]["thought"])
+        XCTAssertEqual(nativeParts[2]["text"], .string("！"))
+        XCTAssertEqual(nativeParts[2]["thoughtSignature"], .string("sig-1"))
+        XCTAssertEqual(nativeParts[3]["functionCall"]?["name"], .string("lookup"))
+        XCTAssertEqual(nativeParts[4]["text"], .string("继续"))
+
+        let coalesced = MakerSuiteWireDecoder.mergeChunks(chunks, coalesceSignedTail: true)
+        let coalescedParts = coalesced["candidates"]?[0]?["content"]?["parts"]?.arrayValue ?? []
+        XCTAssertEqual(coalescedParts.count, 4)
+        XCTAssertEqual(coalescedParts[0]["text"], .string("思考"))
+        XCTAssertEqual(coalescedParts[1]["text"], .string("你好！"))
+        XCTAssertEqual(coalescedParts[1]["thoughtSignature"], .string("sig-1"))
+        XCTAssertEqual(coalescedParts[2]["functionCall"]?["name"], .string("lookup"))
+        XCTAssertEqual(coalescedParts[3]["text"], .string("继续"))
+    }
+
     private var finishCandidate: JSONValue {
         .array([.array([.null, .int(1)])])
     }

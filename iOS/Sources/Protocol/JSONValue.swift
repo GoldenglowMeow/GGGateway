@@ -51,7 +51,14 @@ enum JSONValue: Codable, Equatable, Sendable {
     }
 
     static func parse(_ data: Data) throws -> JSONValue {
-        try JSONDecoder().decode(JSONValue.self, from: data)
+        do {
+            return try JSONDecoder().decode(JSONValue.self, from: data)
+        } catch {
+            guard let sanitized = sanitizingLoneSurrogates(in: data) else {
+                throw error
+            }
+            return try JSONDecoder().decode(JSONValue.self, from: sanitized)
+        }
     }
 
     static func parse(_ string: String) throws -> JSONValue {
@@ -59,6 +66,125 @@ enum JSONValue: Codable, Equatable, Sendable {
             throw NSError(domain: "JSONValue", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid UTF-8"])
         }
         return try parse(data)
+    }
+
+    /// Replaces unpaired UTF-16 surrogate escapes (`\uD800`–`\uDFFF`) and raw CESU-8/WTF-8
+    /// surrogate byte sequences inside JSON string literals with U+FFFD (`\ufffd` / EF BF BD),
+    /// while preserving valid surrogate pairs (e.g. `\ud83d\ude08`) and escaped backslashes (`\\ude08`).
+    /// Returns `nil` when no lone surrogates are present so callers avoid redundant decoding.
+    static func sanitizingLoneSurrogates(in data: Data) -> Data? {
+        data.withUnsafeBytes { raw -> Data? in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var modified: [UInt8]? = nil
+            var inString = false
+            var i = 0
+
+            while i < count {
+                let b = bytes[i]
+                if !inString {
+                    if b == 0x22 { // '"'
+                        inString = true
+                    }
+                    i += 1
+                    continue
+                }
+
+                if b == 0x22 { // '"'
+                    inString = false
+                    i += 1
+                    continue
+                }
+
+                if b == 0x5C { // '\'
+                    guard i + 1 < count else {
+                        i += 1
+                        continue
+                    }
+                    if bytes[i + 1] != 0x75 { // not '\u' (covers '\\', '\"', '\n', etc.)
+                        i += 2
+                        continue
+                    }
+                    if let codeUnit = parseUnicodeEscape(in: bytes, at: i) {
+                        if isHighSurrogate(codeUnit) {
+                            if let low = parseUnicodeEscape(in: bytes, at: i + 6), isLowSurrogate(low) {
+                                i += 12
+                                continue
+                            }
+                            if modified == nil { modified = Array(bytes) }
+                            writeEscapedReplacement(into: &modified!, at: i)
+                            i += 6
+                            continue
+                        }
+                        if isLowSurrogate(codeUnit) {
+                            if modified == nil { modified = Array(bytes) }
+                            writeEscapedReplacement(into: &modified!, at: i)
+                            i += 6
+                            continue
+                        }
+                        i += 6
+                        continue
+                    }
+                    i += 2
+                    continue
+                }
+
+                // Raw CESU-8 / WTF-8 encoded UTF-16 surrogate (ED A0..BF 80..BF).
+                if b == 0xED, i + 2 < count,
+                   bytes[i + 1] >= 0xA0, bytes[i + 1] <= 0xBF,
+                   bytes[i + 2] >= 0x80, bytes[i + 2] <= 0xBF {
+                    if modified == nil { modified = Array(bytes) }
+                    modified![i] = 0xEF
+                    modified![i + 1] = 0xBF
+                    modified![i + 2] = 0xBD
+                    i += 3
+                    continue
+                }
+
+                i += 1
+            }
+
+            return modified.map { Data($0) }
+        }
+    }
+
+    private static func isHighSurrogate(_ unit: UInt16) -> Bool {
+        unit >= 0xD800 && unit <= 0xDBFF
+    }
+
+    private static func isLowSurrogate(_ unit: UInt16) -> Bool {
+        unit >= 0xDC00 && unit <= 0xDFFF
+    }
+
+    private static func parseUnicodeEscape(in bytes: UnsafeBufferPointer<UInt8>, at index: Int) -> UInt16? {
+        guard index + 6 <= bytes.count, bytes[index] == 0x5C, bytes[index + 1] == 0x75 else {
+            return nil
+        }
+        var value: UInt16 = 0
+        for offset in 2..<6 {
+            let b = bytes[index + offset]
+            let digit: UInt16
+            if b >= 0x30 && b <= 0x39 {
+                digit = UInt16(b - 0x30)
+            } else if b >= 0x41 && b <= 0x46 {
+                digit = UInt16(b - 0x41 + 10)
+            } else if b >= 0x61 && b <= 0x66 {
+                digit = UInt16(b - 0x61 + 10)
+            } else {
+                return nil
+            }
+            value = (value << 4) | digit
+        }
+        return value
+    }
+
+    private static func writeEscapedReplacement(into buffer: inout [UInt8], at index: Int) {
+        buffer[index] = 0x5C     // '\'
+        buffer[index + 1] = 0x75 // 'u'
+        buffer[index + 2] = 0x66 // 'f'
+        buffer[index + 3] = 0x66 // 'f'
+        buffer[index + 4] = 0x66 // 'f'
+        buffer[index + 5] = 0x64 // 'd'
     }
 
     func encodedData(pretty: Bool = false) throws -> Data {

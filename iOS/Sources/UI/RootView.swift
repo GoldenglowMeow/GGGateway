@@ -20,7 +20,7 @@ struct RootView: View {
     @State private var quotaAccountID: UUID?
     @State private var recordSection: LogsView.LogSection = .calls
     @State private var recordFilter = InvocationHistoryFilter()
-    @State private var settingsScrollTarget: SettingsView.FocusSection?
+    @State private var settingsPath = NavigationPath()
     @State private var attentionCount = 0
 
     @State private var loginTarget: AccountSheetTarget?
@@ -47,7 +47,9 @@ struct RootView: View {
                     },
                     openRecords: openRecords, openToday: openToday,
                     openKeepAliveSettings: {
-                        settingsScrollTarget = .backgroundKeepAlive
+                        var path = NavigationPath()
+                        path.append(SettingsRoute.background)
+                        settingsPath = path
                         selectedTab = .settings
                     }
                 )
@@ -74,8 +76,8 @@ struct RootView: View {
             .tabItem { Label("记录", systemImage: "list.bullet.rectangle") }
             .tag(Tab.records)
 
-            NavigationStack {
-                SettingsView(scrollTarget: $settingsScrollTarget)
+            NavigationStack(path: $settingsPath) {
+                SettingsView()
             }
             .tabItem { Label("设置", systemImage: "gearshape") }
             .tag(Tab.settings)
