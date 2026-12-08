@@ -44,6 +44,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.List
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
@@ -318,6 +319,18 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
             }
             historicalOptions.accountLabels.forEach { (id, label) -> putIfAbsent(id, label) }
             preferences.accounts.forEach { put(it.id, it.label) }
+        }
+    }
+    val accountTiers = remember(records, preferences.accounts) {
+        buildMap<String, AccountTier> {
+            records.forEach { record ->
+                val id = record.accountId
+                if (id != null && record.tier != AccountTier.UNKNOWN) putIfAbsent(id, record.tier)
+                record.quotaAttempts?.forEach { att ->
+                    if (att.accountId.isNotBlank() && att.tier != AccountTier.UNKNOWN) putIfAbsent(att.accountId, att.tier)
+                }
+            }
+            preferences.accounts.forEach { if (it.tier != AccountTier.UNKNOWN) put(it.id, it.tier) }
         }
     }
     val accountOptions = remember(accountLabels, selectedAccount, preferences.accounts) {
@@ -621,6 +634,7 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
             selectedAccount = selectedAccount,
             accountOptions = accountOptions,
             accountLabels = accountLabels,
+            accountTiers = accountTiers,
             selectedModel = model,
             allKnownModels = allKnownModels,
             modelCounts = modelCounts,
@@ -659,6 +673,7 @@ private fun InvocationFilterSheet(
     selectedAccount: String?,
     accountOptions: List<String>,
     accountLabels: Map<String, String>,
+    accountTiers: Map<String, AccountTier>,
     selectedModel: String?,
     allKnownModels: List<String>,
     modelCounts: Map<String, Int>,
@@ -750,6 +765,15 @@ private fun InvocationFilterSheet(
                                 HistoryRange.PREVIOUS_CYCLE -> {
                                     val s = QuotaDay.monthDayHourMinute(QuotaDay.previousStart(quotaInstant))
                                     val e = QuotaDay.monthDayHourMinute(QuotaDay.start(quotaInstant))
+                                    "$s – $e"
+                                }
+                                HistoryRange.LAST_24_HOURS -> {
+                                    val s = QuotaDay.monthDayHourMinute(Instant.ofEpochMilli(System.currentTimeMillis() - 86_400_000L))
+                                    "$s 起"
+                                }
+                                HistoryRange.CUSTOM -> {
+                                    val s = QuotaDay.monthDayHourMinute(Instant.ofEpochMilli(minOf(customStartMs, customEndMs)))
+                                    val e = QuotaDay.monthDayHourMinute(Instant.ofEpochMilli(maxOf(customStartMs, customEndMs)))
                                     "$s – $e"
                                 }
                                 else -> null
@@ -852,7 +876,21 @@ private fun InvocationFilterSheet(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(accountLabels[accId] ?: "历史账号", style = MaterialTheme.typography.bodyMedium)
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            accountLabels[accId] ?: "历史账号",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        accountTiers[accId]?.takeIf { it != AccountTier.UNKNOWN }?.let { tier ->
+                                            Badge(tier.label, tierColor(tier))
+                                        }
+                                    }
                                     if (selectedAccount == accId) {
                                         Icon(Icons.Outlined.Check, "已选中", Modifier.size(18.dp), tint = colors.primary)
                                     }
@@ -1548,17 +1586,20 @@ private fun InvocationTimeline(events: List<InvocationEvent>) {
 private fun timelineStyle(title: String): Pair<ImageVector, Color> {
     val colors = MaterialTheme.colorScheme
     return when (title) {
-        "收到请求", "解析模型" -> Icons.Outlined.Info to colors.onSurfaceVariant
+        "收到请求" -> Icons.Outlined.Info to colors.onSurfaceVariant
+        "解析模型" -> BridgeIcons.Processor to colors.onSurfaceVariant
         "选中账号", "选择账号" -> Icons.Outlined.Person to colors.primary
-        "切换账号" -> Icons.Outlined.Refresh to colors.primary
+        "切换账号" -> BridgeIcons.Swap to colors.primary
         "重试" -> Icons.Outlined.Refresh to pendingAccountColor()
         "跳过账号", "模型冷却" -> BridgeIcons.Clock to pendingAccountColor()
         "签名完成", "网页签名" -> Icons.Outlined.Edit to colors.primary
-        "收到首包", "首段响应" -> BridgeIcons.Bolt to colors.primary
+        "收到首包", "收到上游首段响应", "首段响应" -> BridgeIcons.Bolt to colors.primary
         "长输出续写", "自动续写" -> Icons.Outlined.Refresh to colors.primary
+        "工具调用" -> Icons.Outlined.Build to colors.primary
+        "搜索来源" -> Icons.Outlined.Search to colors.primary
         "请求完成", "请求结束" -> Icons.Outlined.Check to positive()
         "请求取消" -> Icons.Outlined.Close to colors.onSurfaceVariant
-        "请求失败", "上游尝试失败" -> Icons.Outlined.Warning to colors.error
+        "请求失败", "上游尝试失败" -> BridgeIcons.AlertCircle to colors.error
         else -> Icons.Outlined.Info to colors.onSurfaceVariant
     }
 }
@@ -1970,7 +2011,7 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
         if (uri != null && pending != null) runtime.scope.perform(runtime) {
             fun destination() = resolver.openOutputStream(uri)?.bufferedWriter() ?: error("无法保存文件。")
             if (pending.readClientRequest) {
-                check(runtime.captures.exportClientRequest(id, pending.content, ::destination)) { "找不到已保存的请求。" }
+                check(runtime.captures.exportClientRequest(id, pending.content, pending.requestLine, ::destination)) { "找不到已保存的请求。" }
             } else {
                 withContext(Dispatchers.IO) { destination().use { it.write(pending.content) } }
             }
@@ -2004,10 +2045,17 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
         CaptureSide.CLIENT -> emptyList()
     }
     val round = rounds.firstOrNull { it.number == preferredRound } ?: rounds.firstOrNull()
-    val preview = remember(entry, side, showWire, round) {
+    val requestLine = remember(entry.summary.method, entry.summary.clientPath) {
+        listOf(entry.summary.method, entry.summary.clientPath).filter(String::isNotBlank).joinToString(" ")
+    }
+    val preview = remember(entry, side, showWire, round, requestLine) {
         when (side) {
             CaptureSide.REQUEST -> if (showWire) round?.wireBody ?: entry.upstreamWireBody
-                else listOf(entry.clientRequestHeaders, entry.clientRequestBody).filter(String::isNotBlank).joinToString("\n\n")
+                else buildList {
+                    if (requestLine.isNotEmpty()) add(requestLine)
+                    if (entry.clientRequestHeaders.isNotBlank()) add("--- 请求头 ---\n${entry.clientRequestHeaders}")
+                    if (entry.clientRequestBody.isNotBlank()) add("--- 请求体 ---\n${entry.clientRequestBody}")
+                }.joinToString("\n\n")
             CaptureSide.UPSTREAM -> round?.rawResponse ?: entry.upstreamRawResponse
             CaptureSide.CLIENT -> entry.clientRawResponse
         }
@@ -2082,8 +2130,12 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
                             copyCapture("请求与响应", exportText(), "已复制")
                         }) { Text(if (format == CaptureFormat.FRAGMENTS) "复制全部分片" else "复制") }
                         TextButton(enabled = nav.captureExport == null, onClick = {
-                            nav.captureExport = if (clientRequest) CaptureExport(id, entry.clientRequestHeaders, readClientRequest = true)
-                            else CaptureExport(id, exportText())
+                            nav.captureExport = if (clientRequest) CaptureExport(
+                                id,
+                                entry.clientRequestHeaders,
+                                readClientRequest = true,
+                                requestLine = requestLine,
+                            ) else CaptureExport(id, exportText())
                             runCatching { export.launch("gggateway-capture-${entry.summary.id.take(8)}.txt") }.onFailure {
                                 nav.captureExport = null
                                 runtime.report(it)
@@ -2176,23 +2228,28 @@ private fun CaptureHeader(summary: CaptureSummary, openInvocation: (String) -> U
 }
 
 private val codeTokens = Regex(""""(?:[^"\\]|\\.)*"\s*(?=:)|"(?:[^"\\]|\\.)*"|\b(?:true|false|null)\b|(?<![\w])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?""")
+private val captureMarkerTokens = Regex("""(?m)^(?:--- [^\n]+ ---|(?:data|event|id|retry):|:[^\n]*)$|(?m)^(?:data|event|id|retry):""")
 
 @Composable
 private fun CaptureCode(text: String, previewLimited: Boolean = false) {
     val key = captureSyntaxKeyColor()
     val string = captureSyntaxStringColor()
     val scalar = captureSyntaxScalarColor()
+    val marker = MaterialTheme.colorScheme.onSurfaceVariant
     val sample = remember(text) {
         val prefix = text.take(24_000)
         if (prefix.lastOrNull()?.isHighSurrogate() == true) prefix.dropLast(1) else prefix
     }
-    val highlighted by produceState(AnnotatedString(sample), sample, key, string, scalar) {
+    val highlighted by produceState(AnnotatedString(sample), sample, key, string, scalar, marker) {
         value = withContext(Dispatchers.Default) {
             AnnotatedString.Builder(sample).apply {
                 for (token in codeTokens.findAll(sample)) {
                     val isKey = sample.getOrNull(token.range.last + 1) == ':'
                     val color = if (isKey) key else if (token.value.startsWith('"')) string else scalar
                     addStyle(SpanStyle(color = color), token.range.first, token.range.last + 1)
+                }
+                for (token in captureMarkerTokens.findAll(sample)) {
+                    addStyle(SpanStyle(color = marker), token.range.first, token.range.last + 1)
                 }
             }.toAnnotatedString()
         }

@@ -459,6 +459,9 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                     return try await signWAABridge(digest, promptSample: promptSample)
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let error as URLError {
+                    try requireNetworking()
+                    throw error
                 } catch {
                     switch error as? SignerError {
                     case .serviceNotRunning?, .notLoggedIn?, .authRequired?, .verificationRequired?, .regionUnsupported?:
@@ -743,6 +746,12 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 interpreterSource = try await WAANetworkClient.shared.loadInterpreter(
                     for: challenge, session: session, userAgent: Self.safariUserAgent
                 )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as URLError {
+                try requireNetworking()
+                lastStatusMessage = error.localizedDescription
+                throw error
             } catch {
                 try requireNetworking()
                 lastStatusMessage = error.localizedDescription
@@ -759,6 +768,9 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 (challenge, interpreterSource) = try await fetchChallengeAndInterpreter(refresh: refreshMaterial)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as URLError {
+                try requireNetworking()
+                throw error
             } catch {
                 switch error as? SignerError {
                 case .serviceNotRunning?, .notLoggedIn?, .authRequired?, .verificationRequired?, .regionUnsupported?:

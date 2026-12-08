@@ -18,7 +18,7 @@ final class MakerSuiteClient: @unchecked Sendable {
             case .serviceNotRunning:
                 return "本地服务未运行，请在「概览」启动服务。"
             case .notSignedIn:
-                return "账号池中没有已登录的可用账号，请先登录 Google AI Studio。"
+                return "此模型暂无可用账号，请检查账号登录状态。"
             case .accountsRequireVerification(let message):
                 return message
             case .regionPaused(let message):
@@ -41,7 +41,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         var statusCode: Int {
             switch self {
             case .serviceNotRunning: return 503
-            case .notSignedIn: return 401
+            case .notSignedIn: return 503
             case .accountsRequireVerification, .regionPaused: return 403
             case .allCooldown: return 429
             case .httpError(let failure): return failure.statusCode

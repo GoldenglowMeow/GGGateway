@@ -613,15 +613,17 @@ final class WAANetworkClient: Sendable {
     }
 
     private func send(_ request: URLRequest, timeout: TimeInterval, reusing session: URLSession? = nil) async throws -> (Data, URLResponse) {
+        var timedRequest = request
+        timedRequest.timeoutInterval = timeout
         if let transport {
-            return try await transport(request)
+            return try await transport(timedRequest)
         }
         if let session {
-            return try await session.data(for: request)
+            return try await session.data(for: timedRequest)
         }
         let ephemeral = makeSession(timeout: timeout)
         defer { ephemeral.finishTasksAndInvalidate() }
-        return try await ephemeral.data(for: request)
+        return try await ephemeral.data(for: timedRequest)
     }
 
     func fetchPageMetadata(

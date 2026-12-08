@@ -223,7 +223,8 @@ class LocalGateway(
                 call.response.header(HttpHeaders.Connection, "close")
                 throw error
             }
-            val origin = localOrigin(call, port, config.allowLan, config.ipv6Loopback)
+            val hasApiKey = LocalApiKey.valid(LocalApiKey.normalize(config.apiKey))
+            val origin = localOrigin(call, port, config.allowLan, config.ipv6Loopback, hasApiKey)
             if (origin != null) {
                 call.response.header(HttpHeaders.AccessControlAllowOrigin, origin)
                 call.response.header(HttpHeaders.Vary, "Origin")
@@ -241,7 +242,7 @@ class LocalGateway(
                 return
             }
             val query = call.request.queryParameters.entries().mapNotNull { (key, values) -> values.firstOrNull()?.let { key to it } }.toMap()
-            if (!validKey(call, query["key"], config.apiKey)) {
+            if (!validKey(call, query["key"], config)) {
                 throw GatewayFailure(401, "Invalid API key")
             }
             if (status.value != GatewayPhase.RUNNING) throw GatewayFailure(503, "本地服务正在启动，正在加载模型目录。")
@@ -330,11 +331,16 @@ class LocalGateway(
                 val body = RequestConversion.gemini(protocol, request, spec, signatures)
                 val search = body["tools"].items.any { it["googleSearch"].present != null }
                 val wire = WireEncoder.encode(body, spec.model.name)
-                trace.update { it.copy(upstreamModel = diagnosticField(spec.model.name, 256), thinking = body["generationConfig"]["thinkingConfig"]["thinkingLevel"].text,
+                val thinkingConfig = body["generationConfig"]["thinkingConfig"]
+                val thinkingLevel = thinkingConfig["thinkingLevel"].text
+                val thinkingDisabled = thinkingLevel == null && thinkingConfig["thinkingBudget"].integer == 0
+                val safeUpstreamModel = diagnosticField(spec.model.name, 256)
+                trace.update { it.copy(upstreamModel = safeUpstreamModel, thinking = thinkingLevel,
                     imageInput = body["contents"].items.any { content -> content["parts"].items.any { part ->
                         val mime = part["inlineData"]["mimeType"].text ?: part["fileData"]["mimeType"].text
                         mime?.startsWith("image/") == true
                     } }) }
+                trace.resolved(safeName, safeUpstreamModel, thinkingLevel ?: spec.thinking, thinkingDisabled)
                 val conversion = ResponseConversion(protocol, spec, delivery != Delivery.ONE, request["stream_options"]["include_usage"].boolean ?: true,
                     search, capturesOn, signatures)
                 response = conversion
@@ -707,7 +713,15 @@ class LocalGateway(
             method = method, clientPath = path, protocolKind = protocol.label, httpStatus = status), clientRawResponse = response, clientMergedResponse = response))
     }
 
-    private fun validKey(call: ApplicationCall, queryKey: String?, expected: String): Boolean {
+    private fun validKey(call: ApplicationCall, queryKey: String?, config: GatewayConfig): Boolean {
+        val expected = LocalApiKey.normalize(config.apiKey)
+        if (expected.isEmpty()) {
+            return !config.allowLan &&
+                !config.cloudflareTunnelEnabled &&
+                isLoopbackIpAddress(call.request.local.localAddress) &&
+                isLoopbackIpAddress(call.request.local.remoteAddress) &&
+                !isFromLocalTunnel(call)
+        }
         val headers = call.request.headers
         val bearer = headers.getAll(HttpHeaders.Authorization).orEmpty().mapNotNull { header ->
             header.takeIf { it.startsWith("Bearer ", true) }?.substring(7)
@@ -717,9 +731,7 @@ class LocalGateway(
     }
 
     private fun isFromLocalTunnel(call: ApplicationCall): Boolean {
-        val remoteIp = call.request.local.remoteAddress.trim()
-        val isLoopback = remoteIp == "127.0.0.1" || parseIPv6Address(remoteIp)?.isLoopbackAddress == true
-        if (!isLoopback) return false
+        if (!isLoopbackIpAddress(call.request.local.remoteAddress)) return false
         val provided = call.request.headers[TUNNEL_ORIGIN_HEADER]?.trim() ?: return false
         return java.security.MessageDigest.isEqual(
             tunnelOriginToken.toByteArray(Charsets.UTF_8),
@@ -730,7 +742,13 @@ class LocalGateway(
     private fun diagnosticField(value: String, limit: Int): String = DiagnosticRedaction.sanitize(value.takeUtf16Safe(limit * 2))
         .filterNot(Char::isISOControl).takeUtf16Safe(limit)
 
-    private fun localOrigin(call: ApplicationCall, port: Int, allowLan: Boolean, allowIpv6Loopback: Boolean): String? {
+    private fun localOrigin(
+        call: ApplicationCall,
+        port: Int,
+        allowLan: Boolean,
+        allowIpv6Loopback: Boolean,
+        hasApiKey: Boolean,
+    ): String? {
         val localIp = call.request.local.localAddress
         val remoteIp = call.request.local.remoteAddress
         val localV6 = parseIPv6Address(localIp)
@@ -741,6 +759,9 @@ class LocalGateway(
                 throw GatewayFailure(403, "Only IPv6 loopback is allowed")
             }
         }
+        if (!allowLan && (!isLoopbackIpAddress(localIp) || !isLoopbackIpAddress(remoteIp))) {
+            throw GatewayFailure(403, "Only loopback connections are allowed")
+        }
         val host = call.request.headers[HttpHeaders.Host]?.lowercase() ?: throw GatewayFailure(400, "Missing Host header")
         if (!isAllowedLocalHost(host, port, allowLan, allowIpv6Loopback)) {
             throw GatewayFailure(403, if (allowLan) "Host is not allowed" else "Only loopback hosts are allowed")
@@ -750,6 +771,7 @@ class LocalGateway(
         if (origin == null && site !in setOf("same-site", "cross-site")) return null
         val expectedHost = if (port == 80) host.removeSuffix(":80") else host
         if (origin.equals("http://$expectedHost", true)) return null
+        if (!hasApiKey) throw GatewayFailure(403, "Cross-origin request denied")
         if (origin == "null") return "null"
         val uri = origin?.let { runCatching { URI(it) }.getOrNull() }
         if (uri?.scheme !in setOf("http", "https") || uri?.host.isNullOrBlank() || uri?.userInfo != null ||
@@ -842,8 +864,30 @@ internal object GatewayRoutePath {
 
 private fun parseIPv6Address(raw: String): Inet6Address? {
     val trimmed = raw.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
-    if (':' !in trimmed) return null
+    if (':' !in trimmed || !trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+        return null
+    }
     return runCatching { InetAddress.getByName(trimmed) as? Inet6Address }.getOrNull()
+}
+
+internal fun isLoopbackIpAddress(raw: String): Boolean {
+    val trimmed = raw.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
+    if (trimmed.isEmpty()) return false
+    if (':' in trimmed) {
+        if (!trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return false
+        return runCatching { InetAddress.getByName(trimmed).isLoopbackAddress }.getOrDefault(false)
+    }
+    val parts = trimmed.split('.')
+    if (parts.size != 4) return false
+    for (i in 0..3) {
+        val part = parts[i]
+        if (part.isEmpty() || part.length > 3 || (part.length > 1 && part[0] == '0')) return false
+        if (!part.all { it in '0'..'9' }) return false
+        val value = part.toIntOrNull() ?: return false
+        if (value !in 0..255) return false
+        if (i == 0 && value != 127) return false
+    }
+    return true
 }
 
 internal fun isAllowedLocalHost(host: String, port: Int, allowLan: Boolean, allowIpv6Loopback: Boolean = true): Boolean {

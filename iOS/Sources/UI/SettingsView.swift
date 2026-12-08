@@ -511,10 +511,7 @@ private struct SettingsTunnelView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(isPresented: $showsTunnelTokenEditor) {
             CloudflareTunnelEditorView(token: container.cloudflareTunnelToken, port: container.config.port) { rawInput in
-                try container.saveCloudflareTunnelToken(
-                    rawInput,
-                    enableTunnelIfValid: !rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
+                try container.saveCloudflareTunnelToken(rawInput)
                 showToast(rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "已清除 Tunnel Token" : "已保存 Tunnel Token")
             }
         }
@@ -529,6 +526,7 @@ private struct SettingsTunnelView: View {
                     if !enabled {
                         container.config.cloudflareTunnelEnabled = false
                     } else if !container.hasValidCloudflareTunnelToken {
+                        showToast("请先配置 Tunnel Token")
                         showsTunnelTokenEditor = true
                     } else if currentAPIKey.isEmpty {
                         var updated = container.config
@@ -1580,7 +1578,7 @@ private struct CloudflareTunnelEditorView: View {
             } header: {
                 Text("Tunnel Token")
             } footer: {
-                Text(verbatim: "支持直接粘贴 Token（eyJ...）或完整 cloudflared 安装命令。请在 Cloudflare 后台将公网域名指向 http://127.0.0.1:\(port)；使用 v2rayNG / Clash 若连不上，请开启仅用于路由（routeOnly）或跳过探测 h2.cftunnel.com。")
+                Text(verbatim: "支持直接粘贴 Token（eyJ...）或完整 cloudflared 安装命令。请在 Cloudflare 后台将公网域名指向 http://127.0.0.1:\(port)；若代理客户端或节点开启了流量嗅探导致连不上，请跳过探测 h2.cftunnel.com、关闭覆盖目标地址，或将隧道边缘网段设为直连。")
             }
 
             if let parsed = parsedPreview {
@@ -1594,12 +1592,6 @@ private struct CloudflareTunnelEditorView: View {
                 Section {
                     Button("清除 Token", role: .destructive) {
                         draft = ""
-                        do {
-                            try onSave("")
-                            dismiss()
-                        } catch {
-                            errorMessage = error.localizedDescription
-                        }
                     }
                 }
             }

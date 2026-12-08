@@ -33,6 +33,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 import java.io.InputStream
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -243,9 +247,24 @@ class PlaygroundClient(
         trace.enableQuotaTracking()
         val settings = state.snapshot.config
         val model = spec.model.name
-        val unsupported = state.snapshot.accounts.filterNot(signer::supportsAccount).mapTo(HashSet()) { it.id }
-        val candidates = state.candidates(catalog, model, excluding = { it in unsupported || signer.isEditing(it) })
+        val now = System.currentTimeMillis()
+        val snapshotAccounts = state.snapshot.accounts
+        val unsupported = snapshotAccounts.filterNot(signer::supportsAccount).mapTo(HashSet()) { it.id }
         val catalogEntry = catalog.entries.firstOrNull { it.model.name == model }
+        fun skipReason(account: Account, at: Long): String? = when {
+            !account.enabled -> "已停用"
+            !account.signedIn -> "未登录"
+            account.loginRequired -> "需重新登录"
+            signer.isEditing(account.id) -> "正在更新登录"
+            account.id in unsupported || !signer.supportsAccount(account) -> "当前 WebView 不支持"
+            account.verification != null -> "需要验证"
+            else -> account.cooldown(model, at)?.let { "$model 冷却至 ${formatCooldownTime(it.until, at)}" }
+                ?: if (!catalogEntry.accepts(account, catalog.usesDefaults)) "不支持 $model" else null
+        }
+        for (acc in snapshotAccounts) {
+            skipReason(acc, now)?.let { trace.skipped(acc.label, it) }
+        }
+        val candidates = state.candidates(catalog, model, now = now, excluding = { it in unsupported || signer.isEditing(it) })
         fun eligible(account: Account): Boolean = currentAccount(account)?.let {
             it.available && it.cooldown(model) == null && catalogEntry.accepts(it, catalog.usesDefaults)
         } == true
@@ -255,7 +274,11 @@ class PlaygroundClient(
         var last: GatewayFailure? = null
         var retries = if (settings.autoRetry) settings.retryCount else 0
         for (candidate in candidates) {
-            val account = candidate.takeIf(::eligible) ?: continue
+            val account = candidate.takeIf(::eligible) ?: run {
+                val latest = state.account(candidate.id) ?: candidate
+                trace.skipped(candidate.label, skipReason(latest, System.currentTimeMillis()) ?: "账号状态已变更")
+                continue
+            }
             trace.select(account, settings.routing)
             val continuation = OutputContinuation.create(spec.model, wire)
             var responseId: String? = null
@@ -268,6 +291,8 @@ class PlaygroundClient(
                 val continuingAtStart = continuation != null && continuation.number > 1
                 if (!eligible(account)) {
                     if (continuingAtStart) throw GatewayFailure(503, "账号状态已变更，本次调用已停止。")
+                    val latest = state.account(account.id) ?: account
+                    trace.skipped(account.label, skipReason(latest, System.currentTimeMillis()) ?: "账号状态已变更")
                     break
                 }
                 var roundProduced = false
@@ -369,9 +394,12 @@ class PlaygroundClient(
                     val continuingOutput = continuation != null && continuation.number > 1
                     if (error is AccountUnavailable || currentAccount(account) == null) {
                         if (roundProduced || continuingOutput) throw GatewayFailure(503, "账号状态已变更，本次调用已停止。")
+                        val latest = state.account(account.id) ?: account
+                        trace.skipped(account.label, skipReason(latest, System.currentTimeMillis()) ?: "账号状态已变更")
                         break
                     }
                     val failure = error as? GatewayFailure ?: classifyUpstreamTransportFailure(error, hadOutput = roundProduced)
+                    trace.attemptFailed(account.label, failure.message.orEmpty().ifBlank { "HTTP ${failure.status}" })
                     if (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.REGION) {
                         pauseForRegion()
                     }
@@ -384,18 +412,20 @@ class PlaygroundClient(
                     if (!roundProduced && !refreshed && authenticationFailure) {
                         refreshed = true
                         reload = true
-                        trace.retry("刷新登录态")
+                        trace.retry("${account.label} · 刷新登录后重试")
                         continue
                     }
                     if (!roundProduced && retries > 0 && failure is UpstreamFailure && failure.kind in setOf(UpstreamFailureKind.TEMPORARY_LIMIT, UpstreamFailureKind.HIGH_DEMAND)) {
                         delay(settings.retryIntervalMs.toLong())
                         if (!eligible(account)) {
                             if (continuingOutput) throw failure
+                            val latest = state.account(account.id) ?: account
+                            trace.skipped(account.label, skipReason(latest, System.currentTimeMillis()) ?: "账号状态已变更")
                             break
                         }
                         retries--
                         reload = false
-                        trace.retry("HTTP ${failure.status}")
+                        trace.retry("${account.label} · 等待 ${settings.retryIntervalMs} ms 后重试（HTTP ${failure.status}）")
                         continue
                     }
                     if (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.DAILY_LIMIT) {
@@ -417,6 +447,7 @@ class PlaygroundClient(
                     }
                     val marksLoginRequired = (failure.status == 401 || failure is AuthRequiredFailure) && refreshed
                     val durableStateChanged = marksLoginRequired || newVerification != null || newCooldown != null
+                    var appliedCooldownUntil: Long? = null
                     state.updateAccount(account.id, account.revision, persist = durableStateChanged) { current ->
                         if (!current.enabled || signer.isEditing(account.id)) return@updateAccount current
                         var result = current.copy(failures = saturatingIncrement(current.failures))
@@ -426,9 +457,15 @@ class PlaygroundClient(
                             val existing = result.cooldowns[model]
                             if (existing == null || existing.until < newCooldown.until) {
                                 result = result.copy(cooldowns = result.cooldowns + (model to newCooldown))
+                                appliedCooldownUntil = newCooldown.until
+                            } else {
+                                appliedCooldownUntil = existing.until
                             }
                         }
                         result
+                    }
+                    appliedCooldownUntil?.let { until ->
+                        trace.cooledDown(account.label, model, formatCooldownTime(until))
                     }
                     if (roundProduced || continuingOutput) throw failure
                     break
@@ -454,9 +491,9 @@ class PlaygroundClient(
         if (required != null) return GatewayFailure(403, "此模型需要 ${required.label} 账号。")
         val verification = usable.firstNotNullOfOrNull { it.verification }
         if (verification != null) return GatewayFailure(403, verification)
-        if (usable.any { it.loginRequired }) return GatewayFailure(401, "认证失败，请重新登录 Google 账号。")
+        if (usable.any { it.loginRequired }) return GatewayFailure(503, "账号登录已失效，请重新登录 Google 账号。")
         if (accounts.isNotEmpty()) return GatewayFailure(503, "此模型暂无可用账号。")
-        return GatewayFailure(401, "请先添加并登录 Google 账号。")
+        return GatewayFailure(503, "暂无可用账号，请先添加并登录 Google 账号。")
     }
 
     private suspend fun acceptCookies(
@@ -568,6 +605,21 @@ class PlaygroundClient(
                 continuation.resume(response) { _, value, _ -> closeResponseOffMain(value) }
             }
         })
+    }
+    private fun formatCooldownTime(untilMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        val zone = ZoneId.systemDefault()
+        val nowDate = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        val target = Instant.ofEpochMilli(untilMs).atZone(zone)
+        return if (target.toLocalDate() == nowDate) {
+            COOLDOWN_TIME_FORMAT.format(target)
+        } else {
+            COOLDOWN_DATE_TIME_FORMAT.format(target)
+        }
+    }
+
+    private companion object {
+        val COOLDOWN_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
+        val COOLDOWN_DATE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("M/d HH:mm", Locale.ROOT)
     }
 }
 

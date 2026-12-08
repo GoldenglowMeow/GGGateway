@@ -176,6 +176,7 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
     val startupFailure by runtime.startupFailure.collectAsStateWithLifecycle()
     val storageFailure by runtime.storageFailure.collectAsStateWithLifecycle()
     val tunnelStatus by runtime.tunnelStatus.collectAsStateWithLifecycle()
+    val overlayGranted by runtime.overlayPermissionGranted.collectAsStateWithLifecycle()
     val needsRecovery by runtime.settingsRecoveryRequired.collectAsStateWithLifecycle()
     val webViewIssue by runtime.webViewSupportIssue.collectAsStateWithLifecycle()
     val key = LocalApiKey.normalize(preferences.config.apiKey).takeIf { !needsRecovery && LocalApiKey.valid(it) }
@@ -243,6 +244,21 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
                     }
                     DashboardNotice("${attention.size} 个账号需要处理", detail, pendingAccountColor(), icon = Icons.Outlined.Warning) {
                         TextButton(onClick = { nav.select(MainTab.ACCOUNTS) }, contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)) { Text("去处理") }
+                    }
+                }
+            }
+            if (preferences.config.floatingOverlay && !overlayGranted) {
+                item {
+                    DashboardNotice(
+                        "后台保活异常",
+                        "未授予悬浮窗权限，悬浮窗保活未生效。",
+                        pendingAccountColor(),
+                        icon = Icons.Outlined.Warning,
+                    ) {
+                        TextButton(
+                            onClick = { nav.open(Page.SettingsBackground) },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                        ) { Text("前往设置") }
                     }
                 }
             }
@@ -344,7 +360,7 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
                         Text(
                             if (needsRecovery) "暂不可用" else maskedApiKey(key),
                             modifier = Modifier.weight(1f),
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = if (!needsRecovery && key != null) FontFamily.Monospace else null,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.End,

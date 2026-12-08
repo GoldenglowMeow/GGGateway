@@ -1418,5 +1418,130 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun invocationTimelineRecordsReceivedResolvedSkippedAttemptFailedCooldownAndSwitchEvents() = runBlocking {
+        val disabled = Account(label = "disabled-acc", signedIn = true, enabled = false)
+        val limited = Account(label = "limited", signedIn = true)
+        val healthy = Account(label = "healthy", signedIn = true)
+        fixture(
+            listOf(disabled, limited, healthy),
+            generationReply = { cookie ->
+                if (cookie.contains("limited")) {
+                    429 to """{"error":{"message":"Quota exceeded"}}"""
+                } else {
+                    200 to batch(frame("ok", 1))
+                }
+            },
+        ) { service ->
+            val reply = service.request("/v1/chat/completions", chat)
+            assertEquals(200, reply.statusCode())
+            withTimeout(5_000) { service.invocations.revision.first { it > 0 } }
+            val summary = service.invocations.query(0).first()
+            val detail = service.invocations.detail(summary.id)
+            assertNotNull(detail)
+            val titles = detail.events.map { it.title }
+
+            assertEquals("收到请求", titles.first())
+            assertEquals("POST /v1/chat/completions", detail.events.first().detail)
+            assertTrue(detail.events.any { it.title == "解析模型" && it.detail == "pg-gemini-4-neon → gemini-4-neon" })
+            assertTrue(detail.events.any { it.title == "跳过账号" && it.detail == "disabled-acc · 已停用" })
+            assertTrue(detail.events.any { it.title == "选中账号" && it.detail.contains("limited") })
+            assertTrue(detail.events.any { it.title == "上游尝试失败" && it.detail.startsWith("limited · ") })
+            assertTrue(detail.events.any { it.title == "模型冷却" && it.detail.contains("limited · gemini-4-neon · ") && it.detail.endsWith("恢复") })
+            assertTrue(detail.events.any { it.title == "切换账号" && it.detail.contains("healthy") })
+            assertTrue(titles.indexOf("上游尝试失败") < titles.indexOf("模型冷却"))
+            assertTrue(titles.indexOf("模型冷却") < titles.indexOf("切换账号"))
+            assertEquals("请求完成", titles.last())
+        }
+    }
+
+    @Test fun emptyApiKeyAllowsLoopbackOnlyBlocksCrossOriginAndAutoGeneratesWhenLanOrTunnelEnabled() = runBlocking {
+        // 1. normalized() preserves empty key when LAN & tunnel are off, and auto-generates when either turns on.
+        val localOnly = GatewayConfig(apiKey = "", allowLan = false, cloudflareTunnelEnabled = false).normalized()
+        assertEquals("", localOnly.apiKey)
+        val lanConfig = localOnly.copy(allowLan = true).normalized()
+        assertTrue(LocalApiKey.valid(lanConfig.apiKey))
+        val tunnelConfig = localOnly.copy(cloudflareTunnelEnabled = true).normalized()
+        assertTrue(LocalApiKey.valid(tunnelConfig.apiKey))
+
+        // 2. With empty key on loopback-only, local requests without key succeed (200),
+        // while cross-origin browser requests (web origin or Origin: null) are rejected with 403.
+        fixture(emptyList(), settings = { it.copy(apiKey = "", allowLan = false, cloudflareTunnelEnabled = false) }) { service ->
+            assertEquals(200, service.request("/v1/models", key = null).statusCode())
+            assertEquals(403, service.request("/v1/models", key = null, origin = "https://example.com").statusCode())
+            assertEquals(403, service.request("/v1/models", key = null, origin = "null").statusCode())
+            assertEquals(403, service.request("/v1/models", method = "OPTIONS", key = null, origin = "https://example.com").statusCode())
+        }
+    }
+
+    @Test fun exportClientRequestIncludesMethodPathAndSectionHeadersWhenRequestLineProvided() = runBlocking {
+        val account = Account(label = "export-fmt", signedIn = true)
+        fixture(listOf(account), settings = { it.copy(saveCaptures = true) }) { service ->
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            withTimeout(5_000) { service.invocations.revision.first { it > 0 } }
+            val captureId = assertNotNull(service.invocations.query(0).first().captureId)
+            val preview = assertNotNull(service.captures.preview(captureId))
+            val out = java.io.StringWriter()
+            assertTrue(
+                service.captures.exportClientRequest(
+                    captureId,
+                    preview.traffic.clientRequestHeaders,
+                    requestLine = "POST /v1/chat/completions",
+                ) { out },
+            )
+            val exported = out.toString()
+            assertTrue(exported.startsWith("POST /v1/chat/completions\n\n--- 请求头 ---\n"))
+            assertContains(exported, "\n\n--- 请求体 ---\n")
+            assertContains(exported, "pg-gemini-4-neon")
+        }
+    }
+
+    @Test fun loopbackIpCheckRejectsLanAddressesAndManySkippedAccountsKeepTimelineHead() = runBlocking {
+        // 1. Verify loopback IP validation handles IPv4, IPv6, IPv4-mapped IPv6, and rejects LAN/wildcard addresses.
+        assertTrue(isLoopbackIpAddress("127.0.0.1"))
+        assertTrue(isLoopbackIpAddress("127.0.1.1"))
+        assertTrue(isLoopbackIpAddress("::1"))
+        assertTrue(isLoopbackIpAddress("[::1]"))
+        assertTrue(isLoopbackIpAddress("::ffff:127.0.0.1"))
+        assertFalse(isLoopbackIpAddress("0.0.0.0"))
+        assertFalse(isLoopbackIpAddress("192.168.1.50"))
+        assertFalse(isLoopbackIpAddress("10.0.0.2"))
+        assertFalse(isLoopbackIpAddress("::ffff:192.168.1.50"))
+        assertFalse(isLoopbackIpAddress("fe80::1"))
+        assertFalse(isLoopbackIpAddress("localhost"))
+
+        // 2. When 150 disabled accounts are skipped before a healthy account, the 128-event cap
+        // must still retain the timeline head ("收到请求", "解析模型") and the tail ("选中账号", "请求完成").
+        val skipped = (1..150).map { idx -> Account(label = "disabled-$idx", signedIn = true, enabled = false) }
+        val healthy = Account(label = "healthy-tail", signedIn = true)
+        fixture(skipped + healthy) { service ->
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            withTimeout(5_000) { service.invocations.revision.first { it > 0 } }
+            val summary = service.invocations.query(0).first()
+            val detail = assertNotNull(service.invocations.detail(summary.id))
+            assertEquals(128, detail.events.size)
+            assertEquals("收到请求", detail.events[0].title)
+            assertEquals("POST /v1/chat/completions", detail.events[0].detail)
+            assertEquals("解析模型", detail.events[1].title)
+            assertEquals("pg-gemini-4-neon → gemini-4-neon", detail.events[1].detail)
+            assertTrue(detail.events.any { it.title == "选中账号" && it.detail.contains("healthy-tail") })
+            assertEquals("请求完成", detail.events.last().title)
+        }
+    }
+
+    @Test fun noAvailableAccountsReturns503InsteadOf401() = runBlocking {
+        fixture(emptyList()) { service ->
+            assertEquals(503, service.request("/v1/chat/completions", chat).statusCode())
+        }
+        val disabled = Account(label = "off", signedIn = true, enabled = false)
+        fixture(listOf(disabled)) { service ->
+            assertEquals(503, service.request("/v1/chat/completions", chat).statusCode())
+        }
+        val relogin = Account(label = "expired", signedIn = true)
+        fixture(listOf(relogin)) { service ->
+            service.state.updateAccount(relogin.id) { it.copy(loginRequired = true) }
+            assertEquals(503, service.request("/v1/chat/completions", chat).statusCode())
+        }
+    }
+
     private val chat = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}]}"""
 }

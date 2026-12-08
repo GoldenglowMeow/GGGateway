@@ -166,7 +166,12 @@ internal sealed interface Page {
     data class QuotaEdit(val upstreamModel: String, val tier: AccountTier) : Page { override val title = "编辑上限" }
 }
 
-internal data class CaptureExport(val captureId: String, val content: String, val readClientRequest: Boolean = false)
+internal data class CaptureExport(
+    val captureId: String,
+    val content: String,
+    val readClientRequest: Boolean = false,
+    val requestLine: String = "",
+)
 
 internal class BridgeNavigation {
     private val history = mutableStateListOf<Page>()
@@ -399,10 +404,16 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                             }
                         },
                         actions = {
-                            when (nav.page) {
+                            when (val page = nav.page) {
                                 Page.Models -> CatalogToolbar(catalogAccounts, phase)
-                                Page.Key -> KeyEditorToolbar(runtime, nav)
+                                Page.Key -> KeyEditorToolbar(runtime, nav, settings.config)
                                 Page.CloudflareTunnel -> CloudflareTunnelToolbar(runtime, nav)
+                                is Page.Invocation -> IconButton(onClick = {
+                                    copyText(context, "请求 ID", page.id)
+                                    toast("已复制请求 ID")
+                                }) {
+                                    Icon(BridgeIcons.Copy, "复制请求 ID")
+                                }
                                 is Page.QuotaEdit -> TextButton(
                                     onClick = { nav.quotaEditSave?.invoke() },
                                     enabled = nav.quotaEditCanSave && !nav.pageBusy,
@@ -445,7 +456,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         is Page.Web -> AccountWebScreen(runtime, nav, page)
                         is Page.Invocation -> InvocationScreen(runtime, nav, page.id)
                         is Page.Capture -> CaptureScreen(runtime, nav, page.id)
-                        Page.Key -> KeyEditor(nav)
+                        Page.Key -> KeyEditor(nav, settings.config)
                         Page.CloudflareTunnel -> CloudflareTunnelEditor(runtime, nav, settings.config)
                         Page.SettingsAccess -> SettingsAccessScreen(runtime, nav, settings.config)
                         Page.SettingsTunnel -> SettingsTunnelScreen(runtime, nav, settings.config)

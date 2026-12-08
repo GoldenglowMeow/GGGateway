@@ -156,7 +156,13 @@ data class GatewayConfig(
     }
 
     fun normalized(): GatewayConfig {
-        val key = LocalApiKey.normalize(apiKey).takeIf(LocalApiKey::valid) ?: LocalApiKey.generate()
+        val normalizedKey = LocalApiKey.normalize(apiKey)
+        val requiresKey = allowLan || cloudflareTunnelEnabled
+        val key = when {
+            normalizedKey.isEmpty() && !requiresKey -> ""
+            LocalApiKey.valid(normalizedKey) -> normalizedKey
+            else -> LocalApiKey.generate()
+        }
         val rawTunnel = cloudflareTunnelToken.trim()
         val cleanedTunnel = if (rawTunnel.isEmpty()) "" else (CloudflareTunnelToken.extractRawToken(rawTunnel) ?: rawTunnel)
         val validTunnel = cleanedTunnel.isNotEmpty() && runCatching { CloudflareTunnelToken.parse(cleanedTunnel) }.isSuccess

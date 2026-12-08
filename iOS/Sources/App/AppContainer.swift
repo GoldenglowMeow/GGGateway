@@ -276,7 +276,7 @@ final class AppContainer: ObservableObject {
         !cloudflareTunnelToken.isEmpty && (try? CloudflareTunnelToken.parse(cloudflareTunnelToken)) != nil
     }
 
-    func saveCloudflareTunnelToken(_ rawInput: String, enableTunnelIfValid: Bool = false) throws {
+    func saveCloudflareTunnelToken(_ rawInput: String) throws {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             guard store.saveCloudflareTunnelToken("") else {
@@ -295,16 +295,7 @@ final class AppContainer: ObservableObject {
             throw TunnelTokenStorageError.saveFailed
         }
         cloudflareTunnelToken = parsed.rawToken
-        if enableTunnelIfValid {
-            var updated = config
-            if LocalAPIKey.normalized(updated.localAPIKey).isEmpty {
-                updated.localAPIKey = LocalAPIKey.generate()
-            }
-            updated.cloudflareTunnelEnabled = true
-            config = updated
-        } else {
-            syncTunnelRuntime()
-        }
+        syncTunnelRuntime()
     }
 
     func retryCloudflareTunnel() {

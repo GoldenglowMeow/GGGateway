@@ -1059,20 +1059,34 @@ class RawTrafficStore(private val dir: File, private val config: () -> GatewayCo
         }
     }
 
-    suspend fun exportClientRequest(id: String, headers: String, destination: () -> Writer): Boolean = withContext(Dispatchers.IO) {
+    suspend fun exportClientRequest(
+        id: String,
+        headers: String,
+        requestLine: String = "",
+        destination: () -> Writer,
+    ): Boolean = withContext(Dispatchers.IO) {
         val source = file(id) ?: return@withContext false
         val input = try { source.inputStream() } catch (_: FileNotFoundException) { return@withContext false }
         val context = currentCoroutineContext()
         input.use {
             val body = it.openClientRequestBody(context::ensureActive)
             val first = body?.read() ?: -1
-            if (headers.isBlank() && first < 0) return@withContext false
+            if (requestLine.isBlank() && headers.isBlank() && first < 0) return@withContext false
             destination().use { output ->
+                var wrote = false
+                if (requestLine.isNotBlank()) {
+                    output.write(requestLine)
+                    wrote = true
+                }
                 if (headers.isNotBlank()) {
+                    if (wrote) output.write("\n\n")
+                    if (requestLine.isNotBlank()) output.write("--- 请求头 ---\n")
                     output.write(headers)
-                    if (first >= 0) output.write("\n\n")
+                    wrote = true
                 }
                 if (first >= 0) {
+                    if (wrote) output.write("\n\n")
+                    if (requestLine.isNotBlank()) output.write("--- 请求体 ---\n")
                     output.write(first)
                     requireNotNull(body).copyTo(output)
                 }

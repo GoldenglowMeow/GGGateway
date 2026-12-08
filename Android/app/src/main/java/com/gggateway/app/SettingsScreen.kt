@@ -323,7 +323,12 @@ internal fun SettingsAccessScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                 subtitle = if (config.allowLan && lanIp != null) "http://$lanIp:${config.port}" else null,
                 subtitleMonospaced = true,
             ) { enabled ->
-                save { it.copy(allowLan = enabled) }
+                if (enabled && key == null) {
+                    save { it.copy(allowLan = true, apiKey = LocalApiKey.generate()) }
+                    toast("已开启局域网访问并自动生成 API Key")
+                } else {
+                    save { it.copy(allowLan = enabled) }
+                }
             }
             SettingsDescription("开启后，同局域网设备（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）可通过局域网地址与 API Key 接入（明文 HTTP，仅建议在可信网络使用）。")
             HorizontalDivider()
@@ -410,11 +415,13 @@ internal fun SettingsTunnelScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
             ToggleSetting("启用 Cloudflare Tunnel", config.cloudflareTunnelEnabled) { enabled ->
                 if (!enabled) {
                     save { it.copy(cloudflareTunnelEnabled = false) }
-                } else if (key == null) {
-                    toast("请先配置有效的 API Key")
                 } else if (!hasValidTunnelToken) {
+                    toast("请先配置 Tunnel Token")
                     nav.tunnelTokenDraft = config.cloudflareTunnelToken
                     nav.open(Page.CloudflareTunnel)
+                } else if (key == null) {
+                    save { it.copy(cloudflareTunnelEnabled = true, apiKey = LocalApiKey.generate()) }
+                    toast("已开启公网隧道并自动生成 API Key")
                 } else {
                     save { it.copy(cloudflareTunnelEnabled = true) }
                 }
@@ -631,7 +638,7 @@ internal fun SettingsInvocationsScreen(runtime: BridgeRuntime, config: GatewayCo
             ChoiceSetting("存储上限", config.invocationLimitMB, listOf(10, 20, 50, 100, 200, 500), { "$it MB" }) { mb ->
                 save { it.copy(invocationLimitMB = mb) }
             }
-            ChoiceSetting("保留时间", config.invocationDays, listOf(1, 3, 7, 14, 30, 60, 90), { "$it 天" }) { days ->
+            ChoiceSetting("保留时间", config.invocationDays, listOf(1, 3, 7, 14, 30, 60, 90, 180), { "$it 天" }) { days ->
                 save { it.copy(invocationDays = days) }
             }
         }
@@ -752,7 +759,7 @@ internal fun SettingsCapturesScreen(runtime: BridgeRuntime, config: GatewayConfi
             ToggleSetting("保存请求与响应", config.saveCaptures) { enabled ->
                 save { it.copy(saveCaptures = enabled) }
             }
-            ChoiceSetting("存储上限", config.captureLimitMB, listOf(50, 100, 200, 300, 500, 1024), { "$it MB" }) { mb ->
+            ChoiceSetting("存储上限", config.captureLimitMB, listOf(5, 10, 20, 50, 100, 200, 300, 500, 1024), { "$it MB" }) { mb ->
                 save { it.copy(captureLimitMB = mb) }
             }
             ChoiceSetting("保留时间", config.captureHours, listOf(1, 6, 12, 24, 72, 168, 336, 720), ::retentionHours) { hours ->
@@ -1492,9 +1499,11 @@ private fun usedMegabytes(bytes: Long): String {
 }
 
 @Composable
-internal fun KeyEditorToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
+internal fun KeyEditorToolbar(runtime: BridgeRuntime, nav: BridgeNavigation, config: GatewayConfig) {
     val toast = LocalToast.current
-    val key = nav.keyDraft.trim()
+    val key = LocalApiKey.normalize(nav.keyDraft)
+    val allowEmpty = !config.allowLan && !config.cloudflareTunnelEnabled
+    val canSave = ((key.isEmpty() && allowEmpty) || LocalApiKey.valid(key)) && !nav.pageBusy
     TextButton(onClick = {
         nav.pageBusy = true
         runtime.scope.perform(runtime) {
@@ -1503,36 +1512,49 @@ internal fun KeyEditorToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
                 nav.keyDraft = ""
                 nav.pageBusy = false
                 nav.back()
-                toast("已保存 API Key")
+                toast(if (key.isEmpty()) "已清空 API Key（仅本机免密）" else "已保存 API Key")
             } finally { nav.pageBusy = false }
         }
-    }, enabled = LocalApiKey.valid(key) && !nav.pageBusy) { Text("保存") }
+    }, enabled = canSave) { Text("保存") }
 }
 
 @Composable
-internal fun KeyEditor(nav: BridgeNavigation) {
+internal fun KeyEditor(nav: BridgeNavigation, config: GatewayConfig) {
     val context = LocalContext.current
     val toast = LocalToast.current
+    val normalized = LocalApiKey.normalize(nav.keyDraft)
+    val allowEmpty = !config.allowLan && !config.cloudflareTunnelEnabled
+    val errorText = when {
+        normalized.isEmpty() && !allowEmpty -> "开启局域网访问或隧道时 API Key 不能为空"
+        normalized.isNotEmpty() && !LocalApiKey.valid(normalized) -> "API Key 只能使用英文字母、数字和英文符号"
+        else -> null
+    }
     Column(Modifier.fillMaxSize().padding(16.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         OutlinedTextField(
             value = nav.keyDraft,
             onValueChange = { nav.keyDraft = it },
             modifier = Modifier.fillMaxWidth().weight(1f),
             label = { Text("API Key") },
-            isError = !LocalApiKey.valid(nav.keyDraft.trim()),
+            isError = errorText != null,
             enabled = !nav.pageBusy,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
         )
-        if (!LocalApiKey.valid(nav.keyDraft.trim())) {
-            Text("API Key 只能使用英文字母、数字和英文符号", color = MaterialTheme.colorScheme.error)
+        if (errorText != null) {
+            Text(errorText, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        } else if (allowEmpty) {
+            Text(
+                "留空时仅允许本机回环免密钥调用；开启局域网访问或隧道时会自动生成随机 API Key。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(onClick = { nav.keyDraft = LocalApiKey.generate() }, enabled = !nav.pageBusy, modifier = Modifier.weight(1f)) {
                 Text("随机生成")
             }
             FilledTonalButton(
-                onClick = { copyText(context, "API Key", nav.keyDraft.trim(), sensitive = true); toast("已复制 API Key") },
-                enabled = LocalApiKey.valid(nav.keyDraft.trim()),
+                onClick = { copyText(context, "API Key", normalized, sensitive = true); toast("已复制 API Key") },
+                enabled = LocalApiKey.valid(normalized),
                 modifier = Modifier.weight(1f),
             ) { Text("复制") }
         }
@@ -1564,12 +1586,9 @@ internal fun CloudflareTunnelToolbar(runtime: BridgeRuntime, nav: BridgeNavigati
                     } else {
                         val token = requireNotNull(parsed)
                         runtime.saveConfig {
-                            it.copy(
-                                cloudflareTunnelToken = token.rawToken,
-                                cloudflareTunnelEnabled = true,
-                            )
+                            it.copy(cloudflareTunnelToken = token.rawToken)
                         }
-                        toast("已保存并启用 Cloudflare Tunnel")
+                        toast("已保存 Tunnel Token")
                     }
                     nav.tunnelTokenDraft = ""
                     nav.pageBusy = false
@@ -1607,7 +1626,7 @@ internal fun CloudflareTunnelEditor(runtime: BridgeRuntime, nav: BridgeNavigatio
             Text(parseError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         } else if (parsed != null) {
             Text(
-                "已识别隧道 ID：${parsed.tunnelId}（保存后自动启用）",
+                "已识别隧道 ID：${parsed.tunnelId}",
                 color = MaterialTheme.colorScheme.primary,
                 style = MaterialTheme.typography.bodySmall,
             )

@@ -900,6 +900,8 @@ internal fun AccountWebScreen(runtime: BridgeRuntime, nav: BridgeNavigation, rou
         }
     }
     val browser = display?.page
+    val pageStatuses by runtime.signers.pageStatuses.collectAsStateWithLifecycle()
+    val detailStatus = pageStatuses[route.accountId]?.takeIf { it.isNotBlank() }
     val open = browser?.isOpen?.collectAsStateWithLifecycle()?.value == true
     val loading = browser?.loading?.collectAsStateWithLifecycle()?.value == true
     val ready = browser?.isSignerReady?.collectAsStateWithLifecycle()?.value == true
@@ -934,6 +936,14 @@ internal fun AccountWebScreen(runtime: BridgeRuntime, nav: BridgeNavigation, rou
                         enabled = !opening && working == null && !regionPaused,
                     ) { Text("刷新会话") }
                     TextButton(onClick = { runAction(AccountWebAction.RELOAD) }, enabled = !opening && working == null) { Text("重载") }
+                }
+                if (detailStatus != null && detailStatus != status) {
+                    Text(
+                        "状态：$detailStatus",
+                        modifier = Modifier.padding(bottom = 8.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 notice?.let {
                     AccountNotice(it, MaterialTheme.colorScheme.error)

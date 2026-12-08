@@ -26,7 +26,7 @@ internal class InvocationTrace(
         private set
     val durationMs: Long get() = clockMs()
 
-    init { event("收到请求") }
+    init { event("收到请求", if (initial.path.isNotBlank()) "POST ${initial.path}" else "") }
 
     companion object {
         private fun defaultClock(): () -> Long {
@@ -42,8 +42,18 @@ internal class InvocationTrace(
     }
 
     fun event(title: String, detail: String = "") = update { current ->
-        current.copy(events = (current.events + InvocationEvent(durationMs, title,
-            DiagnosticRedaction.sanitize(detail).takeUtf16Safe(512))).takeLast(128))
+        val next = InvocationEvent(durationMs, title, DiagnosticRedaction.sanitize(detail).takeUtf16Safe(512))
+        current.copy(events = appendEvent(current.events, next))
+    }
+
+    private fun appendEvent(existing: List<InvocationEvent>, next: InvocationEvent): List<InvocationEvent> {
+        if (existing.size < 128) return existing + next
+        // Retain the beginning ("收到请求", "解析模型", initial scheduling) and latest events.
+        return buildList(128) {
+            addAll(existing.subList(0, 96))
+            addAll(existing.subList(97, existing.size))
+            add(next)
+        }
     }
 
     fun enableQuotaTracking() {
@@ -175,6 +185,27 @@ internal class InvocationTrace(
         }
         event(if (switched) "切换账号" else "选中账号", "${strategy.label} · ${account.label}")
     }
+
+    fun resolved(
+        requestedModel: String,
+        upstreamModel: String,
+        thinkingLevel: String? = null,
+        thinkingDisabled: Boolean = false,
+    ) {
+        val thought = when {
+            !thinkingLevel.isNullOrBlank() -> " · 思考 $thinkingLevel"
+            thinkingDisabled -> " · 关闭思考"
+            else -> ""
+        }
+        event("解析模型", "$requestedModel → $upstreamModel$thought")
+    }
+
+    fun skipped(accountLabel: String, reason: String) = event("跳过账号", "$accountLabel · $reason")
+
+    fun attemptFailed(accountLabel: String, message: String) = event("上游尝试失败", "$accountLabel · $message")
+
+    fun cooledDown(accountLabel: String, model: String, recoveryTime: String) =
+        event("模型冷却", "$accountLabel · $model · $recoveryTime 恢复")
 
     fun retry(reason: String) {
         update { it.copy(retryCount = it.retryCount + 1) }
@@ -310,7 +341,7 @@ internal class InvocationTrace(
         val completed = record.copy(status = status, httpStatus = httpStatus, error = sanitized, durationMs = durationMs,
             clientFinishReason = clientFinishReason, errorStatus = errorStatus,
             captureId = captureId, groundingSources = grounding,
-            events = (record.events + InvocationEvent(durationMs, label, sanitized?.takeUtf16Safe(512) ?: "HTTP $httpStatus")).takeLast(128))
+            events = appendEvent(record.events, InvocationEvent(durationMs, label, sanitized?.takeUtf16Safe(512) ?: "HTTP $httpStatus")))
         store.finish(completed)
     }
 }

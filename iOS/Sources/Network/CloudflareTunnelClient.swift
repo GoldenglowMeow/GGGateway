@@ -8,6 +8,7 @@ import NIOCore
 import NIOHPACK
 import NIOHTTP2
 import NIOTransportServices
+import Security
 
 enum CloudflareTunnelPhase: String, Equatable, Sendable {
     case stopped
@@ -1279,21 +1280,46 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
         return true
     }
 
-    private static func classifyConnectError(_ error: Error, endpoint: TunnelEdgeEndpoint) -> String {
+    private static func formatConnectErrorDetail(_ error: Error) -> String {
+        if case ChannelError.connectTimeout = error {
+            return "ChannelError.connectTimeout"
+        }
+        if let nwError = error as? NWError {
+            switch nwError {
+            case .tls(let status):
+                let desc = (SecCopyErrorMessageString(status, nil) as String?)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let desc, !desc.isEmpty {
+                    return "NWError.tls(OSStatus=\(status), \(desc))"
+                }
+                return "NWError.tls(OSStatus=\(status))"
+            case .posix(let code):
+                return "NWError.posix(\(code.rawValue) \(code))"
+            case .dns(let code):
+                return "NWError.dns(\(code))"
+            default:
+                return "NWError(\(nwError))"
+            }
+        }
+        return "\(type(of: error)): \(error.localizedDescription)"
+    }
+
+    private static func classifyConnectError(_ error: Error, endpoint: TunnelEdgeEndpoint, connectHost: String? = nil) -> String {
+        let target = "\(connectHost ?? endpoint.host):\(endpoint.port)"
+        DiagnosticLogger.shared.warn("Tunnel", "连接诊断（\(target)）：\(formatConnectErrorDetail(error))")
         if case ChannelError.connectTimeout = error {
             return "连接 Cloudflare 边缘节点超时（TCP \(endpoint.port)），请检查网络或代理分流"
         }
         if let nwError = error as? NWError {
             switch nwError {
-            case .tls:
-                return "Cloudflare 边缘 TLS 握手失败。若使用 v2rayNG / Clash，请开启「仅用于路由（routeOnly）」、关闭流量探测，或在跳过探测域名中加入 h2.cftunnel.com，同时检查系统时间"
+            case .tls(let status):
+                return "Cloudflare 边缘 TLS 握手失败（OSStatus \(status)）。若代理客户端或节点开启了 TLS 嗅探覆写，请跳过探测 h2.cftunnel.com、关闭覆盖目标地址，或将隧道边缘网段设为直连，同时检查系统时间"
             case .posix(let code):
                 if code == .ECONNRESET || code == .EPIPE || code == .ECONNABORTED {
-                    return "与 Cloudflare 边缘握手中断（TCP \(endpoint.port)）。若使用 v2rayNG / Clash，请开启「仅用于路由（routeOnly）」、关闭流量探测，或在跳过探测域名中加入 h2.cftunnel.com"
+                    return "与 Cloudflare 边缘握手中断（TCP \(endpoint.port)，POSIX \(code.rawValue)）。若代理客户端或节点开启了流量嗅探覆写，请跳过探测 h2.cftunnel.com、关闭覆盖目标地址，或将隧道边缘网段设为直连"
                 }
-                return "无法连接 Cloudflare 边缘节点（TCP \(endpoint.port)），请检查网络或代理分流"
-            case .dns:
-                return "无法解析 Cloudflare 边缘节点域名，请检查网络或 DNS 配置"
+                return "无法连接 Cloudflare 边缘节点（TCP \(endpoint.port)，POSIX \(code.rawValue)），请检查网络或代理分流"
+            case .dns(let code):
+                return "无法解析 Cloudflare 边缘节点域名（DNS \(code)），请检查网络或 DNS 配置"
             default:
                 break
             }
@@ -1304,7 +1330,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
             return "无法连接 Cloudflare 边缘节点（TCP \(endpoint.port)），请检查网络或代理分流"
         }
         if lower.contains("ssl") || lower.contains("tls") || lower.contains("certificate") || lower.contains("trust") {
-            return "Cloudflare 边缘 TLS 握手失败。若使用 v2rayNG / Clash，请开启「仅用于路由（routeOnly）」或在跳过探测域名中加入 h2.cftunnel.com，同时检查系统时间"
+            return "Cloudflare 边缘 TLS 握手失败。若代理客户端或节点开启了 TLS 嗅探覆写，请跳过探测 h2.cftunnel.com、关闭覆盖目标地址，或将隧道边缘网段设为直连，同时检查系统时间"
         }
         return msg.isEmpty ? "与 Cloudflare 边缘连接失败" : msg
     }
@@ -1470,7 +1496,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 if state.1 {
                     return .failed(message: "检测到网络切换，正在重连", retryable: true, retryAfterSeconds: nil)
                 }
-                return .failed(message: CloudflareTunnelClient.classifyConnectError(error, endpoint: endpoint), retryable: true, retryAfterSeconds: nil)
+                return .failed(message: CloudflareTunnelClient.classifyConnectError(error, endpoint: endpoint, connectHost: connectHost), retryable: true, retryAfterSeconds: nil)
             }
 
             let postConnectOutcome: SessionOutcome? = lock.withLock {
@@ -1545,7 +1571,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
             if wasManual {
                 finished.resolve(.success(.stopped))
             } else if let error {
-                finished.resolve(.success(.failed(message: CloudflareTunnelClient.classifyConnectError(error, endpoint: endpoint), retryable: true, retryAfterSeconds: nil)))
+                finished.resolve(.success(.failed(message: CloudflareTunnelClient.classifyConnectError(error, endpoint: endpoint, connectHost: connectHost), retryable: true, retryAfterSeconds: nil)))
             } else {
                 finished.resolve(.success(.failed(message: "与 Cloudflare 边缘连接已断开", retryable: true, retryAfterSeconds: nil)))
             }

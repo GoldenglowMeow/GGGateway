@@ -741,7 +741,7 @@ class CloudflareTunnelClient(
         collect(error)
         val detail = parts.joinToString(" | ").ifBlank { error.javaClass.simpleName }
         val lower = detail.lowercase(Locale.ROOT)
-        logs?.log("Tunnel", "连接诊断（stage=${stage ?: "unknown"}）：$detail", LogLevel.DEBUG)
+        logs?.log("Tunnel", "连接诊断（stage=${stage ?: "unknown"}）：$detail", LogLevel.WARN)
         return when {
             "timed out" in lower || "timeout" in lower || "connection refused" in lower || "unreachable" in lower ->
                 "无法连接 Cloudflare 边缘节点（TCP ${endpoint.port}），请检查网络或代理分流"
