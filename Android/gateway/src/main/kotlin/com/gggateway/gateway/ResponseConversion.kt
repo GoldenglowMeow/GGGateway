@@ -236,7 +236,10 @@ internal class ResponseConversion(
 
     private fun openAITool(part: JsonObject, index: Int?) = objectOf("id" to value(part["functionCall"]["id"].text), "type" to value("function"),
         "index" to value(index), "function" to objectOf("name" to value(part["functionCall"]["name"].text),
-            "arguments" to value(part["functionCall"]["args"]?.toString() ?: "{}")))
+            "arguments" to value(part["functionCall"]["args"]?.toString() ?: "{}")),
+        "extra_content" to part["thoughtSignature"].text?.takeIf(String::isNotBlank)?.let {
+            objectOf("google" to objectOf("thoughtSignature" to value(it)))
+        })
 
     private suspend fun startOpenAI(emit: suspend (OutputEvent) -> Unit) {
         if (!started) {

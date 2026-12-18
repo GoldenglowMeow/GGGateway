@@ -985,6 +985,30 @@ class ProtocolTest {
         assertNotNull(parseStrictJsonOrNull(WireEncoder.encode(structuredGemini, "gemini-4-argon").toString()))
     }
 
+    @Test fun openAIToolCallsPreserveThoughtSignatureAndFallbackForHelium() {
+        val signatures = ThoughtSignatures()
+        val heliumSpec = ModelSpec("pg-gemini-helium", model("gemini-helium"), null)
+        val raw = parseJson(
+            """{"model":"pg-gemini-helium","messages":[
+                {"role":"user","content":"start"},
+                {"role":"assistant","tool_calls":[
+                    {"id":"call_ext","type":"function","function":{"name":"context","arguments":"{\"query\":\"init\"}"},"extra_content":{"google":{"thoughtSignature":"skip_thought_signature_validator"}}},
+                    {"id":"call_sig","type":"function","function":{"name":"context","arguments":"{\"query\":\"mid\"}"},"signature":"sig-from-field"}
+                ]},
+                {"role":"tool","tool_call_id":"call_ext","name":"context","content":"{}"},
+                {"role":"tool","tool_call_id":"call_sig","name":"context","content":"{}"},
+                {"role":"assistant","tool_calls":[
+                    {"id":"call_missing","type":"function","function":{"name":"context","arguments":"{\"query\":\"sync\"}"}}
+                ]},
+                {"role":"tool","tool_call_id":"call_missing","name":"context","content":"{}"}
+            ]}""",
+        ) as JsonObject
+        val gemini = RequestConversion.gemini(ApiProtocol.OPENAI, raw, heliumSpec, signatures)
+        assertEquals("skip_thought_signature_validator", gemini["contents"].at(1)["parts"].at(0)["thoughtSignature"].text)
+        assertEquals("sig-from-field", gemini["contents"].at(1)["parts"].at(1)["thoughtSignature"].text)
+        assertEquals("context_engineering_is_the_way_to_go", gemini["contents"].at(3)["parts"].at(0)["thoughtSignature"].text)
+    }
+
     @Test fun contentDigestMatchesOfficialPartSelection() {
         assertEquals(shaHex("SHA-256", ""), WireEncoder.contentDigest(JsonArray(emptyList())))
         val body = parseJson(

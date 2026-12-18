@@ -119,7 +119,7 @@ internal object RequestConversion {
                     if (id.isNotEmpty()) namesById[id] = name
                     val args = tool["function"]["arguments"]
                     val parsed = args as? JsonObject ?: args.text?.let { parseStrictJsonOrNull(it) as? JsonObject }
-                    add(functionCall(name, id, parsed))
+                    add(functionCall(name, id, parsed, extractToolSignature(tool, message)))
                 }
             }
             if (parts.isEmpty()) continue
@@ -209,8 +209,22 @@ internal object RequestConversion {
         return inline(header.removeSuffix(";base64").ifBlank { "application/octet-stream" }, url.substring(comma + 1))
     }
 
-    private fun functionCall(name: String, id: String, args: JsonObject?) = objectOf("functionCall" to objectOf(
-        "name" to value(name), "id" to value(id.takeIf(String::isNotEmpty)), "args" to (args ?: JsonObject(emptyMap()))))
+    private fun extractToolSignature(tool: JsonElement, message: JsonElement): String? = listOf(
+        tool["extra_content"]["google"]["thoughtSignature"].text,
+        tool["extra_content"]["google"]["thought_signature"].text,
+        tool["thoughtSignature"].text,
+        tool["thought_signature"].text,
+        tool["signature"].text,
+        message["thoughtSignature"].text,
+        message["thought_signature"].text,
+    ).firstOrNull { !it.isNullOrBlank() }?.trim()
+
+    private fun functionCall(name: String, id: String, args: JsonObject?, thoughtSignature: String? = null) = objectOf(
+        "functionCall" to objectOf(
+            "name" to value(name), "id" to value(id.takeIf(String::isNotEmpty)), "args" to (args ?: JsonObject(emptyMap())),
+        ),
+        "thoughtSignature" to value(thoughtSignature?.takeIf(String::isNotBlank)),
+    )
 
     private fun toolResult(id: String, name: String, body: JsonElement?): List<JsonObject> {
         val input = if (body is JsonArray) value(textParts(body).joinToString("\n")) else body.present
@@ -322,7 +336,7 @@ internal object RequestConversion {
         val lastUser = contents.indexOfLast { content ->
             content["role"].text.equals("user", true) && content["parts"].items.isNotEmpty() && content["parts"].items.none { it["functionResponse"] is JsonObject }
         }
-        val requires = model.startsWith("gemini-3") || model.startsWith("gemini-4")
+        val requires = model.startsWith("gemini-3") || model.startsWith("gemini-4") || model.startsWith("gemini-helium")
         return contents.mapIndexed { index, content ->
             if (content !is JsonObject) return@mapIndexed content
             var first = true
