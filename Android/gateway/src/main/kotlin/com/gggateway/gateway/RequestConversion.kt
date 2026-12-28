@@ -32,7 +32,13 @@ internal object RequestConversion {
     private const val UNSUPPORTED_FILE_URI_MESSAGE =
         "不支持通过 file_data 传入外部链接或文件 URI，请改用 inline_data（Base64）传入"
 
-    fun gemini(protocol: ApiProtocol, raw: JsonObject, spec: ModelSpec, signatures: ThoughtSignatures): JsonObject {
+    fun gemini(
+        protocol: ApiProtocol,
+        raw: JsonObject,
+        spec: ModelSpec,
+        signatures: ThoughtSignatures,
+        cleanToolSchemas: Boolean = true,
+    ): JsonObject {
         val converted = when (protocol) {
             ApiProtocol.GEMINI -> normalize(raw, GeminiContext.REQUEST)
             else -> messages(raw, spec)
@@ -82,8 +88,14 @@ internal object RequestConversion {
             legacyThinkingBudget(requestedLevel)?.let { thinking["thinkingBudget"] = requireNotNull(value(it)) }
         }
         config["thinkingConfig"] = JsonObject(thinking)
-        return JsonObject(converted.fields + mapOf("contents" to JsonArray(inject(contents, spec.model, signatures)),
-            "generationConfig" to JsonObject(config)))
+        val updates = buildMap<String, JsonElement> {
+            put("contents", JsonArray(inject(contents, spec.model, signatures)))
+            put("generationConfig", JsonObject(config))
+            if (cleanToolSchemas) {
+                cleanTools(converted["tools"])?.let { put("tools", it) }
+            }
+        }
+        return JsonObject(converted.fields + updates)
     }
 
     private fun messages(request: JsonObject, spec: ModelSpec): JsonObject {
@@ -311,11 +323,54 @@ internal object RequestConversion {
             if (type != "function") return@mapNotNull null
             val fields = tool["function"]
             val name = fields["name"].text?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
-            objectOf("name" to value(name), "description" to value(fields["description"].text),
-                "parameters" to fields["parameters"].present)
+            val params = listOf("parameters", "parametersJsonSchema", "parameters_json_schema")
+                .firstNotNullOfOrNull { (fields[it] as? JsonObject)?.takeIf(JsonObject::isNotEmpty) }
+                ?: listOf("parameters", "parametersJsonSchema", "parameters_json_schema")
+                    .firstNotNullOfOrNull { fields[it] as? JsonObject }
+            objectOf(
+                "name" to value(name),
+                "description" to value(fields["description"].text),
+                "parameters" to params,
+            )
         }
         if (search) add(objectOf("googleSearch" to JsonObject(emptyMap())))
         if (declarations.isNotEmpty()) add(objectOf("functionDeclarations" to JsonArray(declarations)))
+    }
+
+    private fun cleanTools(tools: JsonElement?): JsonArray? {
+        val list = tools as? JsonArray ?: return null
+        return JsonArray(list.map { tool ->
+            if (tool !is JsonObject) return@map tool
+            val declarations = tool["functionDeclarations"] as? JsonArray ?: return@map tool
+            val cleanedDeclarations = JsonArray(declarations.map { declaration ->
+                if (declaration !is JsonObject) return@map declaration
+                val rawSchema = listOf("parameters", "parametersJsonSchema", "parameters_json_schema")
+                    .firstNotNullOfOrNull { (declaration[it] as? JsonObject)?.takeIf(JsonObject::isNotEmpty) }
+                    ?: listOf("parameters", "parametersJsonSchema", "parameters_json_schema")
+                        .firstNotNullOfOrNull { declaration[it] as? JsonObject }
+                if (rawSchema == null) {
+                    if ("parametersJsonSchema" in declaration || "parameters_json_schema" in declaration) {
+                        val updated = declaration.toMutableMap()
+                        updated.remove("parametersJsonSchema")
+                        updated.remove("parameters_json_schema")
+                        JsonObject(updated)
+                    } else {
+                        declaration
+                    }
+                } else {
+                    val updated = declaration.toMutableMap()
+                    updated.remove("parametersJsonSchema")
+                    updated.remove("parameters_json_schema")
+                    if (rawSchema.isEmpty()) {
+                        updated.remove("parameters")
+                    } else {
+                        updated["parameters"] = ToolSchema.cleanToolSchema(rawSchema)
+                    }
+                    JsonObject(updated)
+                }
+            })
+            JsonObject(tool + ("functionDeclarations" to cleanedDeclarations))
+        })
     }
 
     private fun toolChoice(choice: JsonElement?): JsonObject? {
