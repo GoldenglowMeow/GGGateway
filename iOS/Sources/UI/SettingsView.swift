@@ -386,12 +386,15 @@ private struct SettingsAccessView: View {
             Toggle("兼容非标准请求路径", isOn: $container.config.compatibleRoutes)
                 .listRowBackground(AppTheme.surface)
 
+            Toggle("自动清洗工具 Schema", isOn: $container.config.autoCleanToolSchema)
+                .listRowBackground(AppTheme.surface)
+
             Toggle("流式空闲心跳", isOn: $container.config.sseKeepaliveEnabled)
                 .listRowBackground(AppTheme.surface)
         } header: {
             Text("本地服务")
         } footer: {
-            Text("「允许局域网访问」开启后，同局域网设备（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）可通过局域网地址与 API Key 接入；「兼容非标准请求路径」可在地址多填或漏填 /v1、/v1beta 时正常调用；「流式空闲心跳」在模型长时间思考或停顿时定时保活，防止流式连接被代理断开。")
+            Text("「允许局域网访问」开启后，同局域网设备（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）可通过局域网地址与 API Key 接入；「兼容非标准请求路径」可在地址多填或漏填 /v1、/v1beta 时正常调用；「自动清洗工具 Schema」会自动清洗 OpenAI 与 Gemini 工具定义中的不兼容 JSON Schema 关键字并将 parametersJsonSchema 转为 parameters；「流式空闲心跳」在模型长时间思考或停顿时定时保活，防止流式连接被代理断开。")
         }
     }
 

@@ -51,7 +51,8 @@ final class ProtocolRegressionTests: XCTestCase {
         let toolResult = result["contents"]?[2]?["parts"]
         XCTAssertEqual(toolResult?[0]?["functionResponse"]?["response"]?["mime_type"], .string("text/plain"))
         XCTAssertEqual(toolResult?[1]?["inlineData"]?["mimeType"], .string("image/png"))
-        let schema = result["tools"]?[0]?["functionDeclarations"]?[0]?["parametersJsonSchema"]
+        XCTAssertNil(result["tools"]?[0]?["functionDeclarations"]?[0]?["parametersJsonSchema"])
+        let schema = result["tools"]?[0]?["functionDeclarations"]?[0]?["parameters"]
         XCTAssertEqual(schema?["properties"]?["top_k"]?["type"], .string("INTEGER"))
         XCTAssertEqual(schema?["properties"]?["mime_type"]?["type"], .string("STRING"))
         XCTAssertEqual(schema?["required"], .array([.string("top_k"), .string("mime_type")]))

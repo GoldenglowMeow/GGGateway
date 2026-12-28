@@ -126,10 +126,13 @@ final class HTTPWireParserTests: XCTestCase {
 
     func testCompatibleRoutesRewriteNonStandardPathsAndHonorToggle() throws {
         XCTAssertTrue(ProxyConfig.default.compatibleRoutes)
+        XCTAssertTrue(ProxyConfig.default.autoCleanToolSchema)
         let decodedLegacy = try JSONDecoder().decode(ProxyConfig.self, from: Data("{}".utf8))
         XCTAssertTrue(decodedLegacy.compatibleRoutes)
-        let decodedDisabled = try JSONDecoder().decode(ProxyConfig.self, from: Data(#"{"compatibleRoutes":false}"#.utf8))
+        XCTAssertTrue(decodedLegacy.autoCleanToolSchema)
+        let decodedDisabled = try JSONDecoder().decode(ProxyConfig.self, from: Data(#"{"compatibleRoutes":false,"autoCleanToolSchema":false}"#.utf8))
         XCTAssertFalse(decodedDisabled.compatibleRoutes)
+        XCTAssertFalse(decodedDisabled.autoCleanToolSchema)
 
         let rewrittenCases: [(String, String, APIProtocolKind)] = [
             ("/v1beta/models", "/v1beta/models", .gemini),

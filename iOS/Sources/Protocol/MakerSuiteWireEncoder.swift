@@ -357,9 +357,13 @@ enum MakerSuiteWireEncoder {
                 guard case .object(let fields) = decl,
                       let name = fields["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !name.isEmpty else { continue }
-                let params = fields["parameters"]?.objectValue
-                    ?? fields["parametersJsonSchema"]?.objectValue
-                    ?? fields["parameters_json_schema"]?.objectValue
+                let params = [
+                    fields["parameters"]?.objectValue,
+                    fields["parametersJsonSchema"]?.objectValue,
+                    fields["parameters_json_schema"]?.objectValue
+                ]
+                    .compactMap { $0 }
+                    .first { !$0.isEmpty }
                 functions.append(positional([
                     (0, .string(name)),
                     (1, fields["description"]?.stringValue.flatMap { $0.isEmpty ? nil : .string($0) }),

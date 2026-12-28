@@ -184,6 +184,7 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     var bindIPv6Loopback: Bool = true
     var allowLANAccess: Bool = false
     var compatibleRoutes: Bool = true
+    var autoCleanToolSchema: Bool = true
     var sseKeepaliveEnabled: Bool = true
     var tunnelPreHeaderKeepaliveEnabled: Bool = true
     var cloudflareTunnelEnabled: Bool = false
@@ -217,7 +218,7 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     static let cloudflareTunnelConnectionsRange = 1...4
 
     enum CodingKeys: String, CodingKey {
-        case port, bindIPv6Loopback, allowLANAccess, compatibleRoutes, localAPIKey, keepAliveEnabled
+        case port, bindIPv6Loopback, allowLANAccess, compatibleRoutes, autoCleanToolSchema, localAPIKey, keepAliveEnabled
         case sseKeepaliveEnabled, tunnelPreHeaderKeepaliveEnabled, cloudflareTunnelEnabled, cloudflareTunnelConnections
         case keepAliveMode, hasAcceptedLocationKeepAliveDisclosure
         case upstreamProxyHint, rawCaptureEnabled
@@ -237,6 +238,7 @@ struct ProxyConfig: Codable, Equatable, Sendable {
         bindIPv6Loopback = try c.decodeIfPresent(Bool.self, forKey: .bindIPv6Loopback) ?? true
         allowLANAccess = try c.decodeIfPresent(Bool.self, forKey: .allowLANAccess) ?? false
         compatibleRoutes = try c.decodeIfPresent(Bool.self, forKey: .compatibleRoutes) ?? Self.default.compatibleRoutes
+        autoCleanToolSchema = try c.decodeIfPresent(Bool.self, forKey: .autoCleanToolSchema) ?? Self.default.autoCleanToolSchema
         sseKeepaliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .sseKeepaliveEnabled) ?? Self.default.sseKeepaliveEnabled
         tunnelPreHeaderKeepaliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .tunnelPreHeaderKeepaliveEnabled) ?? Self.default.tunnelPreHeaderKeepaliveEnabled
         cloudflareTunnelEnabled = try c.decodeIfPresent(Bool.self, forKey: .cloudflareTunnelEnabled) ?? Self.default.cloudflareTunnelEnabled
