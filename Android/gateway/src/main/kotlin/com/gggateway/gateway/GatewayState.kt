@@ -151,6 +151,7 @@ data class GatewayConfig(
     val ipv6Loopback: Boolean = true,
     val allowLan: Boolean = false,
     val compatibleRoutes: Boolean = true,
+    val autoCleanToolSchema: Boolean = true,
     val sseKeepalive: Boolean = true,
     val tunnelPreHeaderKeepalive: Boolean = true,
     val cloudflareTunnelEnabled: Boolean = false,

@@ -339,6 +339,10 @@ internal fun SettingsAccessScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                 save { it.copy(compatibleRoutes = enabled) }
             }
             SettingsDescription("开启后，客户端地址多填或漏填 /v1、/v1beta 时仍可正常调用。")
+            ToggleSetting("自动清洗工具 Schema", config.autoCleanToolSchema) { enabled ->
+                save { it.copy(autoCleanToolSchema = enabled) }
+            }
+            SettingsDescription("开启后，自动清洗 OpenAI 与 Gemini 工具定义中的不兼容 JSON Schema 关键字，并将 parametersJsonSchema 转为 parameters。")
             ToggleSetting("流式空闲心跳", config.sseKeepalive) { enabled ->
                 save { it.copy(sseKeepalive = enabled) }
             }

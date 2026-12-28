@@ -1657,5 +1657,77 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun autoCleanToolSchemaSanitizesNativeStreamAndOpenAiAndTogglesLive() = runBlocking {
+        assertTrue(GatewayConfig().autoCleanToolSchema)
+        val dirtySchema = """
+            {
+              "${'$'}schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "limit": {"type": ["integer", "null"]},
+                "confirmed": {"const": true, "description": "must confirm"},
+                "level": {"type": "integer", "enum": [1, 2]},
+                "payload": {"type": "json"},
+                "tags": {"type": "array"}
+              },
+              "required": ["confirmed", "ghost"]
+            }
+        """.trimIndent()
+        val nativeBody = """
+            {
+              "contents": [{"role": "user", "parts": [{"text": "call tool"}]}],
+              "tools": [{"functionDeclarations": [{"name": "run_action", "description": "Run", "parametersJsonSchema": $dirtySchema}]}]
+            }
+        """.trimIndent()
+        val openAiBody = """
+            {
+              "model": "pg-gemini-4-neon",
+              "messages": [{"role": "user", "content": "call tool"}],
+              "stream": true,
+              "tools": [{"type": "function", "function": {"name": "run_action", "description": "Run", "parameters": $dirtySchema}}]
+            }
+        """.trimIndent()
+
+        fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
+            // 1. Native :streamGenerateContent cleans parametersJsonSchema -> wire schema.
+            val nativeResp = service.request("/v1beta/models/pg-gemini-4-neon:streamGenerateContent?alt=sse", nativeBody)
+            assertEquals(200, nativeResp.statusCode())
+            withTimeout(5_000) { service.invocations.revision.first { it >= 1L } }
+            val nativeCaptureId = assertNotNull(service.invocations.query(0).first().captureId)
+            val nativeWire = parseJson(assertNotNull(service.captures.detail(nativeCaptureId)?.upstreamWireBody))
+            val nativeToolSchema = nativeWire.at(6).at(0).at(1).at(0).at(2)
+            val nativeProps = nativeToolSchema.at(6).items.associate { it.at(0).text!! to it.at(1) }
+            assertEquals(4, nativeProps.getValue("confirmed").at(0).integer)
+            assertEquals("must confirm (Allowed value: true)", nativeProps.getValue("confirmed").at(2).text)
+            assertEquals(3, nativeProps.getValue("level").at(0).integer)
+            assertNull(nativeProps.getValue("level").at(4).present)
+            assertEquals(6, nativeProps.getValue("payload").at(0).integer)
+            assertEquals(1, nativeProps.getValue("tags").at(5).at(0).integer)
+            assertEquals(listOf("confirmed"), nativeToolSchema.at(7).items.map { it.text })
+
+            // 2. OpenAI /v1/chat/completions produces the exact same cleaned wire tool schema.
+            val openAiResp = service.request("/v1/chat/completions", openAiBody)
+            assertEquals(200, openAiResp.statusCode())
+            withTimeout(5_000) { service.invocations.revision.first { it >= 2L } }
+            val openAiCaptureId = assertNotNull(service.invocations.query(0).first { it.protocol == ApiProtocol.OPENAI }.captureId)
+            val openAiWire = parseJson(assertNotNull(service.captures.detail(openAiCaptureId)?.upstreamWireBody))
+            assertEquals(nativeToolSchema, openAiWire.at(6).at(0).at(1).at(0).at(2))
+
+            // 3. Disabling autoCleanToolSchema takes effect live without restarting the gateway.
+            service.state.update { it.copy(config = it.config.copy(autoCleanToolSchema = false)) }
+            val rawResp = service.request("/v1beta/models/pg-gemini-4-neon:streamGenerateContent?alt=sse", nativeBody)
+            assertEquals(200, rawResp.statusCode())
+            withTimeout(5_000) { service.invocations.revision.first { it >= 3L } }
+            val rawCaptureId = assertNotNull(service.invocations.query(0).first().captureId)
+            val rawWire = parseJson(assertNotNull(service.captures.detail(rawCaptureId)?.upstreamWireBody))
+            val rawToolSchema = rawWire.at(6).at(0).at(1).at(0).at(2)
+            val rawProps = rawToolSchema.at(6).items.associate { it.at(0).text!! to it.at(1) }
+            assertEquals(0, rawProps.getValue("confirmed").at(0).integer)
+            assertEquals(listOf("1", "2"), rawProps.getValue("level").at(4).items.map { it.text })
+            assertEquals(listOf("confirmed", "ghost"), rawToolSchema.at(7).items.map { it.text })
+        }
+    }
+
     private val chat = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}]}"""
 }

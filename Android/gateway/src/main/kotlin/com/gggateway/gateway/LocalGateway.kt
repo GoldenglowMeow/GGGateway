@@ -328,9 +328,10 @@ class LocalGateway(
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
                 val spec = catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown model: $safeName")
-                val body = RequestConversion.gemini(protocol, request, spec, signatures)
+                val cleanToolSchemas = state.snapshot.config.autoCleanToolSchema
+                val body = RequestConversion.gemini(protocol, request, spec, signatures, cleanToolSchemas = cleanToolSchemas)
                 val search = body["tools"].items.any { it["googleSearch"].present != null }
-                val wire = WireEncoder.encode(body, spec.model.name)
+                val wire = WireEncoder.encode(body, spec.model.name, cleanToolSchemas = cleanToolSchemas)
                 val thinkingConfig = body["generationConfig"]["thinkingConfig"]
                 val thinkingLevel = thinkingConfig["thinkingLevel"].text
                 val thinkingDisabled = thinkingLevel == null && thinkingConfig["thinkingBudget"].integer == 0
