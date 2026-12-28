@@ -77,9 +77,9 @@ internal object WireEncoder {
     const val MAX_TOKENS = ConfigSlot.MAX_TOKENS
     const val CONTINUE_OUTPUT = ConfigSlot.CONTINUE_OUTPUT
 
-    fun encode(body: JsonObject, model: String): JsonArray {
+    fun encode(body: JsonObject, model: String, cleanToolSchemas: Boolean = true): JsonArray {
         val settings = body["safetySettings"].items.mapNotNull(::safety)
-        val tools = encodeTools(body["tools"].items, body["toolConfig"])
+        val tools = encodeTools(body["tools"].items, body["toolConfig"], cleanToolSchemas)
         return wire(
             RequestSlot.MODEL to value("models/$model"),
             RequestSlot.CONTENTS to JsonArray(body["contents"].items.mapNotNull(::content)),
@@ -256,7 +256,11 @@ internal object WireEncoder {
         return wire(0 to value(mode), 1 to value(budget?.takeIf { level == null && it >= -1 }), 3 to value(level)).takeIf { it.isNotEmpty() }
     }
 
-    private fun encodeTools(tools: List<JsonElement>, configuration: JsonElement?): List<JsonElement> = buildList {
+    private fun encodeTools(
+        tools: List<JsonElement>,
+        configuration: JsonElement?,
+        cleanToolSchemas: Boolean = true,
+    ): List<JsonElement> = buildList {
         val builtin = JsonArray(emptyList())
         val functions = mutableListOf<JsonArray>()
         for (tool in tools) {
@@ -267,11 +271,16 @@ internal object WireEncoder {
             val declarations = (tool["functionDeclarations"] as? JsonArray) ?: (tool["function_declarations"] as? JsonArray)
             declarations?.mapNotNullTo(functions) { declaration ->
                 val name = declaration["name"].text?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNullTo null
-                val parameters = listOf("parameters", "parametersJsonSchema", "parameters_json_schema").firstNotNullOfOrNull {
-                    declaration[it] as? JsonObject
+                val parameters = listOf("parameters", "parametersJsonSchema", "parameters_json_schema")
+                    .firstNotNullOfOrNull { (declaration[it] as? JsonObject)?.takeIf(JsonObject::isNotEmpty) }
+                val encodedSchema = parameters?.let { raw ->
+                    schema(if (cleanToolSchemas) ToolSchema.cleanToolSchema(raw) else raw)
                 }
-                wire(0 to value(name), 1 to value(declaration["description"].text?.takeIf(String::isNotEmpty)),
-                    2 to parameters?.takeIf { it.isNotEmpty() }?.let { schema(ToolSchema.clean(it)) })
+                wire(
+                    0 to value(name),
+                    1 to value(declaration["description"].text?.takeIf(String::isNotEmpty)),
+                    2 to encodedSchema,
+                )
             }
         }
         val callConfig = configuration["functionCallingConfig"].present ?: configuration["function_calling_config"]

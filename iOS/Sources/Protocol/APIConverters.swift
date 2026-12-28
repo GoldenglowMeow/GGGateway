@@ -63,25 +63,61 @@ final class ThoughtSignatureCache: @unchecked Sendable {
 // MARK: - Tool Schema Cleaner
 
 enum GeminiToolSchemaCleaner {
-    private static let maxDepth = 24
+    static let maxDepth = 24
     private static let maxExpandedNodes = 4_096
-    private static let unsupportedKeys: Set<String> = [
-        "$schema", "$defs", "definitions", "$id", "$comment", "strict",
-        "additionalItems", "additionalProperties", "contains", "patternProperties",
-        "dependencies", "propertyNames", "if", "then", "else",
-        "contentEncoding", "contentMediaType", "example", "examples",
-        "readOnly", "writeOnly", "title", "const"
+    private static let schemaFields: Set<String> = [
+        "type", "format", "description", "nullable", "enum", "items", "properties", "required",
+        "minProperties", "maxProperties", "minimum", "maximum", "minLength", "maxLength",
+        "minItems", "maxItems", "pattern", "example", "anyOf", "oneOf", "allOf", "propertyOrdering"
+    ]
+    private static let validTypes: Set<String> = [
+        "STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"
     ]
 
+    /// Cleans a general Gemini schema (such as responseSchema), preserving multi-branch `anyOf`
+    /// while fixing `const`, non-string `enum`, `type: "json"`, `$ref`, `allOf`, and invalid `required`.
     static func clean(_ value: JSONValue) -> JSONValue {
+        cleanInternal(value, collapseUnions: false, fillMissingTypes: false, defaultRootObject: false)
+    }
+
+    /// Cleans a tool declaration's `parameters` / `parametersJsonSchema` into a Gemini-compatible schema:
+    /// expands local `$ref`, folds `oneOf`/`anyOf`, merges `allOf`, normalizes `type` (including arrays and `"json"`),
+    /// converts `const` and non-string `enum` into `description` notes, strips unsupported keywords and boolean
+    /// `additionalProperties` (keeping & cleaning object-typed `additionalProperties`), fills missing `type` and
+    /// array `items`, and filters `required` to existing `properties`.
+    static func cleanToolSchema(_ value: JSONValue) -> JSONValue {
+        cleanInternal(value, collapseUnions: true, fillMissingTypes: true, defaultRootObject: true)
+    }
+
+    private static func cleanInternal(
+        _ value: JSONValue,
+        collapseUnions: Bool,
+        fillMissingTypes: Bool,
+        defaultRootObject: Bool
+    ) -> JSONValue {
         var defs: [String: JSONValue] = [:]
         collectDefs(value, depth: 0, into: &defs)
         var remaining = maxExpandedNodes
-        return cleanNode(value, depth: 0, defs: defs, visited: [], remaining: &remaining)
+        let cleaned = cleanNode(
+            value,
+            root: value,
+            depth: 0,
+            defs: defs,
+            visited: [],
+            remaining: &remaining,
+            collapseUnions: collapseUnions,
+            fillMissingTypes: fillMissingTypes
+        )
+        return finalize(
+            cleaned,
+            depth: 0,
+            fillMissingTypes: fillMissingTypes,
+            isRoot: defaultRootObject
+        )
     }
 
     private static func collectDefs(_ value: JSONValue, depth: Int, into defs: inout [String: JSONValue]) {
-        guard depth <= maxDepth else { return }
+        guard depth < maxDepth else { return }
         switch value {
         case .object(let obj):
             for key in ["$defs", "definitions"] {
@@ -103,219 +139,690 @@ enum GeminiToolSchemaCleaner {
         }
     }
 
-    private static func cleanNode(
-        _ value: JSONValue, depth: Int, defs: [String: JSONValue], visited: Set<String>, remaining: inout Int,
-        filterRequired: Bool = true
+    private static func finalize(
+        _ value: JSONValue,
+        depth: Int,
+        fillMissingTypes: Bool,
+        isRoot: Bool
     ) -> JSONValue {
-        guard depth <= maxDepth, remaining > 0 else { return .object([:]) }
-        remaining -= 1
-        switch value {
-        case .array(let arr):
-            var cleaned: [JSONValue] = []
-            for item in arr {
-                guard remaining > 0 else { break }
-                cleaned.append(cleanNode(item, depth: depth + 1, defs: defs, visited: visited, remaining: &remaining))
-            }
-            return .array(cleaned)
-        case .object(var obj):
-            var branch = visited
-            resolveRefs(&obj, defs: defs, visited: &branch, remaining: &remaining)
-
-            if let order = obj["property_ordering"] {
-                if obj["propertyOrdering"]?.arrayValue == nil {
-                    obj["propertyOrdering"] = order
-                }
-                obj.removeValue(forKey: "property_ordering")
-            }
-
-            if let rawType = obj["type"] {
-                if rawType.arrayValue?.contains(where: isNullType) == true {
-                    obj["nullable"] = .bool(true)
-                }
-                if let normalized = normalizeType(rawType) {
-                    obj["type"] = .string(normalized)
-                } else {
-                    obj.removeValue(forKey: "type")
-                }
-            }
-
-            if case .object(let props)? = obj["properties"] {
-                var cleanedProps: [String: JSONValue] = [:]
-                for k in props.keys.sorted() {
-                    guard remaining > 0, let v = props[k] else { break }
-                    cleanedProps[k] = cleanNode(
-                        v, depth: depth + 1, defs: defs, visited: branch, remaining: &remaining
-                    )
-                }
-                obj["properties"] = .object(cleanedProps)
-            } else {
-                obj.removeValue(forKey: "properties")
-            }
-
-            if let rawItems = obj["items"] {
-                obj["items"] = cleanNode(
-                    rawItems, depth: depth + 1, defs: defs, visited: branch, remaining: &remaining
-                )
-            }
-
-            // Composition branches are already cleaned. Merging after local children avoids expanding them twice.
-            mergeUnionOrAllOf(&obj, key: "allOf", mergeAll: true, depth: depth, defs: defs, visited: branch, remaining: &remaining)
-            mergeUnionOrAllOf(&obj, key: "anyOf", mergeAll: false, depth: depth, defs: defs, visited: branch, remaining: &remaining)
-            mergeUnionOrAllOf(&obj, key: "oneOf", mergeAll: false, depth: depth, defs: defs, visited: branch, remaining: &remaining)
-
-            if obj["type"] == nil {
-                if obj["properties"] != nil {
-                    obj["type"] = .string("OBJECT")
-                } else if obj["items"] != nil {
-                    obj["type"] = .string("ARRAY")
-                }
-            }
-
-            if obj["type"]?.stringValue == "OBJECT", obj["properties"] == nil {
-                obj["properties"] = .object([:])
-            }
-            if obj["type"]?.stringValue == "ARRAY", obj["items"] == nil {
-                obj["items"] = .object([:])
-            }
-
-            if filterRequired, let required = obj.removeValue(forKey: "required")?.arrayValue,
-               let properties = obj["properties"]?.objectValue {
-                let filtered = required.filter { item in
-                    item.stringValue.flatMap { properties[$0] } != nil
-                }
-                if !filtered.isEmpty {
-                    obj["required"] = .array(filtered)
-                }
-            }
-
-            obj.removeValue(forKey: "$ref")
-            for k in unsupportedKeys {
-                obj.removeValue(forKey: k)
-            }
-            return .object(obj)
-        default:
+        guard depth < maxDepth + 4 else {
+            return fillMissingTypes ? .object(["type": .string("STRING")]) : .object([:])
+        }
+        guard case .object(var obj) = value else {
             return value
         }
-    }
 
-    private static func resolveRefs(
-        _ obj: inout [String: JSONValue], defs: [String: JSONValue], visited: inout Set<String>, remaining: inout Int
-    ) {
-        while let ref = obj.removeValue(forKey: "$ref")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
-            let name = ref.components(separatedBy: "/").last ?? ref
-            guard remaining > 0, visited.count < maxDepth, !name.isEmpty, case .object(var resolved)? = defs[name],
-                  visited.insert(name).inserted else { return }
-            remaining -= 1
-            resolved.merge(obj) { _, local in local }
-            obj = resolved
+        if case .object(let props)? = obj["properties"] {
+            var finalizedProps: [String: JSONValue] = [:]
+            for k in props.keys.sorted() {
+                if let v = props[k], v.objectValue != nil {
+                    finalizedProps[k] = finalize(v, depth: depth + 1, fillMissingTypes: fillMissingTypes, isRoot: false)
+                }
+            }
+            obj["properties"] = .object(finalizedProps)
+        } else {
+            obj.removeValue(forKey: "properties")
         }
+
+        if let additional = obj["additionalProperties"], additional.objectValue != nil {
+            obj["additionalProperties"] = finalize(additional, depth: depth + 1, fillMissingTypes: fillMissingTypes, isRoot: false)
+        } else {
+            obj.removeValue(forKey: "additionalProperties")
+        }
+
+        let finalizedProps = obj["properties"]?.objectValue
+        if let required = obj.removeValue(forKey: "required")?.arrayValue, let finalizedProps {
+            var seen = Set<String>()
+            let filtered = required.filter { item in
+                guard let name = item.stringValue, finalizedProps[name] != nil else { return false }
+                return seen.insert(name).inserted
+            }
+            if !filtered.isEmpty {
+                obj["required"] = .array(filtered)
+            }
+        }
+
+        if let ordering = obj.removeValue(forKey: "propertyOrdering")?.arrayValue, let finalizedProps {
+            var seen = Set<String>()
+            let filtered = ordering.filter { item in
+                guard let name = item.stringValue, finalizedProps[name] != nil else { return false }
+                return seen.insert(name).inserted
+            }
+            if !filtered.isEmpty {
+                obj["propertyOrdering"] = .array(filtered)
+            }
+        }
+
+        if let items = obj["items"], items.objectValue != nil {
+            obj["items"] = finalize(items, depth: depth + 1, fillMissingTypes: fillMissingTypes, isRoot: false)
+        } else {
+            obj.removeValue(forKey: "items")
+        }
+
+        if let anyOf = obj["anyOf"]?.arrayValue {
+            let finalizedBranches = anyOf.compactMap { branch -> JSONValue? in
+                guard branch.objectValue != nil else { return nil }
+                return finalize(branch, depth: depth + 1, fillMissingTypes: fillMissingTypes, isRoot: false)
+            }
+            if finalizedBranches.isEmpty {
+                obj.removeValue(forKey: "anyOf")
+            } else {
+                obj["anyOf"] = .array(finalizedBranches)
+            }
+        }
+
+        let hasAnyOf = (obj["anyOf"]?.arrayValue?.isEmpty == false)
+        if let rawType = obj["type"]?.stringValue, let normalized = normalizeSingleType(rawType) {
+            obj["type"] = .string(normalized)
+        } else {
+            obj.removeValue(forKey: "type")
+        }
+
+        if fillMissingTypes, !hasAnyOf {
+            if obj["type"]?.stringValue == nil {
+                if finalizedProps != nil || obj["additionalProperties"]?.objectValue != nil {
+                    obj["type"] = .string("OBJECT")
+                } else if obj["items"]?.objectValue != nil {
+                    obj["type"] = .string("ARRAY")
+                } else if obj["enum"]?.arrayValue != nil {
+                    obj["type"] = .string("STRING")
+                } else if isRoot {
+                    obj["type"] = .string("OBJECT")
+                } else {
+                    obj["type"] = .string("STRING")
+                }
+            }
+        } else if obj["type"]?.stringValue == nil, !hasAnyOf {
+            if finalizedProps != nil || obj["additionalProperties"]?.objectValue != nil {
+                obj["type"] = .string("OBJECT")
+            } else if obj["items"]?.objectValue != nil {
+                obj["type"] = .string("ARRAY")
+            }
+        }
+
+        if obj["type"]?.stringValue == "ARRAY" {
+            let itemsObj = obj["items"]?.objectValue
+            if fillMissingTypes, (itemsObj == nil || itemsObj?.isEmpty == true) {
+                obj["items"] = .object(["type": .string("STRING")])
+            }
+        }
+
+        if let enumItems = obj["enum"]?.arrayValue {
+            let allStrings = !enumItems.isEmpty && enumItems.allSatisfy { $0.stringValue != nil }
+            if obj["type"]?.stringValue != "STRING" || !allStrings {
+                obj.removeValue(forKey: "enum")
+                let nonNull = deduplicated(enumItems.filter { !$0.isNull })
+                if !nonNull.isEmpty {
+                    appendAllowedValues(&obj, values: nonNull)
+                }
+            }
+        }
+
+        if let nullable = obj["nullable"], nullable.boolValue == nil {
+            obj.removeValue(forKey: "nullable")
+        }
+        obj = obj.filter { !$0.value.isNull }
+        return .object(obj)
     }
 
-    private static func mergeUnionOrAllOf(
-        _ obj: inout [String: JSONValue],
-        key: String,
-        mergeAll: Bool,
+    private static func cleanNode(
+        _ value: JSONValue,
+        root: JSONValue,
         depth: Int,
         defs: [String: JSONValue],
         visited: Set<String>,
-        remaining: inout Int
-    ) {
-        guard let options = obj.removeValue(forKey: key)?.arrayValue else { return }
-        if mergeAll {
-            for option in options {
+        remaining: inout Int,
+        collapseUnions: Bool,
+        fillMissingTypes: Bool
+    ) -> JSONValue {
+        guard depth < maxDepth, remaining > 0 else {
+            return fillMissingTypes ? .object(["type": .string("STRING")]) : .object([:])
+        }
+        remaining -= 1
+        guard case .object(let rawNode) = value else {
+            return value
+        }
+
+        let ref = rawNode["$ref"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cyclicRef = ref.map { visited.contains($0) } ?? false
+        let refTarget: [String: JSONValue]?
+        if let ref, ref.hasPrefix("#/"), !visited.contains(ref) {
+            refTarget = resolvePointer(ref, root: root, defs: defs)
+        } else {
+            refTarget = nil
+        }
+        var branchVisited = visited
+        if let ref, refTarget != nil {
+            branchVisited.insert(ref)
+        }
+
+        var obj: [String: JSONValue] = [:]
+        for (k, v) in rawNode where schemaFields.contains(k) {
+            obj[k] = v
+        }
+        if obj["propertyOrdering"] == nil, let order = rawNode["property_ordering"], order.arrayValue != nil {
+            obj["propertyOrdering"] = order
+        }
+
+        // Keep recursively cleaned object-typed additionalProperties; drop boolean additionalProperties.
+        let rawAdditional = rawNode["additionalProperties"]
+        let hasObjectAdditionalHint = (rawAdditional?.objectValue != nil) || (rawAdditional?.boolValue == true)
+        if let additional = rawAdditional, additional.objectValue != nil {
+            obj["additionalProperties"] = cleanNode(
+                additional,
+                root: root,
+                depth: depth + 1,
+                defs: defs,
+                visited: visited,
+                remaining: &remaining,
+                collapseUnions: collapseUnions,
+                fillMissingTypes: fillMissingTypes
+            )
+        }
+
+        if case .object(let props)? = obj.removeValue(forKey: "properties") {
+            var cleanedProps: [String: JSONValue] = [:]
+            for k in props.keys.sorted() {
                 guard remaining > 0 else { break }
-                let cleaned = cleanNode(
-                    option, depth: depth + 1, defs: defs, visited: visited, remaining: &remaining, filterRequired: false
-                )
-                if let fields = cleaned.objectValue { mergeAllOfFields(&obj, fields) }
+                if let v = props[k], v.objectValue != nil {
+                    cleanedProps[k] = cleanNode(
+                        v,
+                        root: root,
+                        depth: depth + 1,
+                        defs: defs,
+                        visited: visited,
+                        remaining: &remaining,
+                        collapseUnions: collapseUnions,
+                        fillMissingTypes: fillMissingTypes
+                    )
+                }
             }
+            obj["properties"] = .object(cleanedProps)
+        }
+
+        if let rawItems = rawNode["items"] {
+            if rawItems.objectValue != nil {
+                obj["items"] = cleanNode(
+                    rawItems,
+                    root: root,
+                    depth: depth + 1,
+                    defs: defs,
+                    visited: visited,
+                    remaining: &remaining,
+                    collapseUnions: collapseUnions,
+                    fillMissingTypes: fillMissingTypes
+                )
+            } else if let tupleItems = rawItems.arrayValue {
+                var itemSchemas: [[String: JSONValue]] = []
+                for entry in tupleItems {
+                    guard remaining > 0 else { break }
+                    if entry.objectValue != nil {
+                        let cleaned = cleanNode(
+                            entry,
+                            root: root,
+                            depth: depth + 1,
+                            defs: defs,
+                            visited: visited,
+                            remaining: &remaining,
+                            collapseUnions: collapseUnions,
+                            fillMissingTypes: fillMissingTypes
+                        )
+                        if let dict = cleaned.objectValue {
+                            itemSchemas.append(dict)
+                        }
+                    }
+                }
+                if let chosen = selectPreferredBranch(itemSchemas) {
+                    obj["items"] = .object(chosen)
+                } else {
+                    obj.removeValue(forKey: "items")
+                }
+            } else {
+                obj.removeValue(forKey: "items")
+            }
+        } else {
+            obj.removeValue(forKey: "items")
+        }
+
+        // Normalize `type` (array form or single string including `"json"`).
+        if let rawType = obj["type"] {
+            if let arr = rawType.arrayValue {
+                let normalizedTypes = arr.compactMap { $0.stringValue.flatMap(normalizeSingleType) }
+                let concrete = deduplicatedStrings(normalizedTypes.filter { $0 != "NULL" })
+                if normalizedTypes.contains("NULL"), !concrete.isEmpty {
+                    obj["nullable"] = .bool(true)
+                }
+                switch concrete.count {
+                case 0:
+                    if normalizedTypes.contains("NULL") {
+                        obj["type"] = .string("NULL")
+                    } else {
+                        obj.removeValue(forKey: "type")
+                    }
+                case 1:
+                    obj["type"] = .string(concrete[0])
+                default:
+                    if collapseUnions {
+                        let preferred: String
+                        if concrete.contains("OBJECT") && (obj["properties"] != nil || hasObjectAdditionalHint) {
+                            preferred = "OBJECT"
+                        } else if concrete.contains("ARRAY") && obj["items"] != nil {
+                            preferred = "ARRAY"
+                        } else {
+                            preferred = concrete[0]
+                        }
+                        obj["type"] = .string(preferred)
+                    } else {
+                        obj.removeValue(forKey: "type")
+                        obj["anyOf"] = .array(concrete.map { .object(["type": .string($0)]) })
+                    }
+                }
+            } else if let str = rawType.stringValue, let normalized = normalizeSingleType(str) {
+                obj["type"] = .string(normalized)
+            } else {
+                obj.removeValue(forKey: "type")
+            }
+        }
+
+        // Handle `const` (preserve semantics in description, infer type if missing).
+        if let constValue = rawNode["const"] {
+            if constValue.isNull {
+                if let existingType = obj["type"]?.stringValue, existingType != "NULL" {
+                    obj["nullable"] = .bool(true)
+                } else {
+                    obj["type"] = .string("NULL")
+                }
+            } else {
+                if obj["type"]?.stringValue == nil {
+                    obj["type"] = .string(inferTypeFromValue(constValue))
+                }
+                appendAllowedValues(&obj, values: [constValue])
+            }
+        }
+
+        // Handle `enum` (keep string-only enum on STRING type; otherwise record in description and remove `enum`).
+        if let rawEnums = obj.removeValue(forKey: "enum")?.arrayValue {
+            let hasNull = rawEnums.contains { $0.isNull }
+            let nonNull = deduplicated(rawEnums.filter { !$0.isNull })
+            if hasNull, !nonNull.isEmpty {
+                obj["nullable"] = .bool(true)
+            }
+            if nonNull.isEmpty {
+                if hasNull, obj["type"]?.stringValue == nil {
+                    obj["type"] = .string("NULL")
+                }
+            } else {
+                let allStrings = nonNull.allSatisfy { $0.stringValue != nil }
+                if obj["type"]?.stringValue == nil {
+                    obj["type"] = .string(inferTypeFromValues(nonNull))
+                }
+                if obj["type"]?.stringValue == "STRING", allStrings {
+                    obj["enum"] = .array(nonNull)
+                } else {
+                    appendAllowedValues(&obj, values: nonNull)
+                }
+            }
+        }
+
+        // Handle `oneOf` / `anyOf`.
+        let rawOneOf = obj.removeValue(forKey: "oneOf")
+        let rawAnyOf = obj.removeValue(forKey: "anyOf")
+        var unionItems: [JSONValue] = []
+        if let oneOfArr = rawOneOf?.arrayValue {
+            unionItems.append(contentsOf: oneOfArr)
+        }
+        if let anyOfArr = rawAnyOf?.arrayValue, collapseUnions || rawOneOf?.arrayValue == nil {
+            unionItems.append(contentsOf: anyOfArr)
+        }
+        if !unionItems.isEmpty {
+            handleUnion(
+                &obj,
+                unionItems: unionItems,
+                root: root,
+                depth: depth,
+                defs: defs,
+                visited: visited,
+                remaining: &remaining,
+                collapseUnions: collapseUnions,
+                fillMissingTypes: fillMissingTypes
+            )
+        }
+
+        obj = obj.filter { !$0.value.isNull }
+
+        // Expand local `$ref` (local fields take precedence over target fields).
+        if let refTarget, remaining > 0 {
+            let cleanedRef = cleanNode(
+                .object(refTarget),
+                root: root,
+                depth: depth + 1,
+                defs: defs,
+                visited: branchVisited,
+                remaining: &remaining,
+                collapseUnions: collapseUnions,
+                fillMissingTypes: fillMissingTypes
+            )
+            if let fields = cleanedRef.objectValue {
+                mergeFields(&obj, fields)
+            }
+        } else if cyclicRef, obj["type"]?.stringValue == nil, fillMissingTypes, let ref {
+            let targetHint: String?
+            if let target = resolvePointer(ref, root: root, defs: defs) {
+                if target["properties"]?.objectValue != nil
+                    || target["type"]?.stringValue?.lowercased() == "object" {
+                    targetHint = "OBJECT"
+                } else if target["items"] != nil
+                    || target["type"]?.stringValue?.lowercased() == "array" {
+                    targetHint = "ARRAY"
+                } else {
+                    targetHint = nil
+                }
+            } else {
+                targetHint = nil
+            }
+            obj["type"] = .string(targetHint ?? "OBJECT")
+        }
+
+        // Merge `allOf`.
+        if let allOfItems = obj.removeValue(forKey: "allOf")?.arrayValue {
+            for option in allOfItems {
+                guard remaining > 0 else { break }
+                if option.objectValue != nil {
+                    let cleaned = cleanNode(
+                        option,
+                        root: root,
+                        depth: depth + 1,
+                        defs: defs,
+                        visited: visited,
+                        remaining: &remaining,
+                        collapseUnions: collapseUnions,
+                        fillMissingTypes: fillMissingTypes
+                    )
+                    if let fields = cleaned.objectValue {
+                        mergeFields(&obj, fields)
+                    }
+                }
+            }
+        }
+
+        // Preserve object hint from `additionalProperties: true` when no other type was resolved.
+        if hasObjectAdditionalHint, obj["type"]?.stringValue == nil, obj["anyOf"] == nil {
+            obj["type"] = .string("OBJECT")
+        }
+
+        return .object(obj)
+    }
+
+    private static func handleUnion(
+        _ obj: inout [String: JSONValue],
+        unionItems: [JSONValue],
+        root: JSONValue,
+        depth: Int,
+        defs: [String: JSONValue],
+        visited: Set<String>,
+        remaining: inout Int,
+        collapseUnions: Bool,
+        fillMissingTypes: Bool
+    ) {
+        if collapseUnions, tryCollapseLiteralUnion(&obj, unionItems: unionItems) {
             return
         }
-
-        var alternatives: [JSONValue] = []
-        for option in options {
+        var branches: [[String: JSONValue]] = []
+        for option in unionItems {
             guard remaining > 0 else { break }
-            if let type = option["type"], isNullType(type) {
-                obj["nullable"] = .bool(true)
-                continue
-            }
-            let cleaned = cleanNode(
-                option, depth: depth + 1, defs: defs, visited: visited, remaining: &remaining
-            )
-            if let type = cleaned["type"], isNullType(type) {
-                obj["nullable"] = .bool(true)
-            } else if cleaned.objectValue != nil {
-                alternatives.append(cleaned)
+            if option.objectValue != nil {
+                let cleaned = cleanNode(
+                    option,
+                    root: root,
+                    depth: depth + 1,
+                    defs: defs,
+                    visited: visited,
+                    remaining: &remaining,
+                    collapseUnions: collapseUnions,
+                    fillMissingTypes: fillMissingTypes
+                )
+                if let dict = cleaned.objectValue {
+                    branches.append(dict)
+                }
             }
         }
-
-        if alternatives.count > 1, key == "anyOf" {
-            obj[key] = .array(alternatives)
-        } else if let fields = alternatives.first?.objectValue {
-            mergeAllOfFields(&obj, fields)
+        guard !branches.isEmpty else { return }
+        let concrete = branches.filter { $0["type"]?.stringValue != "NULL" }
+        if concrete.count < branches.count, !concrete.isEmpty {
+            obj["nullable"] = .bool(true)
+        }
+        switch concrete.count {
+        case 0:
+            if obj["type"] == nil { obj["type"] = .string("NULL") }
+        case 1:
+            mergeFields(&obj, concrete[0])
+        default:
+            if collapseUnions {
+                if let chosen = selectPreferredBranch(concrete) {
+                    mergeFields(&obj, chosen)
+                }
+            } else {
+                obj["anyOf"] = .array(concrete.map(JSONValue.object))
+            }
         }
     }
 
-    private static func mergeAllOfFields(_ schema: inout [String: JSONValue], _ fields: [String: JSONValue]) {
+    private static func tryCollapseLiteralUnion(
+        _ obj: inout [String: JSONValue],
+        unionItems: [JSONValue]
+    ) -> Bool {
+        guard unionItems.count >= 2 else { return false }
+        var sawNull = false
+        var literals: [JSONValue] = []
+        for item in unionItems {
+            guard case .object(let dict) = item else { return false }
+            if dict["$ref"] != nil || dict["properties"] != nil || dict["items"] != nil
+                || dict["anyOf"] != nil || dict["oneOf"] != nil || dict["allOf"] != nil {
+                return false
+            }
+            if let constVal = dict["const"] {
+                if constVal.isNull {
+                    sawNull = true
+                } else {
+                    literals.append(constVal)
+                }
+            } else if dict["type"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "null" {
+                sawNull = true
+            } else {
+                return false
+            }
+        }
+        let distinct = deduplicated(literals)
+        guard distinct.count >= 2 else { return false }
+        if sawNull { obj["nullable"] = .bool(true) }
+        let allStrings = distinct.allSatisfy { $0.stringValue != nil }
+        if obj["type"]?.stringValue == nil {
+            obj["type"] = .string(inferTypeFromValues(distinct))
+        }
+        if obj["type"]?.stringValue == "STRING", allStrings {
+            obj["enum"] = .array(distinct)
+        } else {
+            appendAllowedValues(&obj, values: distinct)
+        }
+        return true
+    }
+
+    private static func selectPreferredBranch(_ branches: [[String: JSONValue]]) -> [String: JSONValue]? {
+        guard !branches.isEmpty else { return nil }
+        if let withProps = branches.first(where: { ($0["properties"]?.objectValue?.isEmpty == false) }) {
+            return withProps
+        }
+        if let objectBranch = branches.first(where: {
+            $0["type"]?.stringValue == "OBJECT" || $0["properties"]?.objectValue != nil
+        }) {
+            return objectBranch
+        }
+        if let arrayBranch = branches.first(where: {
+            $0["type"]?.stringValue == "ARRAY" || $0["items"]?.objectValue != nil
+        }) {
+            return arrayBranch
+        }
+        return branches.first
+    }
+
+    private static func resolvePointer(
+        _ pointer: String,
+        root: JSONValue,
+        defs: [String: JSONValue]
+    ) -> [String: JSONValue]? {
+        guard pointer.hasPrefix("#/") else { return nil }
+        let segments = String(pointer.dropFirst(2)).split(separator: "/", omittingEmptySubsequences: false)
+        var current: JSONValue? = root
+        for rawSegment in segments {
+            let key = String(rawSegment)
+                .replacingOccurrences(of: "~1", with: "/")
+                .replacingOccurrences(of: "~0", with: "~")
+            if let arr = current?.arrayValue, let index = Int(key), index >= 0, index < arr.count {
+                current = arr[index]
+            } else if let dict = current?.objectValue {
+                current = dict[key]
+            } else {
+                current = nil
+                break
+            }
+        }
+        if let resolved = current?.objectValue {
+            return resolved
+        }
+        if segments.count == 2, segments[0] == "$defs" || segments[0] == "definitions" {
+            let key = String(segments[1])
+                .replacingOccurrences(of: "~1", with: "/")
+                .replacingOccurrences(of: "~0", with: "~")
+            return defs[key]?.objectValue
+        }
+        return nil
+    }
+
+    private static func mergeFields(_ schema: inout [String: JSONValue], _ fields: [String: JSONValue]) {
         for (key, value) in fields {
             switch key {
             case "properties":
                 guard let properties = value.objectValue else { continue }
                 var combined = schema[key]?.objectValue ?? [:]
-                combined.merge(properties) { current, added in
-                    guard var existing = current.objectValue, let other = added.objectValue else { return current }
-                    mergeAllOfFields(&existing, other)
-                    return .object(existing)
+                for (name, added) in properties {
+                    guard let addedObj = added.objectValue else { continue }
+                    if var existing = combined[name]?.objectValue {
+                        mergeFields(&existing, addedObj)
+                        combined[name] = .object(existing)
+                    } else {
+                        combined[name] = .object(addedObj)
+                    }
                 }
                 schema[key] = .object(combined)
-            case "items":
-                if var current = schema[key]?.objectValue, let other = value.objectValue {
-                    mergeAllOfFields(&current, other)
+            case "items", "additionalProperties":
+                guard let other = value.objectValue else { continue }
+                if var current = schema[key]?.objectValue {
+                    mergeFields(&current, other)
                     schema[key] = .object(current)
-                } else if schema[key] == nil {
-                    schema[key] = value
+                } else {
+                    schema[key] = .object(other)
                 }
             case "required", "propertyOrdering":
                 guard let names = value.arrayValue else { continue }
                 var combined = schema[key]?.arrayValue ?? []
                 var known = Set(combined.compactMap(\.stringValue))
                 for name in names {
-                    if let nameString = name.stringValue, known.insert(nameString).inserted { combined.append(name) }
+                    if let nameString = name.stringValue, known.insert(nameString).inserted {
+                        combined.append(name)
+                    }
                 }
-                schema[key] = .array(combined)
+                if !combined.isEmpty {
+                    schema[key] = .array(combined)
+                }
+            case "nullable":
+                if value.boolValue == true || schema[key] == nil {
+                    schema[key] = value
+                }
+            case "description":
+                let incoming = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let existing = schema[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if existing.isEmpty, !incoming.isEmpty {
+                    schema[key] = value
+                } else if !existing.isEmpty, incoming.hasPrefix("Allowed value"), !existing.contains(incoming) {
+                    schema[key] = .string("\(existing) (\(incoming))")
+                }
             default:
                 if schema[key] == nil { schema[key] = value }
             }
         }
     }
 
-    private static func isNullType(_ value: JSONValue) -> Bool {
-        value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "null"
+    private static func normalizeSingleType(_ raw: String) -> String? {
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if upper == "JSON" { return "OBJECT" }
+        return validTypes.contains(upper) ? upper : nil
     }
 
-    private static func normalizeType(_ raw: JSONValue) -> String? {
-        if let str = raw.stringValue {
-            return uppercaseType(str)
-        }
-        if let arr = raw.arrayValue {
-            for item in arr {
-                if let s = item.stringValue, s.lowercased() != "null", let mapped = uppercaseType(s) {
-                    return mapped
-                }
+    private static func inferTypeFromValue(_ value: JSONValue) -> String {
+        switch value {
+        case .null: return "NULL"
+        case .bool: return "BOOLEAN"
+        case .int: return "INTEGER"
+        case .double(let d):
+            if d.isFinite, d.rounded() == d, d >= Double(Int64.min), d < Double(Int64.max) {
+                return "INTEGER"
             }
-            if arr.contains(where: isNullType) { return "NULL" }
+            return "NUMBER"
+        case .string: return "STRING"
+        case .array: return "ARRAY"
+        case .object: return "OBJECT"
         }
-        return nil
     }
 
-    private static func uppercaseType(_ raw: String) -> String? {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch lower {
-        case "object", "array", "string", "number", "integer", "boolean", "null":
-            return lower.uppercased()
-        default:
-            return nil
+    private static func inferTypeFromValues(_ values: [JSONValue]) -> String {
+        guard !values.isEmpty else { return "STRING" }
+        let inferred = deduplicatedStrings(values.map(inferTypeFromValue))
+        if inferred.count == 1 { return inferred[0] }
+        if Set(inferred) == Set(["INTEGER", "NUMBER"]) { return "NUMBER" }
+        return "STRING"
+    }
+
+    private static func formatLiteral(_ value: JSONValue) -> String {
+        switch value {
+        case .null: return "null"
+        case .bool(let b): return b ? "true" : "false"
+        case .int(let i): return String(i)
+        case .double(let d): return String(d)
+        case .string, .array, .object: return value.encodedString()
         }
+    }
+
+    private static func appendAllowedValues(_ target: inout [String: JSONValue], values: [JSONValue]) {
+        guard !values.isEmpty else { return }
+        let note: String
+        if values.count == 1 {
+            note = "Allowed value: \(formatLiteral(values[0]))"
+        } else {
+            note = "Allowed values: \(values.map(formatLiteral).joined(separator: ", "))"
+        }
+        let existing = target["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if existing.isEmpty {
+            target["description"] = .string(note)
+        } else if !existing.contains(note) {
+            target["description"] = .string("\(existing) (\(note))")
+        }
+    }
+
+    private static func deduplicated(_ items: [JSONValue]) -> [JSONValue] {
+        var result: [JSONValue] = []
+        for item in items where !result.contains(item) {
+            result.append(item)
+        }
+        return result
+    }
+
+    private static func deduplicatedStrings(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in items where seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
     }
 }
 
@@ -337,7 +844,8 @@ enum APIConverters {
     static func prepareNativeGeminiRequest(
         _ rawBody: JSONValue,
         spec: PlaygroundModelSpec,
-        cache: ThoughtSignatureCache = .shared
+        cache: ThoughtSignatureCache = .shared,
+        cleanToolSchemas: Bool = true
     ) throws -> JSONValue {
         guard case .object(let rawObj) = rawBody else {
             throw ConversionError.invalidPayload("Request body must be a JSON object")
@@ -361,7 +869,7 @@ enum APIConverters {
         applyBrowserThinkingDefaults(&genConfig, spec: spec)
         root["generationConfig"] = .object(genConfig)
 
-        if let tools = root["tools"]?.arrayValue {
+        if cleanToolSchemas, let tools = root["tools"]?.arrayValue {
             root["tools"] = .array(cleanToolsArray(tools))
         }
 
@@ -379,7 +887,8 @@ enum APIConverters {
     static func openAIToGeminiRequest(
         _ req: JSONValue,
         spec: PlaygroundModelSpec,
-        cache: ThoughtSignatureCache = .shared
+        cache: ThoughtSignatureCache = .shared,
+        cleanToolSchemas: Bool = true
     ) throws -> JSONValue {
         guard case .object(let obj) = req else {
             throw ConversionError.invalidPayload("Request body must be a JSON object")
@@ -537,7 +1046,7 @@ enum APIConverters {
             ])
         }
 
-        var geminiTools = openAIToolsToGemini(obj["tools"]?.arrayValue ?? [])
+        var geminiTools = openAIToolsToGemini(obj["tools"]?.arrayValue ?? [], cleanToolSchemas: cleanToolSchemas)
         if obj["web_search_options"]?.objectValue != nil,
            !geminiTools.contains(where: { $0["googleSearch"] != nil }) {
             geminiTools.append(.object(["googleSearch": .object([:])]))
@@ -1153,7 +1662,7 @@ enum APIConverters {
         return (mime.isEmpty ? "application/octet-stream" : mime, body)
     }
 
-    private static func openAIToolsToGemini(_ tools: [JSONValue]) -> [JSONValue] {
+    private static func openAIToolsToGemini(_ tools: [JSONValue], cleanToolSchemas: Bool = true) -> [JSONValue] {
         var declarations: [JSONValue] = []
         var extraTools: [JSONValue] = []
         for tool in tools {
@@ -1169,8 +1678,17 @@ enum APIConverters {
             if let desc = fn["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                 decl["description"] = .string(desc)
             }
-            if let params = fn["parameters"] {
-                decl["parameters"] = GeminiToolSchemaCleaner.clean(params)
+            let candidates = ["parameters", "parametersJsonSchema", "parameters_json_schema"].compactMap { key -> [String: JSONValue]? in
+                fn[key]?.objectValue
+            }
+            if let rawParams = candidates.first(where: { !$0.isEmpty }) ?? candidates.first {
+                if cleanToolSchemas {
+                    if !rawParams.isEmpty {
+                        decl["parameters"] = GeminiToolSchemaCleaner.cleanToolSchema(.object(rawParams))
+                    }
+                } else {
+                    decl["parameters"] = .object(rawParams)
+                }
             }
             declarations.append(.object(decl))
         }
@@ -1209,8 +1727,19 @@ enum APIConverters {
             if let decls = obj["functionDeclarations"]?.arrayValue {
                 let cleaned = decls.map { decl -> JSONValue in
                     guard case .object(var d) = decl else { return decl }
-                    if let p = d["parameters"] { d["parameters"] = GeminiToolSchemaCleaner.clean(p) }
-                    if let p = d["parametersJsonSchema"] { d["parametersJsonSchema"] = GeminiToolSchemaCleaner.clean(p) }
+                    let candidates = ["parameters", "parametersJsonSchema", "parameters_json_schema"].compactMap { key -> [String: JSONValue]? in
+                        d[key]?.objectValue
+                    }
+                    let rawSchema = candidates.first(where: { !$0.isEmpty }) ?? candidates.first
+                    d.removeValue(forKey: "parametersJsonSchema")
+                    d.removeValue(forKey: "parameters_json_schema")
+                    if let rawSchema {
+                        if rawSchema.isEmpty {
+                            d.removeValue(forKey: "parameters")
+                        } else {
+                            d["parameters"] = GeminiToolSchemaCleaner.cleanToolSchema(.object(rawSchema))
+                        }
+                    }
                     return .object(d)
                 }
                 obj["functionDeclarations"] = .array(cleaned)

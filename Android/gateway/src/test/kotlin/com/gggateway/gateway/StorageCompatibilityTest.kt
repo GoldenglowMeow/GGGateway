@@ -30,6 +30,7 @@ class StorageCompatibilityTest {
         assertEquals("gemini-fixture", state.config.normalized().apiKey)
         assertEquals(GatewayConfig.DEFAULT_PORT, state.config.normalized().port)
         assertTrue(state.config.compatibleRoutes)
+        assertTrue(state.config.autoCleanToolSchema)
         assertEquals(1025, state.config.copy(port = 1025).normalized().port)
         assertEquals(AccountTier.UNKNOWN, state.accounts.single().tier)
         val model = state.accounts.single().models!!.single()

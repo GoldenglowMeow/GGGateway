@@ -811,7 +811,8 @@ final class LocalHTTPServer: ObservableObject {
 
         var sseHeadersSent = false
         do {
-            let geminiBody = try APIConverters.openAIToGeminiRequest(body, spec: spec)
+            let cleanToolSchemas = await MainActor.run { config.autoCleanToolSchema }
+            let geminiBody = try APIConverters.openAIToGeminiRequest(body, spec: spec, cleanToolSchemas: cleanToolSchemas)
             try ClientDisconnectWatch.current?.arm(cancelling: connection)
             defer { ClientDisconnectWatch.current?.disarm() }
             try Task.checkCancellation()
@@ -1034,7 +1035,8 @@ final class LocalHTTPServer: ObservableObject {
         var streamHeadersSent = false
         var beganJSONArray = false
         do {
-            let geminiBody = try APIConverters.prepareNativeGeminiRequest(body, spec: spec)
+            let cleanToolSchemas = await MainActor.run { config.autoCleanToolSchema }
+            let geminiBody = try APIConverters.prepareNativeGeminiRequest(body, spec: spec, cleanToolSchemas: cleanToolSchemas)
             try ClientDisconnectWatch.current?.arm(cancelling: connection)
             defer { ClientDisconnectWatch.current?.disarm() }
             try Task.checkCancellation()
