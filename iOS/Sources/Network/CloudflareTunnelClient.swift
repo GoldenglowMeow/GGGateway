@@ -32,11 +32,21 @@ struct CloudflareTunnelStatus: Equatable, Sendable {
     var phase: CloudflareTunnelPhase = .stopped
     var location: String = ""
     var hostnames: [String] = []
+    var routingError: String?
     var connectionID: String = ""
     var error: String?
     var connectedSince: Date?
     var activeConnections: Int = 0
     var targetConnections: Int = 0
+
+    func publicURL(running: Bool) -> String? {
+        guard running, phase == .connected, routingError == nil else { return nil }
+        return hostnames.first { !$0.isEmpty && !$0.contains("*") }.map { "https://\($0)" }
+    }
+
+    var wildcardHint: String? {
+        hostnames.first { $0.contains("*") }.map { "通配域名 \($0)，请填写实际子域名" }
+    }
 }
 
 struct TunnelEdgeEndpoint: Equatable, Sendable {
@@ -143,7 +153,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
     @MainActor @Published private(set) var status = CloudflareTunnelStatus()
 
     private let localPortProvider: @Sendable () -> UInt16?
-    private let apiKeyProvider: (@Sendable () -> String)?
+    private let apiKeysProvider: (@Sendable () -> [LocalAccessKey])?
     private let tunnelOriginToken: String?
     private let clientVersion: String
     private let clientArch: String
@@ -174,6 +184,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var desiredGeneration: UInt64 = 0
+    private var networkRevision: UInt64 = 0
     private var statusSequence: UInt64 = 0
     @MainActor private var lastPublishedSequence: UInt64 = 0
     private var lifecycleTask: Task<Void, Never>?
@@ -187,6 +198,8 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
     private var targetConnectionCount: Int = 0
 
     private var appliedVersion: Int = -1
+    private var rejectedVersion = -1
+    private var routingError: String?
     private var appliedIngress: CloudflareIngressConfig?
 
     private let pathQueue = DispatchQueue(label: "com.gggateway.app.cftunnel.path", qos: .utility)
@@ -206,7 +219,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
 
     init(
         localPortProvider: @escaping @Sendable () -> UInt16?,
-        apiKeyProvider: (@Sendable () -> String)? = nil,
+        apiKeysProvider: (@Sendable () -> [LocalAccessKey])? = nil,
         tunnelOriginToken: String? = nil,
         clientVersion: String = CloudflareCapnpRpc.defaultClientVersion,
         clientArch: String = "darwin_arm64",
@@ -222,7 +235,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
         onDebug: (@Sendable (String) -> Void)? = nil
     ) {
         self.localPortProvider = localPortProvider
-        self.apiKeyProvider = apiKeyProvider
+        self.apiKeysProvider = apiKeysProvider
         self.tunnelOriginToken = tunnelOriginToken
         self.clientVersion = clientVersion
         self.clientArch = clientArch
@@ -274,6 +287,13 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
     }
 
     func stop() async {
+        await requestStop().value
+    }
+
+    // Register the stop before returning to the UI. A subsequent start must receive
+    // the newer generation even if the previous cleanup hasn't begun executing.
+    @discardableResult
+    func requestStop() -> Task<Void, Never> {
         let (stopTask, prevDiscovery): (Task<Void, Never>, Task<[TunnelEdgeEndpoint], Never>?) = stateLock.withLock {
             desiredGeneration &+= 1
             let g = desiredGeneration
@@ -289,12 +309,13 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
             return (task, d)
         }
         prevDiscovery?.cancel()
-        await stopTask.value
+        return stopTask
     }
 
     func triggerReconnect() {
         let (sessions, wakeups) = stateLock.withLock {
-            (Array(activeSessions.values), Array(backoffWakeups.values))
+            networkRevision &+= 1
+            return (Array(activeSessions.values), Array(backoffWakeups.values))
         }
         for wakeup in wakeups { wakeup.resolve(.success(true)) }
         for session in sessions { session.closeForReconnect() }
@@ -312,6 +333,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
         await stopInternal(updateStatus: false, generation: generation)
         guard isGenerationCurrent(generation) else { return }
 
+        let discoveryRevision = stateLock.withLock { networkRevision }
         let discovery = Task.detached(priority: .userInitiated) { [weak self] () -> [TunnelEdgeEndpoint] in
             guard let self else { return [] }
             return await self.discoverEdgeEndpoints()
@@ -350,12 +372,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 slotStates[idx] = SlotState(phase: .connecting)
             }
             statusSequence &+= 1
-            let aggregated = Self.aggregateSlotStates(
-                slots: slotStates,
-                targetConnections: effectiveCount,
-                hostnames: appliedIngress?.forwardHostnames ?? []
-            )
-            return (aggregated, statusSequence)
+            return (routingStatusLocked(), statusSequence)
         }
         guard let (initialStatus, initialSeq) = initialPublication else {
             try? await group.shutdownGracefully()
@@ -381,6 +398,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                     connIndex: connIndex,
                     totalSlots: effectiveCount,
                     initialEndpoints: initialEndpoints,
+                    initialRevision: discoveryRevision,
                     group: group,
                     generation: generation
                 )
@@ -409,6 +427,8 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
             slotStates.removeAll()
             targetConnectionCount = 0
             appliedVersion = -1
+            rejectedVersion = -1
+            routingError = nil
             appliedIngress = nil
             return (s, r, g, w)
         }
@@ -447,12 +467,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
             guard desiredGeneration == generation, slotStates[connIndex] != nil else { return nil }
             slotStates[connIndex] = state
             statusSequence &+= 1
-            let aggregated = Self.aggregateSlotStates(
-                slots: slotStates,
-                targetConnections: targetConnectionCount,
-                hostnames: appliedIngress?.forwardHostnames ?? []
-            )
-            return (aggregated, statusSequence)
+            return (routingStatusLocked(), statusSequence)
         }
         if let (aggregated, seq) = publication {
             publishStatus(aggregated, generation: generation, sequence: seq)
@@ -529,22 +544,6 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
             guard sequence > self.lastPublishedSequence else { return }
             self.lastPublishedSequence = sequence
             self.status = newStatus
-        }
-    }
-
-    private func updateStatus(
-        generation: UInt64? = nil,
-        sequence: UInt64,
-        _ transform: @escaping @Sendable (inout CloudflareTunnelStatus) -> Void
-    ) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if let generation, !self.isGenerationCurrent(generation) { return }
-            guard sequence > self.lastPublishedSequence else { return }
-            self.lastPublishedSequence = sequence
-            var copy = self.status
-            transform(&copy)
-            self.status = copy
         }
     }
 
@@ -708,33 +707,50 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
         return (primary, primary.host)
     }
 
+    // A path change belongs to every slot, even a connecting slot whose
+    // session has already been closed but has not entered backoff yet.
+    struct EdgeRetryState {
+        var revision: UInt64
+        var cachedEndpoints: [TunnelEdgeEndpoint]
+        var attempt = 0
+        var duplicateRetries = 0
+        var hostAttempts: [String: Int] = [:]
+        var excludedAddresses = Set<String>()
+
+        mutating func updateNetwork(_ current: UInt64) -> Bool {
+            guard revision != current else { return false }
+            self = Self(revision: current, cachedEndpoints: [])
+            return true
+        }
+    }
+
     private func runSlotLoop(
         token: CloudflareTunnelToken,
         clientID: Data,
         connIndex: Int,
         totalSlots: Int,
         initialEndpoints: [TunnelEdgeEndpoint],
+        initialRevision: UInt64,
         group: NIOTSEventLoopGroup,
         generation: UInt64
     ) async {
-        var attempt = 0
-        var duplicateRetries = 0
-        var hostAttempts: [String: Int] = [:]
-        var excludedAddresses = Set<String>()
-        var cachedEndpoints: [TunnelEdgeEndpoint] = initialEndpoints
+        var retry = EdgeRetryState(revision: initialRevision, cachedEndpoints: initialEndpoints)
         let slotTag = totalSlots > 1 ? "[\(connIndex + 1)/\(totalSlots)] " : ""
 
         while !Task.isCancelled && isGenerationCurrent(generation) {
-            if cachedEndpoints.isEmpty || (attempt > 0 && attempt % 4 == 0) {
+            if retry.updateNetwork(stateLock.withLock { networkRevision }) {
+                updateSlotState(generation: generation, connIndex: connIndex, state: SlotState(phase: .reconnecting))
+            }
+            if retry.cachedEndpoints.isEmpty || (retry.attempt > 0 && retry.attempt % 4 == 0) {
                 let refreshed = await discoverEdgeEndpoints()
                 if Task.isCancelled || !isGenerationCurrent(generation) { break }
                 if !refreshed.isEmpty {
-                    cachedEndpoints = refreshed
-                    excludedAddresses.removeAll()
+                    retry.cachedEndpoints = refreshed
+                    retry.excludedAddresses.removeAll()
                 }
             }
-            if cachedEndpoints.isEmpty {
-                cachedEndpoints = CloudflareEdgeTLS.fallbackEdgeHosts.map {
+            if retry.cachedEndpoints.isEmpty {
+                retry.cachedEndpoints = CloudflareEdgeTLS.fallbackEdgeHosts.map {
                     TunnelEdgeEndpoint(host: $0, port: CloudflareEdgeTLS.defaultEdgePort)
                 }
             }
@@ -745,24 +761,24 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                     inUse.insert(addr)
                 }
                 let picked = Self.selectEdgeTarget(
-                    endpoints: cachedEndpoints,
+                    endpoints: retry.cachedEndpoints,
                     connIndex: connIndex,
-                    attempt: attempt,
-                    hostAttempts: &hostAttempts,
+                    attempt: retry.attempt,
+                    hostAttempts: &retry.hostAttempts,
                     inUseAddresses: inUse,
-                    excludedAddresses: excludedAddresses
+                    excludedAddresses: retry.excludedAddresses
                 )
                 activeSlotAddresses[connIndex] = picked.connectHost
                 return picked
             }
-            if attempt > 0 {
+            if retry.attempt > 0 {
                 updateSlotState(generation: generation, connIndex: connIndex, state: SlotState(phase: .reconnecting))
             }
             let addrLabel = connectHost != endpoint.host
                 ? "\(endpoint.host) (\(connectHost)):\(endpoint.port)"
                 : "\(endpoint.host):\(endpoint.port)"
-            logger.info("Tunnel", "正在连接 Cloudflare 边缘节点 \(slotTag)\(addrLabel)（第 \(attempt + 1) 次尝试）")
-            onDebug?("Connecting \(slotTag)to \(addrLabel) (attempt \(attempt + 1))")
+            logger.info("Tunnel", "正在连接 Cloudflare 边缘节点 \(slotTag)\(addrLabel)（第 \(retry.attempt + 1) 次尝试）")
+            onDebug?("Connecting \(slotTag)to \(addrLabel) (attempt \(retry.attempt + 1))")
 
             let session = TunnelSession(
                 client: self,
@@ -775,10 +791,18 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 sniHost: sniHostOverride ?? CloudflareEdgeTLS.http2SNI,
                 verifyHostname: verifyHostname,
                 group: group,
-                attempt: attempt,
+                attempt: retry.attempt,
                 generation: generation
             )
-            stateLock.withLock { activeSessions[connIndex] = session }
+            let registered = stateLock.withLock {
+                guard desiredGeneration == generation, networkRevision == retry.revision else {
+                    activeSlotAddresses.removeValue(forKey: connIndex)
+                    return false
+                }
+                activeSessions[connIndex] = session
+                return true
+            }
+            guard registered else { continue }
 
             let outcome = await session.run()
             session.forceCloseChannel()
@@ -789,33 +813,29 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
 
             if Task.isCancelled || !isGenerationCurrent(generation) { break }
 
+            if stateLock.withLock({ networkRevision != retry.revision }) { continue }
             switch outcome {
             case .stopped:
                 return
             case .failed(let message, let retryable, let retryAfter, let duplicateEdge):
                 let prefix = slotTag.isEmpty ? "" : " \(slotTag)"
                 if duplicateEdge {
-                    excludedAddresses.insert(connectHost)
-                    duplicateRetries += 1
+                    retry.excludedAddresses.insert(connectHost)
+                    retry.duplicateRetries += 1
                     logger.info("Tunnel", "隧道连接\(prefix)命中有同隧道连接的边缘节点，切换其他边缘地址重试")
                     onDebug?("Session \(slotTag)duplicate edge \(connectHost); rotating address")
-                    attempt += 1
-                    let backoffSeconds = min(3.0, 0.5 * Double(duplicateRetries))
+                    retry.attempt += 1
+                    let backoffSeconds = min(3.0, 0.5 * Double(retry.duplicateRetries))
                     updateSlotState(
                         generation: generation,
                         connIndex: connIndex,
                         state: SlotState(phase: .reconnecting)
                     )
-                    let woken = await sleepOrWakeup(connIndex: connIndex, seconds: backoffSeconds)
-                    if woken {
-                        attempt = 0
-                        duplicateRetries = 0
-                        excludedAddresses.removeAll()
-                        cachedEndpoints = []
-                    }
+                    await sleepOrWakeup(connIndex: connIndex, seconds: backoffSeconds,
+                                        generation: generation, revision: retry.revision)
                     continue
                 }
-                duplicateRetries = 0
+                retry.duplicateRetries = 0
                 logger.warn("Tunnel", "隧道连接中断\(prefix)：\(message)")
                 onDebug?("Session \(slotTag)failed (retryable=\(retryable)): \(message)")
                 if !retryable {
@@ -826,29 +846,30 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                     )
                     return
                 }
-                attempt = session.wasConnected ? 0 : (attempt + 1)
+                retry.attempt = session.wasConnected ? 0 : (retry.attempt + 1)
                 if session.wasConnected {
-                    excludedAddresses.removeAll()
+                    retry.excludedAddresses.removeAll()
                 }
-                let backoffSeconds = retryAfter ?? min(30.0, Double(1 << min(attempt, 5)))
+                let backoffSeconds = retryAfter ?? min(30.0, Double(1 << min(retry.attempt, 5)))
                 updateSlotState(
                     generation: generation,
                     connIndex: connIndex,
                     state: SlotState(phase: .reconnecting, error: message)
                 )
-                let woken = await sleepOrWakeup(connIndex: connIndex, seconds: backoffSeconds)
-                if woken {
-                    attempt = 0
-                    excludedAddresses.removeAll()
-                    cachedEndpoints = []
-                }
+                await sleepOrWakeup(connIndex: connIndex, seconds: backoffSeconds,
+                                    generation: generation, revision: retry.revision)
             }
         }
     }
 
-    private func sleepOrWakeup(connIndex: Int, seconds: TimeInterval) async -> Bool {
+    private func sleepOrWakeup(connIndex: Int, seconds: TimeInterval, generation: UInt64, revision: UInt64) async {
         let callback = PendingCallback<Bool>()
-        stateLock.withLock { backoffWakeups[connIndex] = callback }
+        let registered = stateLock.withLock {
+            guard desiredGeneration == generation, networkRevision == revision else { return false }
+            backoffWakeups[connIndex] = callback
+            return true
+        }
+        guard registered else { return }
         defer {
             stateLock.withLock {
                 if backoffWakeups[connIndex] === callback { backoffWakeups.removeValue(forKey: connIndex) }
@@ -856,13 +877,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
         }
         let deadline = ContinuousClock.now + .milliseconds(Int(max(100, seconds * 1000)))
         struct BackoffExpired: Error {}
-        do {
-            return try await callback.value(deadline: deadline, timeoutError: BackoffExpired())
-        } catch is BackoffExpired {
-            return false
-        } catch {
-            return false
-        }
+        _ = try? await callback.value(deadline: deadline, timeoutError: BackoffExpired())
     }
 
     private func discoverEdgeEndpoints() async -> [TunnelEdgeEndpoint] {
@@ -1038,83 +1053,59 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
         stateLock.withLock { appliedIngress }
     }
 
+    private func routingStatusLocked() -> CloudflareTunnelStatus {
+        var result = Self.aggregateSlotStates(
+            slots: slotStates, targetConnections: targetConnectionCount,
+            hostnames: appliedIngress?.forwardHostnames ?? []
+        )
+        result.hostnames = appliedIngress?.forwardHostnames ?? []
+        result.routingError = routingError
+        return result
+    }
+
     func applyRemoteConfig(_ rawJSON: String, generation: UInt64? = nil) -> String {
-        let rootObj = (try? JSONValue.parse(rawJSON))?.objectValue
-        let (reply, statusToPublish, generationToPublish, publishSeq, hostnamesFallback, logMessage, isWarning) = stateLock.withLock {
-            () -> (String, CloudflareTunnelStatus?, UInt64?, UInt64?, [String]?, String?, Bool) in
+        let version = (try? JSONValue.parse(rawJSON))?["version"]?.intValue
+        let port = localPortProvider()
+        let (reply, publication, sequence) = stateLock.withLock { () -> (String, CloudflareTunnelStatus?, UInt64) in
             if let generation, desiredGeneration != generation {
-                return (
-                    encodeConfigReply(version: appliedVersion, error: "Tunnel session superseded"),
-                    nil,
-                    nil,
-                    nil,
-                    nil,
-                    nil,
-                    false
-                )
+                return (encodeConfigReply(version: appliedVersion, error: "Tunnel session superseded"), nil, 0)
             }
-            guard let rootObj else {
-                let msg = "Invalid configuration JSON"
-                return (
-                    encodeConfigReply(version: appliedVersion, error: msg),
-                    nil,
-                    nil,
-                    nil,
-                    nil,
-                    "已拒绝无效的 Cloudflare 路由配置：\(msg)",
-                    true
-                )
+            guard let version, (0...Int(Int32.max)).contains(version) else {
+                return (encodeConfigReply(version: appliedVersion, error: "Invalid configuration version"), nil, 0)
             }
-            let incomingVersion = rootObj["version"]?.intValue ?? 0
-            if appliedVersion >= incomingVersion {
-                return (encodeConfigReply(version: appliedVersion, error: nil), nil, nil, nil, nil, nil, false)
+            guard version > appliedVersion, version >= rejectedVersion else {
+                return (encodeConfigReply(version: appliedVersion, error: nil), nil, 0)
             }
             do {
                 let parsed = try CloudflareIngressConfig.parse(rawJSON)
-                appliedVersion = incomingVersion
+                if enforceIngressPort {
+                    for rule in parsed.rules {
+                        if case .forwardLocal(let expected) = rule.action, expected != port {
+                            throw CloudflareTunnelProtocolError.invalidConfig("隧道路由端口 \(expected) 与本地服务端口不一致")
+                        }
+                    }
+                }
+                appliedVersion = version
                 appliedIngress = parsed
-                let hosts = parsed.forwardHostnames
-                let note = hosts.isEmpty
-                    ? "已应用 Cloudflare 路由配置（v\(incomingVersion)），当前无已发布公网域名"
-                    : "已应用 Cloudflare 路由配置（v\(incomingVersion)）：\(hosts.joined(separator: ", "))"
-                statusSequence &+= 1
-                let seq = statusSequence
-                let aggregated: CloudflareTunnelStatus? = targetConnectionCount > 0
-                    ? Self.aggregateSlotStates(slots: slotStates, targetConnections: targetConnectionCount, hostnames: hosts)
-                    : nil
-                return (
-                    encodeConfigReply(version: appliedVersion, error: nil),
-                    aggregated,
-                    generation ?? (targetConnectionCount > 0 ? desiredGeneration : nil),
-                    seq,
-                    aggregated == nil ? hosts : nil,
-                    note,
-                    false
-                )
+                routingError = nil
             } catch {
-                let msg = error.localizedDescription
-                return (
-                    encodeConfigReply(version: appliedVersion, error: msg),
-                    nil,
-                    nil,
-                    nil,
-                    nil,
-                    "已拒绝不支持的 Cloudflare 路由配置（v\(incomingVersion)）：\(msg)",
-                    true
-                )
+                // Older updates may arrive on another connection after a rejected revision.
+                rejectedVersion = version
+                appliedIngress = nil
+                routingError = String(error.localizedDescription.prefix(320))
             }
+            statusSequence &+= 1
+            return (encodeConfigReply(version: appliedVersion, error: routingError), routingStatusLocked(), statusSequence)
         }
-        if let logMessage {
-            if isWarning {
-                logger.warn("Tunnel", logMessage)
+        if let status = publication {
+            if let error = status.routingError {
+                logger.warn("Tunnel", "隧道路由配置无效，已暂停转发：\(error)")
             } else {
-                logger.info("Tunnel", logMessage)
+                let hosts = status.hostnames
+                let summary = hosts.isEmpty ? "当前无已发布公网域名" : hosts.joined(separator: ", ")
+                logger.info("Tunnel", "已应用 Cloudflare 路由配置（v\(version ?? 0)）：\(summary)")
             }
-        }
-        if let statusToPublish, let publishSeq {
-            publishStatus(statusToPublish, generation: generationToPublish, sequence: publishSeq)
-        } else if let hostnamesFallback, let publishSeq {
-            updateStatus(generation: generationToPublish, sequence: publishSeq) { $0.hostnames = hostnamesFallback }
+            publishStatus(status, generation: generation, sequence: sequence)
         }
         return reply
     }
@@ -1245,40 +1236,29 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
         method: String,
         target: ParsedTunnelRequestTarget,
         headers: [(String, String)],
-        expectedAPIKey: String
+        keys: [LocalAccessKey]
     ) -> Bool {
         if method.uppercased() == "OPTIONS" { return true }
-        let expected = LocalAPIKey.normalized(expectedAPIKey)
-        guard !expected.isEmpty, LocalAPIKey.isValid(expected) else { return false }
+        guard !keys.isEmpty else { return false }
         for (name, value) in headers {
             let lower = name.lowercased()
             if lower == "authorization", value.lowercased().hasPrefix("bearer ") {
                 let token = String(value.dropFirst("bearer ".count))
-                if LocalAPIKey.matches(expected, candidate: token) { return true }
+                if keys.matchingKey(token) != nil { return true }
             } else if lower == "x-api-key" || lower == "x-goog-api-key" {
-                if LocalAPIKey.matches(expected, candidate: value) { return true }
+                if keys.matchingKey(value) != nil { return true }
             }
         }
         for (name, value) in target.queryItems where name == "key" {
-            if LocalAPIKey.matches(expected, candidate: value) { return true }
+            if keys.matchingKey(value) != nil { return true }
         }
         return false
     }
 
-    private static func isValidCORSOrigin(_ origin: String) -> Bool {
-        if origin == "null" { return true }
-        guard origin.utf8.allSatisfy({ (33...126).contains($0) }),
-              !origin.contains(","),
-              let components = URLComponents(string: origin),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = components.host, !host.isEmpty,
-              components.user == nil, components.password == nil,
-              components.path.isEmpty, components.query == nil, components.fragment == nil else {
-            return false
-        }
-        return true
-    }
+    static let gatewayErrorHeaders = CloudflareHeaderCodec.serializeResponseHeaders([
+        ("content-type", "application/json; charset=utf-8"),
+        ("access-control-allow-origin", LocalBrowserAccess.corsOrigin)
+    ])
 
     private static func formatConnectErrorDetail(_ error: Error) -> String {
         if case ChannelError.connectTimeout = error {
@@ -2032,12 +2012,12 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                     }
 
                     // 2. Authenticate at tunnel layer BEFORE buffering any request body bytes.
-                    if let expectedKey = session.client.apiKeyProvider?(),
+                    if let keys = session.client.apiKeysProvider?(),
                        !CloudflareTunnelClient.isAuthorizedTunnelRequest(
                            method: method,
                            target: target,
                            headers: requestHeaders,
-                           expectedAPIKey: expectedKey
+                           keys: keys
                        ) {
                         rejectStream(context: context, code: 401, message: "Invalid API key", requestEnded: headerPayload.endStream)
                         return
@@ -2156,12 +2136,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 guard !rejected else { return }
                 rejected = true
                 releaseBudget()
-                sendGatewayError(
-                    channel: context.channel,
-                    code: code,
-                    message: message,
-                    headersSnapshot: requestHeaders
-                )
+                sendGatewayError(channel: context.channel, code: code, message: message)
             }
 
             private func sendPlainStatus(
@@ -2198,13 +2173,13 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 started = true
                 guard let target = parsedTarget else {
                     releaseBudget()
-                    sendGatewayError(channel: context.channel, code: 400, message: "Invalid request path", headersSnapshot: requestHeaders)
+                    sendGatewayError(channel: context.channel, code: 400, message: "Invalid request path")
                     return
                 }
                 let port = targetPort > 0 ? targetPort : (session.client.localPortProvider() ?? 0)
                 guard port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else {
                     releaseBudget()
-                    sendGatewayError(channel: context.channel, code: 503, message: "Local gateway is not running", headersSnapshot: requestHeaders)
+                    sendGatewayError(channel: context.channel, code: 503, message: "Local gateway is not running")
                     return
                 }
 
@@ -2218,7 +2193,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 let budget = session.client.bufferBudget
                 if !CloudflareTunnelClient.bodyMethods.contains(method) && !rawBody.isEmpty {
                     budget.release(ownedBytes)
-                    sendGatewayError(channel: context.channel, code: 400, message: "Method \(method) must not include a request body", headersSnapshot: requestHeaders)
+                    sendGatewayError(channel: context.channel, code: 400, message: "Method \(method) must not include a request body")
                     return
                 }
 
@@ -2259,7 +2234,6 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 let requestHeadData = Data((headLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
 
                 let capturedMethod = method
-                let capturedHeaders = requestHeaders
                 let channel = self.channel
                 let backpressureTimeout = session.client.responseBackpressureTimeout
 
@@ -2270,7 +2244,6 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                         method: capturedMethod,
                         requestHeadData: requestHeadData,
                         bodyTransfer: bodyTransfer,
-                        requestHeadersSnapshot: capturedHeaders,
                         channel: channel,
                         backpressureTimeout: backpressureTimeout
                     )
@@ -2283,7 +2256,6 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 method: String,
                 requestHeadData: Data,
                 bodyTransfer: ReleasingBodyTransfer?,
-                requestHeadersSnapshot: [(String, String)],
                 channel: Channel,
                 backpressureTimeout: Duration
             ) async {
@@ -2382,7 +2354,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                             channel.writeAndFlush(HTTP2Frame.FramePayload.rstStream(.internalError), promise: nil)
                         }
                     } else {
-                        sendGatewayError(channel: channel, code: 502, message: error.localizedDescription, headersSnapshot: requestHeadersSnapshot)
+                        sendGatewayError(channel: channel, code: 502, message: error.localizedDescription)
                     }
                 }
             }
@@ -2407,12 +2379,7 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                 try await reply.value(deadline: .now + timeout, timeoutError: StreamBackpressureTimeoutError())
             }
 
-            private func sendGatewayError(
-                channel: Channel,
-                code: Int,
-                message: String,
-                headersSnapshot: [(String, String)]
-            ) {
+            private func sendGatewayError(channel: Channel, code: Int, message: String) {
                 let payloadObj = JSONValue.object([
                     "error": .object([
                         "message": .string(message),
@@ -2420,16 +2387,10 @@ final class CloudflareTunnelClient: ObservableObject, @unchecked Sendable {
                     ])
                 ])
                 let bodyData = (try? payloadObj.encodedData()) ?? Data(#"{"error":{"message":"Gateway error","type":"api_error"}}"#.utf8)
-                var userHeaders: [(String, String)] = [("content-type", "application/json; charset=utf-8")]
-                if let origin = headersSnapshot.first(where: { $0.0.lowercased() == "origin" })?.1.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !origin.isEmpty, CloudflareTunnelClient.isValidCORSOrigin(origin) {
-                    userHeaders.append(("access-control-allow-origin", origin))
-                    userHeaders.append(("vary", "Origin"))
-                }
                 let h2Headers = HPACKHeaders([
                     (":status", String(code)),
                     (CloudflareHeaderCodec.responseMetaHeader, CloudflareHeaderCodec.responseMetaCloudflared),
-                    (CloudflareHeaderCodec.responseUserHeaders, CloudflareHeaderCodec.serializeResponseHeaders(userHeaders)),
+                    (CloudflareHeaderCodec.responseUserHeaders, CloudflareTunnelClient.gatewayErrorHeaders),
                     ("content-length", String(bodyData.count))
                 ])
                 let emit: @Sendable () -> Void = {

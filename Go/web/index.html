@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f3f4f8" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="GG Gateway" />
+    <link rel="icon" href="/icon.png" />
+    <link rel="apple-touch-icon" href="/icon.png" />
+    <title>GG Gateway</title>
+    <script defer src="/panel.js"></script>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/pages.css" />
+    <link rel="stylesheet" href="/controls.css" />
+    <link rel="stylesheet" href="/call-detail.css" />
+    <link rel="stylesheet" href="/settings.css" />
+    <link rel="stylesheet" href="/replay.css" />
+    <script defer src="/artwork.js"></script>
+    <script defer src="/views.js"></script>
+    <script defer src="/records.js"></script>
+    <script defer src="/capture-data.js"></script>
+    <script defer src="/capture-viewer.js"></script>
+    <script defer src="/replay.js"></script>
+    <script defer src="/call-detail.js"></script>
+    <script defer src="/accounts.js"></script>
+    <script defer src="/quotas.js"></script>
+    <script defer src="/settings.js"></script>
+    <script defer src="/retry-settings.js"></script>
+    <script defer src="/key-editor.js"></script>
+    <script defer src="/tunnel.js"></script>
+    <script defer src="/quota-editor.js"></script>
+    <script defer src="/mobile.js"></script>
+    <script defer src="/live.js"></script>
+    <script defer src="/render.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <div id="login" hidden></div>
+    <div id="shell" hidden>
+      <div id="scrollGauge" aria-hidden="true"></div>
+      <aside id="rail" aria-label="页面"></aside>
+      <div id="stage">
+        <div id="surface">
+          <div id="mobile"></div>
+          <main id="root"></main>
+        </div>
+      </div>
+    </div>
+    <dialog id="dlg"></dialog>
+    <dialog id="rpDialog" aria-labelledby="rpHeading"></dialog>
+    <dialog id="viewer" aria-label="请求与响应"></dialog>
+    <dialog id="confirmBox"></dialog>
+    <dialog id="passwordEditor" aria-labelledby="passwordTitle"></dialog>
+    <dialog id="keyEditor" aria-labelledby="keyEditorTitle"></dialog>
+    <dialog id="retryEditor" aria-labelledby="ruleTitle"></dialog>
+    <dialog id="limitEditor" aria-labelledby="limitTitle"></dialog>
+    <div id="popup" hidden></div>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

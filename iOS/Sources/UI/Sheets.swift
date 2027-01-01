@@ -129,8 +129,7 @@ enum WebLoginSaveState {
             self = .signedOut
             return
         }
-        // An existing account opens its own WebKit store. Simply opening it
-        // does not constitute a new login, nor does a routine cookie rotation.
+        // Ordinary rotation of unrelated records alone is not a new login.
         guard let existing, existing.loginRequired != true,
               let previous = existing.session.sapisidValues, previous == current,
               existing.session.authUserIndex == session.authUserIndex,
@@ -151,6 +150,7 @@ struct LoginWebViewSheet: View {
 
     @State private var currentURL = ""
     @State private var loginState = WebLoginSaveState.signedOut
+    @State private var lastLoginCookies: LoginCookies?
     @State private var loginCheckID = UUID()
     @State private var showExitConfirmation = false
     @State private var isLoading = true
@@ -165,14 +165,9 @@ struct LoginWebViewSheet: View {
 
     private var hasSAPISID: Bool { loginState != .signedOut }
 
-    private var loginDataStore: WKWebsiteDataStore {
-        if let id = target.accountID { return container.pool.dataStore(for: id) }
-        return draftDataStore
-    }
-
     private var initialLoginURL: URL? {
-        let index = target.accountID.flatMap { container.pool.profile(for: $0)?.session.authUserIndex } ?? "0"
-        return PlaygroundHookScript.temporaryChatURL(authUserIndex: index)
+        // The isolated draft has no saved account ordering.
+        PlaygroundHookScript.temporaryChatURL(authUserIndex: "0")
     }
 
     private var browserAuthUserIndex: UInt? {
@@ -211,7 +206,7 @@ struct LoginWebViewSheet: View {
                    let initialLoginURL {
                     InteractiveLoginWebView(
                         initialURL: initialLoginURL,
-                        dataStore: loginDataStore,
+                        dataStore: draftDataStore,
                         pageZoom: pageZoom,
                         currentURL: $currentURL,
                         isLoading: $isLoading,
@@ -308,19 +303,26 @@ struct LoginWebViewSheet: View {
     private func updateLoginStatus() async {
         guard target.accountID == nil || credentialEdit != nil else { return }
         var session = StoredSession()
-        session.cookies = await AccountSignerInstance.googleCookies(from: loginDataStore)
+        session.cookies = await AccountSignerInstance.googleCookies(from: draftDataStore)
         guard !Task.isCancelled, !isFinishing else { return }
         let existing = target.accountID.flatMap { container.pool.profile(for: $0) }
-        session.authUserIndex = browserAuthUserIndex.map(String.init) ?? existing?.session.authUserIndex ?? "0"
+        session.authUserIndex = browserAuthUserIndex.map(String.init) ?? "0"
         session.email = detectedEmail
         loginState = WebLoginSaveState(session: session, existing: existing)
+        if hasSAPISID || lastLoginCookies != nil {
+            let presence = LoginCookies(session: session)
+            if presence != lastLoginCookies {
+                lastLoginCookies = presence
+                LoginCookies.log("网页登录检测", accountID: target.accountID, session: session)
+            }
+        }
     }
 
     private func draftSession() async -> StoredSession {
         var session = StoredSession()
         session.cookies = await AccountSignerInstance.googleCookies(from: draftDataStore)
         if let browserAuthUserIndex { session.authUserIndex = String(browserAuthUserIndex) }
-        session.email = detectedEmail
+        session.email = isLoading ? "" : detectedEmail
         session.updatedAt = Date()
         return session
     }
@@ -330,10 +332,17 @@ struct LoginWebViewSheet: View {
 
         switch target {
         case .existing(let id):
-            guard let credentialEdit, await container.pool.finishInteractiveLogin(
-                for: id, edit: credentialEdit, authUserIndex: browserAuthUserIndex, email: isLoading ? nil : detectedEmail
-            ) else {
-                loginErrorMessage = "请先完成 Google 登录"
+            let draft = await draftSession()
+            do {
+                guard let credentialEdit, try await container.pool.finishInteractiveLogin(
+                    for: id, edit: credentialEdit, draft: draft, authUserIndex: UInt(draft.authUserIndex)
+                ) else {
+                    loginErrorMessage = "请先完成 Google 登录"
+                    showLoginError = true
+                    return
+                }
+            } catch {
+                loginErrorMessage = error.localizedDescription
                 showLoginError = true
                 return
             }
@@ -348,6 +357,7 @@ struct LoginWebViewSheet: View {
             }
             do {
                 let account = try await container.pool.addAccount(label: label, session: session)
+                LoginCookies.log("网页登录保存", accountID: account.id, session: session)
                 container.refreshAfterCredentialUpdate(id: account.id)
                 onAccountAdded?()
             } catch {

@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -19,29 +20,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,7 +52,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
@@ -67,8 +62,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -80,9 +78,16 @@ import com.gggateway.gateway.CloudflareTunnelToken
 import com.gggateway.gateway.GatewayConfig
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationStatus
+import com.gggateway.gateway.LanName
+import com.gggateway.gateway.LanNamePhase
+import com.gggateway.gateway.LocalAccessKey
 import com.gggateway.gateway.LocalApiKey
 import com.gggateway.gateway.OverlayStyle
 import com.gggateway.gateway.ReleaseUpdateCoordinator
+import com.gggateway.gateway.RetryAction
+import com.gggateway.gateway.RetryCause
+import com.gggateway.gateway.RetryInterval
+import com.gggateway.gateway.RetryPolicy
 import com.gggateway.gateway.SignerMode
 
 private enum class SettingsTone {
@@ -106,6 +111,9 @@ private enum class ClearData(val label: String, val detail: String) {
     CAPTURES("清空请求和响应数据", "将清空已保存的请求与响应。"),
 }
 
+private val settingsPagePadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 20.dp)
+private val settingsGroupSpacing = Arrangement.spacedBy(22.dp)
+
 @Composable
 internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, config: GatewayConfig) {
     val scope = rememberCoroutineScope()
@@ -125,8 +133,7 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
     val quotaState by runtime.quotas.state.collectAsStateWithLifecycle()
     val invocationBytes by runtime.invocations.savedBytes.collectAsStateWithLifecycle()
     val logBytes by runtime.logs.savedBytes.collectAsStateWithLifecycle()
-    val captureIndex by runtime.captures.summaries.collectAsStateWithLifecycle()
-    val captureBytes = remember(captureIndex) { captureIndex.sumOf { it.byteSize } }
+    val captureBytes by runtime.captures.savedBytes.collectAsStateWithLifecycle()
     val updateStatus by runtime.updateChecker.status.collectAsStateWithLifecycle()
 
     var showReset by remember { mutableStateOf(false) }
@@ -152,8 +159,8 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
     val accessSummary = remember(config, phase, tunnelStatus, needsRecovery, validKey) {
         buildAccessSummary(config, phase, tunnelStatus, needsRecovery, validKey != null)
     }
-    val backgroundSummary = remember(config.floatingOverlay, config.overlayStyle, overlayGranted, batteryExempt) {
-        buildBackgroundSummary(config.floatingOverlay, config.overlayStyle, overlayGranted, batteryExempt)
+    val backgroundSummary = remember(config.floatingOverlay, config.overlayStyle, config.hideFromRecents, overlayGranted, batteryExempt) {
+        buildBackgroundSummary(config.floatingOverlay, config.overlayStyle, config.hideFromRecents, overlayGranted, batteryExempt)
     }
     val signingRetrySummary = remember(support, config.signerMode, config.autoRetry, config.retryCount) {
         buildSigningRetrySummary(support, config.signerMode, config.autoRetry, config.retryCount)
@@ -179,23 +186,23 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
 
     LazyColumn(
         Modifier.fillMaxSize().imePadding(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = tabListPadding(top = 10.dp),
+        verticalArrangement = settingsGroupSpacing,
     ) {
         storageIssue?.let { problem ->
             settingsSection("本地设置") {
-                Text(problem, color = MaterialTheme.colorScheme.error)
+                Text(problem, Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.error)
                 if (needsRecovery) {
                     val stopped = phase == GatewayPhase.STOPPED && !requested
                     if (!stopped) SettingsDescription("停止本地服务后即可恢复设置。")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { recover(false) }, enabled = stopped && !recovering) {
+                        GatewayAction(onClick = { recover(false) }, enabled = stopped && !recovering) {
                             Text(if (recovering) "处理中" else "重试读取")
                         }
-                        TextButton(
+                        GatewayAction(
                             onClick = { showReset = true },
                             enabled = stopped && !recovering,
-                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            tone = MaterialTheme.colorScheme.error,
                         ) { Text("重置设置") }
                     }
                 }
@@ -211,7 +218,7 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
             )
             SettingsGroupDivider(hasIcon = true)
             SettingsNavigationRow(
-                icon = BridgeIcons.Moon,
+                icon = BridgeIcons.MoonStars,
                 title = "后台运行",
                 summary = backgroundSummary,
                 onClick = { nav.open(Page.SettingsBackground) },
@@ -257,7 +264,7 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
 
         settingsGroupSection("通用") {
             SettingsMenuRow(
-                icon = BridgeIcons.Palette,
+                icon = BridgeIcons.Paintbrush,
                 title = "外观",
                 value = config.appearance,
                 values = Appearance.entries,
@@ -275,13 +282,13 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
     }
 
     if (showReset) {
-        AlertDialog(
+        GatewayDialog(
             onDismissRequest = { showReset = false },
             title = { Text("重置本地设置？") },
             text = { Text("重置会清除已保存的账号和本地设置，并生成新的 API Key。") },
             dismissButton = { TextButton(onClick = { showReset = false }) { Text("取消") } },
             confirmButton = {
-                TextButton(onClick = { showReset = false; recover(true) }) {
+                GatewayAction(tone = MaterialTheme.colorScheme.error, onClick = { showReset = false; recover(true) }) {
                     Text("重置", color = MaterialTheme.colorScheme.error)
                 }
             },
@@ -297,7 +304,7 @@ internal fun SettingsAccessScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
     val needsRecovery by runtime.settingsRecoveryRequired.collectAsStateWithLifecycle()
     val phase by runtime.gateway.phase.collectAsStateWithLifecycle()
     val tunnelStatus by runtime.tunnelStatus.collectAsStateWithLifecycle()
-    val lanIp = rememberLanAddress(config.allowLan, phase)
+    val lanIp = rememberLanAddress(runtime, config.allowLan, phase)
     val key = LocalApiKey.normalize(config.apiKey).takeIf { !needsRecovery && LocalApiKey.valid(it) }
     val tunnelRowSummary = remember(config.cloudflareTunnelEnabled, phase, tunnelStatus) {
         buildTunnelRowSummary(config.cloudflareTunnelEnabled, phase, tunnelStatus)
@@ -309,71 +316,112 @@ internal fun SettingsAccessScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
 
     LazyColumn(
         Modifier.fillMaxSize().imePadding(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
-        settingsSection("本地服务") {
+        settingsSection(
+            "本地服务",
+            "允许局域网访问后，同一网络（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）的设备可通过局域网地址与 API Key 接入。连接使用明文 HTTP，请仅在可信网络开启。\n" +
+                "兼容非标准请求路径后，地址多填或漏填 /v1、/v1beta 时仍可调用。流式空闲心跳可防止模型长时间思考或停顿时连接被代理断开。",
+        ) {
             NumberSetting("服务端口", config.port, GatewayConfig.PORT_RANGE, step = 0) { port ->
                 save { it.copy(port = port) }
             }
-            HorizontalDivider()
+            HorizontalDivider(thickness = 0.5.dp)
             ToggleSetting(
-                title = "允许局域网访问",
-                value = config.allowLan,
+                "允许局域网访问", config.allowLan,
                 subtitle = if (config.allowLan && lanIp != null) "http://$lanIp:${config.port}" else null,
                 subtitleMonospaced = true,
             ) { enabled ->
                 if (enabled && key == null) {
-                    save { it.copy(allowLan = true, apiKey = LocalApiKey.generate()) }
+                    save { it.ensureAccessKey().copy(allowLan = true) }
                     toast("已开启局域网访问并自动生成 API Key")
                 } else {
                     save { it.copy(allowLan = enabled) }
                 }
             }
-            SettingsDescription("开启后，同局域网设备（含 Wi-Fi、个人热点、Tailscale 等私网 IPv4）可通过局域网地址与 API Key 接入（明文 HTTP，仅建议在可信网络使用）。")
-            HorizontalDivider()
+            HorizontalDivider(thickness = 0.5.dp)
+            if (config.allowLan) {
+                val status by runtime.gateway.lanNameStatus.collectAsStateWithLifecycle()
+                ToggleSetting("局域网域名（mDNS）", config.mdnsEnabled, subtitle = "允许局域网内的设备通过 .local 域名访问服务") { enabled ->
+                    save { it.copy(mdnsEnabled = enabled) }
+                }
+                if (config.mdnsEnabled) {
+                    LanNameEditor(config, status.phase) { label ->
+                        save { current -> current.copy(mdnsName = label.takeUnless { it == current.mdnsDefault }) }
+                    }
+                }
+                HorizontalDivider(thickness = 0.5.dp)
+            }
             ToggleSetting("兼容 localhost 访问", config.ipv6Loopback) { enabled ->
                 save { it.copy(ipv6Loopback = enabled) }
             }
+            HorizontalDivider(thickness = 0.5.dp)
             ToggleSetting("兼容非标准请求路径", config.compatibleRoutes) { enabled ->
                 save { it.copy(compatibleRoutes = enabled) }
             }
-            SettingsDescription("开启后，客户端地址多填或漏填 /v1、/v1beta 时仍可正常调用。")
+            HorizontalDivider(thickness = 0.5.dp)
             ToggleSetting("流式空闲心跳", config.sseKeepalive) { enabled ->
                 save { it.copy(sseKeepalive = enabled) }
             }
-            SettingsDescription("模型长时间思考或停顿时定时发送保活信号，防止流式连接被代理断开。")
         }
 
-        settingsSection("API Key", "开启局域网访问或隧道时 API Key 不能为空。") {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("API Key")
-                    Text(
-                        if (needsRecovery) "暂不可用" else maskedApiKey(key),
-                        fontFamily = if (!needsRecovery && key != null) FontFamily.Monospace else null,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                IconButton(
-                    onClick = {
-                        if (key != null) {
-                            copyText(context, "API Key", key, sensitive = true)
-                            toast("已复制 API Key")
+        settingsGroupSection("API Key") {
+            val keys = config.accessKeys
+            fun edit(item: LocalAccessKey?) {
+                nav.keyDraft = item?.value ?: LocalApiKey.generate()
+                nav.keyNameDraft = item?.name ?: if (keys.isEmpty()) LocalAccessKey.DEFAULT_NAME else
+                    generateSequence(keys.size + 1) { it + 1 }.map { "API Key $it" }.first { name -> keys.none { it.name == name } }
+                nav.open(Page.Key(item?.id))
+            }
+            if (needsRecovery || keys.isEmpty()) {
+                Text(if (needsRecovery) "暂不可用" else "未设置，仅限本机免密调用",
+                    Modifier.padding(15.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SettingsGroupDivider()
+            } else {
+                keys.forEach { item ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(maskedApiKey(item.value), style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                    },
-                    enabled = key != null,
-                ) {
-                    Icon(BridgeIcons.Copy, "复制 API Key")
+                        IconButton(onClick = {
+                            copyText(context, "API Key", item.value, sensitive = true)
+                            toast("已复制 API Key")
+                        }) { Icon(BridgeIcons.Copy, "复制" + item.name, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.primary) }
+                        GatewayAction(onClick = { edit(item) }) { Text("编辑") }
+                        GatewaySwitch(item.enabled, { enabled ->
+                            if (!enabled && keys.count { it.enabled } == 1) toast("请至少保留一个已启用的 API Key")
+                            else save { cfg ->
+                                cfg.withAccessKeys(cfg.accessKeys.map { if (it.id == item.id) it.copy(enabled = enabled) else it })
+                            }
+                        }, "启用" + item.name)
+                    }
+                    SettingsGroupDivider()
                 }
-                TextButton(
-                    onClick = { nav.keyDraft = key ?: config.apiKey; nav.open(Page.Key) },
-                    enabled = !needsRecovery,
-                ) { Text("编辑") }
+            }
+            GatewayActionRow("添加 API Key", BridgeIcons.Plus, enabled = !needsRecovery) { edit(null) }
+        }
+
+        settingsSection("模型列表", "仅影响客户端拉取的模型列表。关闭后仍可手动使用后缀。") {
+            val listing = config.modelListing
+            ToggleSetting("列出思考档位后缀", listing.thinking) { enabled ->
+                save { it.copy(modelListing = it.modelListing.copy(thinking = enabled)) }
+            }
+            HorizontalDivider(thickness = 0.5.dp)
+            ToggleSetting("列出 Google 搜索后缀", listing.search) { enabled ->
+                save { it.copy(modelListing = it.modelListing.copy(search = enabled)) }
+            }
+            if (listing.thinking && listing.search) {
+                HorizontalDivider(thickness = 0.5.dp)
+                ToggleSetting("列出组合后缀", listing.combined) { enabled ->
+                    save { it.copy(modelListing = it.modelListing.copy(combined = enabled)) }
+                }
             }
         }
 
@@ -384,6 +432,53 @@ internal fun SettingsAccessScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                 summary = tunnelRowSummary,
                 onClick = { nav.open(Page.SettingsTunnel) },
             )
+        }
+    }
+}
+
+@Composable
+private fun LanNameEditor(config: GatewayConfig, phase: LanNamePhase, apply: (String) -> Unit) {
+    var editing by rememberSaveable(config.lanHostLabel) { mutableStateOf(false) }
+    var draft by rememberSaveable(config.lanHostLabel) { mutableStateOf(config.lanHostLabel) }
+    if (!editing) {
+        SettingValueRow("域名") {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    config.lanHostLabel + ".local", Modifier.weight(1f, fill = false),
+                    fontFamily = FontFamily.Monospace, textAlign = TextAlign.End,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                GatewayAction(onClick = { draft = config.lanHostLabel; editing = true }) { Text("编辑") }
+            }
+        }
+        val hint = phase.hint
+        if (phase != LanNamePhase.STOPPED && hint != null) {
+            Text(hint, style = MaterialTheme.typography.bodySmall,
+                color = if (phase.warning) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+    val normalized = LanName.normalize(draft)
+    GatewayEditor(
+        value = draft, onValueChange = { draft = it },
+        title = "域名", suffix = ".local", isError = normalized == null,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done),
+    )
+    if (normalized == null) {
+        Text("使用 1–63 个英文字母、数字或连字符，首尾不能是连字符。", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error)
+    }
+    FlowRow(
+        Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = { draft = config.mdnsDefault }) { Text("恢复默认") }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            GatewayAction(onClick = { editing = false }, tone = MaterialTheme.colorScheme.onSurfaceVariant) { Text("取消") }
+            GatewayAction(enabled = normalized != null, onClick = {
+                normalized?.let(apply)
+                editing = false
+            }) { Text("应用") }
         }
     }
 }
@@ -408,8 +503,8 @@ internal fun SettingsTunnelScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
 
     LazyColumn(
         Modifier.fillMaxSize().imePadding(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
         settingsSection("隧道状态", "通过自己的 Cloudflare Tunnel 提供公网 HTTPS 访问（需先设置 API Key）。") {
             ToggleSetting("启用 Cloudflare Tunnel", config.cloudflareTunnelEnabled) { enabled ->
@@ -420,30 +515,31 @@ internal fun SettingsTunnelScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                     nav.tunnelTokenDraft = config.cloudflareTunnelToken
                     nav.open(Page.CloudflareTunnel)
                 } else if (key == null) {
-                    save { it.copy(cloudflareTunnelEnabled = true, apiKey = LocalApiKey.generate()) }
+                    save { it.ensureAccessKey().copy(cloudflareTunnelEnabled = true) }
                     toast("已开启公网隧道并自动生成 API Key")
                 } else {
                     save { it.copy(cloudflareTunnelEnabled = true) }
                 }
             }
             if (config.cloudflareTunnelEnabled) {
-                HorizontalDivider()
                 val connSummary = if (tunnelStatus.targetConnections > 1) {
                     "（${tunnelStatus.activeConnections}/${tunnelStatus.targetConnections}）"
                 } else ""
+                val publicUrl = tunnelStatus.publicUrl(phase == GatewayPhase.RUNNING)
                 val statusText = when {
                     phase != GatewayPhase.RUNNING -> "本地服务启动后自动连接"
-                    tunnelStatus.phase == CloudflareTunnelPhase.CONNECTED && tunnelStatus.hostnames.isNotEmpty() ->
-                        "已连接$connSummary · ${tunnelStatus.location} · https://${tunnelStatus.hostnames.first()}"
-                    tunnelStatus.phase == CloudflareTunnelPhase.CONNECTED ->
-                        "已连接$connSummary · ${tunnelStatus.location} · 请在 Cloudflare 配置公网域名"
+                    tunnelStatus.routingError != null -> "路由配置错误，已暂停转发 · ${tunnelStatus.routingError}"
+                    tunnelStatus.phase == CloudflareTunnelPhase.CONNECTED -> {
+                        val address = publicUrl ?: tunnelStatus.wildcardHint ?: "请在 Cloudflare 配置公网域名"
+                        "已连接$connSummary · ${tunnelStatus.location} · $address"
+                    }
                     tunnelStatus.phase == CloudflareTunnelPhase.FAILED ->
                         tunnelStatus.error ?: "连接失败"
                     else ->
                         tunnelStatus.error?.let { "${tunnelStatus.phase.label} · $it" } ?: "${tunnelStatus.phase.label}…"
                 }
                 Row(
-                    Modifier.fillMaxWidth(),
+                    Modifier.fillMaxWidth().padding(bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -451,22 +547,21 @@ internal fun SettingsTunnelScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                         statusText,
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (phase == GatewayPhase.RUNNING && tunnelStatus.phase == CloudflareTunnelPhase.FAILED) {
+                        color = if (phase == GatewayPhase.RUNNING && (tunnelStatus.routingError != null || tunnelStatus.phase == CloudflareTunnelPhase.FAILED)) {
                             MaterialTheme.colorScheme.error
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
-                    val firstHost = tunnelStatus.hostnames.firstOrNull()
-                    if (phase == GatewayPhase.RUNNING && tunnelStatus.phase == CloudflareTunnelPhase.CONNECTED && firstHost != null) {
+                    if (publicUrl != null) {
                         IconButton(onClick = {
-                            copyText(context, "公网地址", "https://$firstHost")
+                            copyText(context, "公网地址", publicUrl)
                             toast("已复制公网地址")
                         }) { Icon(BridgeIcons.Copy, "复制公网地址") }
                     } else if (phase == GatewayPhase.RUNNING &&
                         (tunnelStatus.phase == CloudflareTunnelPhase.FAILED || tunnelStatus.phase == CloudflareTunnelPhase.RECONNECTING)
                     ) {
-                        TextButton(onClick = {
+                        GatewayAction(onClick = {
                             runCatching { runtime.tunnel.start(config.cloudflareTunnelToken, config.cloudflareTunnelConnections) }
                                 .onFailure(runtime::report)
                         }) { Text("重试") }
@@ -477,11 +572,11 @@ internal fun SettingsTunnelScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
 
         settingsSection("隧道凭据", "请在 Cloudflare 后台将公网域名指向 http://127.0.0.1:${config.port}。") {
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Tunnel Token")
                     Text(
                         when {
@@ -489,11 +584,12 @@ internal fun SettingsTunnelScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                             hasValidTunnelToken -> maskedTunnelToken(config.cloudflareTunnelToken)
                             else -> "未配置"
                         },
+                        style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                         fontFamily = if (!needsRecovery && hasValidTunnelToken) FontFamily.Monospace else null,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                TextButton(
+                GatewayAction(
                     onClick = {
                         nav.tunnelTokenDraft = config.cloudflareTunnelToken
                         nav.open(Page.CloudflareTunnel)
@@ -511,7 +607,7 @@ internal fun SettingsTunnelScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                 label = { count -> if (count == 1) "1 条（默认）" else "$count 条" },
             ) { selected -> save { it.copy(cloudflareTunnelConnections = selected) } }
             SettingsDescription("默认 1 条更省电，增加连接数更稳定。")
-            HorizontalDivider()
+            HorizontalDivider(thickness = 0.5.dp)
             ToggleSetting("隧道首包前保活", config.tunnelPreHeaderKeepalive) { enabled ->
                 save { it.copy(tunnelPreHeaderKeepalive = enabled) }
             }
@@ -529,15 +625,16 @@ internal fun SettingsBackgroundScreen(runtime: BridgeRuntime, config: GatewayCon
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
         settingsSection("电池优化") {
             BatteryOptimizationSetting(runtime)
         }
         settingsSection(
             "悬浮窗保活",
-            "若锁屏或切后台后仍被系统清理，建议同时在多任务界面锁定应用并开启自启动。",
+            if (config.hideFromRecents) "若锁屏或切后台后仍被系统清理，建议开启自启动。"
+            else "若锁屏或切后台后仍被系统清理，建议同时在多任务界面锁定应用并开启自启动。",
         ) {
             FloatingOverlaySetting(
                 runtime = runtime,
@@ -547,11 +644,16 @@ internal fun SettingsBackgroundScreen(runtime: BridgeRuntime, config: GatewayCon
                 onStyleChange = { style -> save { it.copy(overlayStyle = style) } },
             )
         }
+        settingsSection("多任务界面", "隐藏后仍可通过桌面图标打开应用。") {
+            ToggleSetting("在最近任务中隐藏", config.hideFromRecents) { enabled ->
+                save { it.copy(hideFromRecents = enabled) }
+            }
+        }
     }
 }
 
 @Composable
-internal fun SettingsSigningRetryScreen(runtime: BridgeRuntime, config: GatewayConfig) {
+internal fun SettingsSigningRetryScreen(runtime: BridgeRuntime, nav: BridgeNavigation, config: GatewayConfig) {
     val scope = rememberCoroutineScope()
     val support by runtime.signers.webViewSupport.collectAsStateWithLifecycle()
     val fullPage = support?.fullPage == true
@@ -561,10 +663,14 @@ internal fun SettingsSigningRetryScreen(runtime: BridgeRuntime, config: GatewayC
         scope.perform(runtime) { runtime.saveConfig(change) }
     }
 
+    val policy = config.retryPolicy
+    fun update(change: (RetryPolicy) -> RetryPolicy) = save { it.copy(retryPolicy = change(it.retryPolicy)) }
+    val modified = config.autoRetry || config.retryCount != 1 || config.retryIntervalMs != 5_000 || policy != RetryPolicy()
+
     LazyColumn(
         Modifier.fillMaxSize().imePadding(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
         settingsSection("签名模式") {
             if (fullPage) {
@@ -577,33 +683,152 @@ internal fun SettingsSigningRetryScreen(runtime: BridgeRuntime, config: GatewayC
                     support?.signerIssue != null -> "不可用"
                     else -> mode.label
                 }
-                DetailValue("签名模式", label)
+                SettingsInfoRow("签名模式", label)
             }
             val summary = support?.let {
                 if (fullPage) mode.summary else it.signerIssue ?: "当前系统 WebView 仅支持轻量 WAA 桥接模式。"
             }
             summary?.let { SettingsDescription(it) }
             if (mode == SignerMode.FULL_PAGE) {
-                HorizontalDivider()
+                HorizontalDivider(thickness = 0.5.dp)
                 ChoiceSetting("最大活跃网页数", config.activeWebViews, (1..4).toList(), { "$it 个" }) { count ->
                     save { it.copy(activeWebViews = count) }
                 }
             }
         }
 
-        settingsSection("自动重试", "启用后，上游高负载或临时限流时，在输出前用同一账号重试。") {
-            ToggleSetting("启用自动重试", config.autoRetry) { enabled ->
-                save { it.copy(autoRetry = enabled) }
-            }
+        settingsSection("自动重试", if (config.autoRetry) {
+            val waits = (1..minOf(config.retryCount, 3)).joinToString("、") { "${policy.waitMs(config.retryIntervalMs, it)}" }
+            val prefix = if (config.retryCount > 3) "前三次" else ""
+            "每个账号最多重试 ${config.retryCount} 次，${prefix}依次等待 $waits 毫秒。"
+        } else null) {
+            ToggleSetting("同账号重试", config.autoRetry) { enabled -> save { it.copy(autoRetry = enabled) } }
             if (config.autoRetry) {
-                NumberSetting("重试次数", config.retryCount, 1..5, unit = "次") { count ->
-                    save { it.copy(retryCount = count) }
-                }
+                HorizontalDivider(thickness = 0.5.dp)
+                NumberSetting("重试次数", config.retryCount, 1..10, unit = "次") { count -> save { it.copy(retryCount = count) } }
+                HorizontalDivider(thickness = 0.5.dp)
                 NumberSetting("重试间隔", config.retryIntervalMs, 0..60_000, unit = "毫秒", step = 100) { ms ->
                     save { it.copy(retryIntervalMs = ms) }
                 }
+                HorizontalDivider(thickness = 0.5.dp)
+                ChoiceSetting("间隔策略", policy.interval, RetryInterval.entries, { it.label }) { value ->
+                    update { it.copy(interval = value) }
+                }
             }
         }
+        settingsSection("账号切换", if (policy.switchAccounts) "按调度顺序切换，首次选中的账号也计入上限。" else "同一次调用只使用一个账号。") {
+            ToggleSetting("失败后自动切号", policy.switchAccounts) { enabled -> update { it.copy(switchAccounts = enabled) } }
+            if (policy.switchAccounts) {
+                HorizontalDivider(thickness = 0.5.dp)
+                RetryLimit("最多尝试账号数", policy.maxAccounts, 2..9999, "个", listOf(2, 3, 5, 10)) { value ->
+                    update { it.copy(maxAccounts = value) }
+                }
+            }
+        }
+        settingsGroupSection("错误处理", if (policy.refresh) "一次调用中，每个账号最多刷新一次会话。" else null) {
+            GatewayNavigationRow(BridgeIcons.Bolt, "处理策略", summary = {
+                Text(if (policy.rules.isEmpty()) "默认" else "已自定义", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }) { nav.open(Page.SettingsRetryRules) }
+            SettingsGroupDivider()
+            Box(Modifier.padding(horizontal = 14.dp)) {
+                ToggleSetting("认证失败时刷新会话", policy.refresh) { enabled -> update { it.copy(refresh = enabled) } }
+            }
+        }
+        settingsSection("自动冷却", if (policy.dailyCooldown)
+            "每日额度耗尽后，暂停使用该账号的对应模型，直至额度刷新。关闭此项会解除已有的每日额度冷却。"
+        else "收到每日额度耗尽提示后，仍可使用该账号调用对应模型。") {
+            ToggleSetting("额度耗尽后自动冷却", policy.dailyCooldown) { enabled -> update { it.copy(dailyCooldown = enabled) } }
+            HorizontalDivider(thickness = 0.5.dp)
+            RetryLimit("其他限流", policy.rateSeconds, 1..86_400, "秒", listOf(10, 30, 60, 300), "不冷却") { value ->
+                update { it.copy(rateSeconds = value) }
+            }
+            HorizontalDivider(thickness = 0.5.dp)
+            RetryLimit("上游服务异常", policy.serviceSeconds, 1..86_400, "秒", listOf(5, 15, 30, 60), "不冷却") { value ->
+                update { it.copy(serviceSeconds = value) }
+            }
+        }
+        settingsSection("高级", "包括首次尝试、重试、切号和刷新会话后的重发。自动续写不计入上限。") {
+            RetryLimit("总尝试次数上限", policy.maxAttempts, 1..9999, "次", listOf(3, 5, 10, 20)) { value ->
+                update { it.copy(maxAttempts = value) }
+            }
+        }
+        item {
+            RetryReset("恢复默认重试与冷却设置", modified) {
+                save { it.copy(autoRetry = false, retryCount = 1, retryIntervalMs = 5_000, retryPolicy = RetryPolicy()) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RetryLimit(
+    title: String, value: Int, range: IntRange, unit: String, presets: List<Int>, zero: String = "不限", change: (Int) -> Unit,
+) {
+    var custom by remember { mutableStateOf(false) }
+    ChoiceSetting(title, value, (presets + value + 0).distinct().sorted() + -1,
+        { when (it) { -1 -> "自定义…"; 0 -> zero; else -> "$it $unit" } }) {
+        if (it == -1) custom = true else change(it)
+    }
+    if (custom) {
+        var input by remember { mutableStateOf(value.takeIf { it > 0 }?.toString().orEmpty()) }
+        val number = input.toIntOrNull()?.takeIf { it in range }
+        fun apply() { if (number != null) { custom = false; change(number) } }
+        GatewayDialog(onDismissRequest = { custom = false }, title = { Text(title) }, text = {
+            Column {
+                Text("范围 ${range.first}–${range.last} $unit")
+                GatewayNumber(title, input, { input = it.take(8) }, modifier = Modifier.fillMaxWidth(),
+                    isError = input.isNotEmpty() && number == null, onDone = ::apply)
+            }
+        }, dismissButton = { TextButton(onClick = { custom = false }) { Text("取消") } },
+            confirmButton = { GatewayAction(enabled = number != null, onClick = ::apply) { Text("保存") } })
+    }
+}
+
+@Composable
+private fun RetryReset(title: String, enabled: Boolean, reset: () -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
+    GatewayCard(contentPadding = 0.dp) {
+        GatewayActionRow(title, BridgeIcons.Refresh, enabled = enabled) { confirm = true }
+    }
+    if (confirm) GatewayDialog(
+        onDismissRequest = { confirm = false }, title = { Text("$title？") },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+        confirmButton = { GatewayAction(onClick = { confirm = false; reset() }) { Text("恢复默认") } },
+    )
+}
+
+@Composable
+internal fun SettingsRetryRulesScreen(runtime: BridgeRuntime, config: GatewayConfig) {
+    val scope = rememberCoroutineScope()
+    val policy = config.retryPolicy
+    var explanation by remember { mutableStateOf<RetryCause?>(null) }
+    fun update(change: (RetryPolicy) -> RetryPolicy) {
+        scope.perform(runtime) { runtime.saveConfig { it.copy(retryPolicy = change(it.retryPolicy)) } }
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = settingsPagePadding, verticalArrangement = settingsGroupSpacing) {
+        settingsSection("按错误类型处理", "仅在输出内容前重试或切号。没有其他可用账号时，返回错误。") {
+            RetryCause.entries.forEachIndexed { index, cause ->
+                if (index != 0) HorizontalDivider(thickness = 0.5.dp)
+                val action = policy.action(cause)
+                val canSend = policy.maxAttempts != 1
+                val retry = action.retry && config.autoRetry && canSend
+                val switch = action.switch && policy.switchAccounts && canSend
+                fun label(a: RetryAction, refresh: Boolean = policy.refresh): String = when {
+                    cause == RetryCause.AUTH && refresh -> if (a.switch) "刷新会话后切号" else "仅刷新会话"
+                    cause == RetryCause.VERIFY -> if (a.switch) "标记并切号" else "标记并返回错误"
+                    else -> a.label
+                }
+                val effective = label(RetryAction.entries.first { it.retry == retry && it.switch == switch }, policy.refresh && canSend)
+                ChoiceSetting(cause.label, action, RetryAction.entries.filter { cause.canRetry || !it.retry },
+                    { label(it) }, onInfo = { explanation = cause }) { selected -> update { it.withRule(cause, selected) } }
+                if (effective != label(action)) SettingsDescription("当前生效 · $effective")
+            }
+        }
+        item { RetryReset("恢复默认处理策略", policy.rules.isNotEmpty()) { update { it.copy(rules = emptyMap()) } } }
+    }
+    explanation?.let { cause ->
+        GatewayDialog(onDismissRequest = { explanation = null }, title = { Text(cause.label) },
+            text = { Text(cause.explanation) }, confirmButton = { TextButton(onClick = { explanation = null }) { Text("好") } })
     }
 }
 
@@ -625,8 +850,8 @@ internal fun SettingsInvocationsScreen(runtime: BridgeRuntime, config: GatewayCo
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
         settingsSection(
             "保存策略",
@@ -635,24 +860,22 @@ internal fun SettingsInvocationsScreen(runtime: BridgeRuntime, config: GatewayCo
             ToggleSetting("保留调用记录", config.retainInvocations) { enabled ->
                 save { it.copy(retainInvocations = enabled) }
             }
+            HorizontalDivider(thickness = 0.5.dp)
             ChoiceSetting("存储上限", config.invocationLimitMB, listOf(10, 20, 50, 100, 200, 500), { "$it MB" }) { mb ->
                 save { it.copy(invocationLimitMB = mb) }
             }
+            HorizontalDivider(thickness = 0.5.dp)
             ChoiceSetting("保留时间", config.invocationDays, listOf(1, 3, 7, 14, 30, 60, 90, 180), { "$it 天" }) { days ->
                 save { it.copy(invocationDays = days) }
             }
         }
-        settingsSection("存储占用") {
-            StorageUsageRows(count = count.toLong(), bytes = bytes, limitMB = config.invocationLimitMB)
-            HorizontalDivider()
-            TextButton(
-                onClick = { confirmClear = true },
-                enabled = bytes > 0 || hasCompleted,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) {
-                Text(ClearData.INVOCATIONS.label)
+        settingsGroupSection("存储占用") {
+            Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                StorageUsageRows(count = count.toLong(), bytes = bytes, limitMB = config.invocationLimitMB)
             }
+            SettingsGroupDivider()
+            GatewayActionRow(ClearData.INVOCATIONS.label, BridgeIcons.Trash,
+                enabled = bytes > 0 || hasCompleted, tone = MaterialTheme.colorScheme.error) { confirmClear = true }
         }
     }
 
@@ -687,8 +910,8 @@ internal fun SettingsLogsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, c
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
         settingsSection(
             "保存策略",
@@ -697,24 +920,22 @@ internal fun SettingsLogsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, c
             ToggleSetting("保留运行日志", config.retainLogs) { enabled ->
                 save { it.copy(retainLogs = enabled) }
             }
+            HorizontalDivider(thickness = 0.5.dp)
             ChoiceSetting("存储上限", config.logLimitMB, listOf(20, 50, 100, 200, 500, 1024, config.logLimitMB).distinct().sorted(), { "$it MB" }) { mb ->
                 save { it.copy(logLimitMB = mb) }
             }
+            HorizontalDivider(thickness = 0.5.dp)
             ChoiceSetting("保留时间", config.logDays, listOf(1, 7, 14, 30, 60, 90, config.logDays).distinct().sorted(), { "$it 天" }) { days ->
                 save { it.copy(logDays = days) }
             }
         }
-        settingsSection("存储占用") {
-            StorageUsageRows(count = count, bytes = bytes, limitMB = config.logLimitMB)
-            HorizontalDivider()
-            TextButton(
-                onClick = { confirmClear = true },
-                enabled = bytes > 0 || hasLogs,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) {
-                Text(ClearData.LOGS.label)
+        settingsGroupSection("存储占用") {
+            Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                StorageUsageRows(count = count, bytes = bytes, limitMB = config.logLimitMB)
             }
+            SettingsGroupDivider()
+            GatewayActionRow(ClearData.LOGS.label, BridgeIcons.Trash,
+                enabled = bytes > 0 || hasLogs, tone = MaterialTheme.colorScheme.error) { confirmClear = true }
         }
     }
 
@@ -727,7 +948,7 @@ internal fun SettingsLogsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, c
                 scope.perform(runtime) {
                     runtime.logs.clear(all = true)
                     nav.selectedLogLaunchId = null
-                    nav.logListRevision++
+                    nav.invalidateLogPages()
                     toast("已${ClearData.LOGS.label}")
                 }
             },
@@ -740,7 +961,7 @@ internal fun SettingsCapturesScreen(runtime: BridgeRuntime, config: GatewayConfi
     val scope = rememberCoroutineScope()
     val toast = LocalToast.current
     val captureIndex by runtime.captures.summaries.collectAsStateWithLifecycle()
-    val bytes = remember(captureIndex) { captureIndex.sumOf { it.byteSize } }
+    val bytes by runtime.captures.savedBytes.collectAsStateWithLifecycle()
     var confirmClear by remember { mutableStateOf(false) }
 
     fun save(change: (GatewayConfig) -> GatewayConfig) {
@@ -749,8 +970,8 @@ internal fun SettingsCapturesScreen(runtime: BridgeRuntime, config: GatewayConfi
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
         settingsSection(
             "保存策略",
@@ -759,24 +980,29 @@ internal fun SettingsCapturesScreen(runtime: BridgeRuntime, config: GatewayConfi
             ToggleSetting("保存请求与响应", config.saveCaptures) { enabled ->
                 save { it.copy(saveCaptures = enabled) }
             }
+            if (config.saveCaptures) {
+                HorizontalDivider(thickness = 0.5.dp)
+                ToggleSetting("客户端断开后继续接收", config.keepReceiving,
+                    "仅接收已发出的请求，最多 10 分钟，仍可能消耗额度。客户端主动停止也可能触发。") { enabled ->
+                    save { it.copy(keepReceiving = enabled) }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp)
             ChoiceSetting("存储上限", config.captureLimitMB, listOf(5, 10, 20, 50, 100, 200, 500, 1024, config.captureLimitMB).distinct().sorted(), { "$it MB" }) { mb ->
                 save { it.copy(captureLimitMB = mb) }
             }
+            HorizontalDivider(thickness = 0.5.dp)
             ChoiceSetting("保留时间", config.captureHours, listOf(1, 6, 24, 72, 168, 336, 720, config.captureHours).distinct().sorted(), ::retentionHours) { hours ->
                 save { it.copy(captureHours = hours) }
             }
         }
-        settingsSection("存储占用") {
-            StorageUsageRows(count = captureIndex.size.toLong(), bytes = bytes, limitMB = config.captureLimitMB)
-            HorizontalDivider()
-            TextButton(
-                onClick = { confirmClear = true },
-                enabled = captureIndex.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) {
-                Text(ClearData.CAPTURES.label)
+        settingsGroupSection("存储占用") {
+            Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                StorageUsageRows(count = captureIndex.size.toLong(), bytes = bytes, limitMB = config.captureLimitMB)
             }
+            SettingsGroupDivider()
+            GatewayActionRow(ClearData.CAPTURES.label, BridgeIcons.Trash,
+                enabled = captureIndex.isNotEmpty() || bytes > 0, tone = MaterialTheme.colorScheme.error) { confirmClear = true }
         }
     }
 
@@ -800,18 +1026,18 @@ internal fun SettingsAboutScreen(runtime: BridgeRuntime) {
     val context = LocalContext.current
     val about = remember(context) {
         val info = context.installedPackageInfo()
-        "v${info.versionName ?: "—"} (${info.longVersionCode})"
+        "v${info.versionName ?: "—"} (${androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)})"
     }
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = settingsPagePadding,
+        verticalArrangement = settingsGroupSpacing,
     ) {
         settingsSection("应用信息") {
-            DetailValue(stringResource(R.string.app_name), about, monospaced = true)
+            SettingsInfoRow(stringResource(R.string.app_name), about, monospaced = true)
             runtime.updateChecker.repositoryUrl?.let { repoUrl ->
-                HorizontalDivider()
+                HorizontalDivider(thickness = 0.5.dp)
                 AboutRepositoryRow(repoUrl)
             }
         }
@@ -825,14 +1051,14 @@ internal fun SettingsAboutScreen(runtime: BridgeRuntime) {
 
 @Composable
 private fun ClearStorageConfirmDialog(target: ClearData, onDismiss: () -> Unit, onConfirm: () -> Unit) {
-    AlertDialog(
+    GatewayDialog(
         onDismissRequest = onDismiss,
         title = { Text(target.label) },
         text = { Text(target.detail) },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text("清空", color = MaterialTheme.colorScheme.error)
+            GatewayAction(onClick = onConfirm, tone = MaterialTheme.colorScheme.error) {
+                Text("清空")
             }
         },
     )
@@ -845,7 +1071,7 @@ private fun AboutRepositoryRow(repoUrl: String) {
     Row(
         Modifier.fillMaxWidth()
             .clickable { runCatching { uriHandler.openUri(repoUrl) }.onFailure { toast("无法打开页面") } }
-            .padding(vertical = 4.dp),
+            .heightIn(min = 48.dp).padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -857,9 +1083,9 @@ private fun AboutRepositoryRow(repoUrl: String) {
         )
         Text("GitHub", Modifier.weight(1f))
         Icon(
-            Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            BridgeIcons.Chevron,
+            contentDescription = null, modifier = Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.outline,
         )
     }
 }
@@ -873,12 +1099,12 @@ private fun AboutUpdateRows(checker: AppUpdateChecker) {
     val checking = status == ReleaseUpdateCoordinator.Status.Checking
 
     ToggleSetting("自动检查更新", autoCheck) { checker.setAutoCheckEnabled(it) }
-    HorizontalDivider()
+    HorizontalDivider(thickness = 0.5.dp)
 
     Row(
         Modifier.fillMaxWidth()
             .clickable(enabled = !checking) { checker.check(manual = true) }
-            .padding(vertical = 4.dp),
+            .heightIn(min = 48.dp).padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -918,19 +1144,18 @@ private fun AboutUpdateRows(checker: AppUpdateChecker) {
 
     val available = status as? ReleaseUpdateCoordinator.Status.Available
     if (available != null) {
-        HorizontalDivider()
         Row(
             Modifier.fillMaxWidth()
                 .clickable { runCatching { uriHandler.openUri(available.url) }.onFailure { toast("无法打开下载页") } }
-                .padding(vertical = 4.dp),
+                .heightIn(min = 48.dp).padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text("查看新版 v${available.version}", Modifier.weight(1f), color = MaterialTheme.colorScheme.primary)
             Icon(
-                Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                BridgeIcons.Chevron,
+                contentDescription = null, modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.outline,
             )
         }
     }
@@ -951,6 +1176,7 @@ private fun buildAccessSummary(
         if (phase != GatewayPhase.RUNNING) {
             return SettingsSummary("${config.port} · 隧道", monospacedDigits = true)
         }
+        if (tunnelStatus.routingError != null) return SettingsSummary("隧道配置错误", tone = SettingsTone.DANGER, showDot = true)
         return when (tunnelStatus.phase) {
             CloudflareTunnelPhase.CONNECTED -> {
                 val suffix = if (tunnelStatus.targetConnections > 1) {
@@ -977,6 +1203,7 @@ private fun buildTunnelRowSummary(
 ): SettingsSummary {
     if (!enabled) return SettingsSummary("未开启")
     if (phase != GatewayPhase.RUNNING) return SettingsSummary("等待服务")
+    if (tunnelStatus.routingError != null) return SettingsSummary("隧道配置错误", tone = SettingsTone.DANGER, showDot = true)
     return when (tunnelStatus.phase) {
         CloudflareTunnelPhase.CONNECTED -> {
             val suffix = if (tunnelStatus.targetConnections > 1) {
@@ -994,6 +1221,7 @@ private fun buildTunnelRowSummary(
 private fun buildBackgroundSummary(
     overlayEnabled: Boolean,
     overlayStyle: OverlayStyle,
+    hideFromRecents: Boolean,
     overlayGranted: Boolean,
     batteryExempt: Boolean,
 ): SettingsSummary {
@@ -1005,6 +1233,7 @@ private fun buildBackgroundSummary(
         overlayEnabled && batteryExempt -> SettingsSummary("$overlayName · 电池无限制", tone = SettingsTone.POSITIVE, showDot = true)
         overlayEnabled -> SettingsSummary(overlayName, tone = SettingsTone.POSITIVE, showDot = true)
         batteryExempt -> SettingsSummary("电池无限制", tone = SettingsTone.POSITIVE, showDot = true)
+        hideFromRecents -> SettingsSummary("已隐藏任务卡片")
         else -> SettingsSummary("默认")
     }
 }
@@ -1074,27 +1303,9 @@ private fun toneColor(tone: SettingsTone): Color = when (tone) {
 }
 
 @Composable
-private fun SettingsRowIcon(icon: ImageVector) {
-    Box(
-        modifier = Modifier
-            .size(34.dp)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.primaryContainer),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-            tint = MaterialTheme.colorScheme.primary,
-        )
-    }
-}
-
-@Composable
 private fun SettingsSummaryText(summary: SettingsSummary) {
     val color = toneColor(summary.tone)
-    val baseStyle = MaterialTheme.typography.bodySmall
+    val baseStyle = MaterialTheme.typography.bodyMedium
     val textStyle = if (summary.monospacedDigits) {
         baseStyle.copy(fontFeatureSettings = "tnum")
     } else {
@@ -1125,31 +1336,7 @@ private fun SettingsNavigationRow(
     summary: SettingsSummary,
     onClick: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .heightIn(min = 54.dp)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        SettingsRowIcon(icon)
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        SettingsSummaryText(summary)
-        Icon(
-            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-            contentDescription = null,
-            modifier = Modifier.size(20.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-        )
-    }
+    GatewayNavigationRow(icon, title, summary = { SettingsSummaryText(summary) }, onClick = onClick)
 }
 
 @Composable
@@ -1161,81 +1348,14 @@ private fun <T> SettingsMenuRow(
     label: (T) -> String,
     onSelect: (T) -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = true }
-                .heightIn(min = 54.dp)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            SettingsRowIcon(icon)
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Box {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = label(value),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                    Icon(
-                        imageVector = Icons.Outlined.KeyboardArrowDown,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                    for (choice in values) {
-                        val selected = choice == value
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    label(choice),
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                )
-                            },
-                            trailingIcon = if (selected) {
-                                {
-                                    Icon(
-                                        Icons.Outlined.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                            } else null,
-                            onClick = {
-                                expanded = false
-                                onSelect(choice)
-                            },
-                        )
-                    }
-                }
-            }
-        }
-    }
+    ChoiceSetting(title, value, values, label, icon = icon, change = onSelect)
 }
 
 @Composable
 private fun SettingsGroupDivider(hasIcon: Boolean = false) {
     HorizontalDivider(
-        modifier = Modifier.padding(start = if (hasIcon) 60.dp else 14.dp, end = 14.dp),
+        modifier = Modifier.padding(start = if (hasIcon) 54.dp else 14.dp, end = 14.dp),
+        thickness = 0.5.dp,
         color = MaterialTheme.colorScheme.outlineVariant,
     )
 }
@@ -1243,9 +1363,9 @@ private fun SettingsGroupDivider(hasIcon: Boolean = false) {
 private fun LazyListScope.settingsGroupSection(title: String, description: String? = null, content: @Composable () -> Unit) {
     item(key = "group-$title") {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            SectionTitle(title)
-            GatewayCard(contentPadding = 0.dp, spacing = 0.dp, content = content)
-            description?.let { SettingsDescription(it) }
+            SectionTitle(title, Modifier.padding(start = 14.dp))
+            GatewayCard(contentPadding = 0.dp, spacing = 0.dp, shape = MaterialTheme.shapes.extraLarge, content = content)
+            description?.let { SettingsDescription(it, footer = true) }
         }
     }
 }
@@ -1253,19 +1373,24 @@ private fun LazyListScope.settingsGroupSection(title: String, description: Strin
 private fun LazyListScope.settingsSection(title: String, description: String? = null, content: @Composable () -> Unit) {
     item(key = title) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            SectionTitle(title)
-            GatewayCard(content = content)
-            description?.let { SettingsDescription(it) }
+            SectionTitle(title, Modifier.padding(start = 14.dp))
+            GatewayCard(contentPadding = 0.dp, shape = MaterialTheme.shapes.extraLarge) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    content()
+                }
+            }
+            description?.let { SettingsDescription(it, footer = true) }
         }
     }
 }
 
 @Composable
-private fun SettingsDescription(text: String) {
+private fun SettingsDescription(text: String, footer: Boolean = false) {
     Text(
         text,
-        Modifier.padding(horizontal = 2.dp),
-        style = MaterialTheme.typography.bodySmall,
+        if (footer) Modifier.padding(horizontal = 14.dp) else Modifier.padding(bottom = 6.dp),
+        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 17.sp, letterSpacing = 0.sp),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
@@ -1278,38 +1403,110 @@ internal fun ToggleSetting(
     subtitleMonospaced: Boolean = false,
     change: (Boolean) -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title)
-            if (subtitle != null) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = if (subtitleMonospaced) FontFamily.Monospace else null,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, Modifier.weight(1f))
+            GatewaySwitch(checked = value, label = title, onCheckedChange = change)
         }
-        Switch(checked = value, onCheckedChange = change)
+        if (subtitle != null) {
+            Text(
+                subtitle, style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp),
+                fontFamily = if (subtitleMonospaced) FontFamily.Monospace else null,
+                autoSize = if (subtitleMonospaced) FitSingleLine(12, 10) else null,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
 @Composable
-internal fun <T> ChoiceSetting(title: String, value: T, values: List<T>, label: (T) -> String, change: (T) -> Unit) {
+internal fun <T> ChoiceSetting(
+    title: String, value: T, values: List<T>, label: (T) -> String,
+    icon: ImageVector? = null, onInfo: (() -> Unit)? = null, change: (T) -> Unit,
+) {
     var expanded by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(title, Modifier.weight(1f))
-        Box {
-            TextButton(onClick = { expanded = true }) { Text(label(value)) }
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                for (choice in values) DropdownMenuItem(text = { Text(label(choice)) }, onClick = { expanded = false; change(choice) })
+    val colors = MaterialTheme.colorScheme
+    val inGroup = icon != null
+    Row(
+        Modifier.fillMaxWidth().clickable { expanded = true }
+            .heightIn(min = if (inGroup) 54.dp else 48.dp)
+            .padding(horizontal = if (inGroup) 14.dp else 0.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (icon != null) GatewayRowIcon(icon)
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge)
+            if (onInfo != null) IconButton(onClick = onInfo, modifier = Modifier.size(34.dp)) {
+                Icon(BridgeIcons.InfoCircle, "$title 说明", Modifier.size(17.dp), tint = colors.primary)
             }
+        }
+        Box {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(label(value), style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                    color = colors.primary, fontWeight = FontWeight.Medium, modifier = Modifier.widthIn(max = 172.dp),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Icon(BridgeIcons.Select, null, Modifier.size(15.dp), tint = colors.primary)
+            }
+            GatewayMenu(expanded, onDismissRequest = { expanded = false }) {
+                for (choice in values) {
+                    val selected = choice == value
+                    DropdownMenuItem(
+                        text = {
+                            Text(label(choice), color = if (selected) colors.primary else colors.onSurface,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                        },
+                        trailingIcon = if (selected) ({ Icon(BridgeIcons.Check, null, Modifier.size(17.dp), tint = colors.primary) }) else null,
+                        onClick = { expanded = false; change(choice) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsInfoRow(
+    title: String,
+    value: String,
+    monospaced: Boolean = false,
+    icon: ImageVector? = null,
+    tone: SettingsTone = SettingsTone.MUTED,
+) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+        SettingValueRow(title) {
+            val color = toneColor(tone)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                if (icon != null) Icon(icon, contentDescription = null, modifier = Modifier.size(17.dp), tint = color)
+                Text(value, style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = if (monospaced) FontFamily.Monospace else null,
+                    color = color)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingValueRow(title: String, controls: @Composable () -> Unit) {
+    // Measure the value independently of the title so an address or stepper can wrap as a unit.
+    Layout(
+        modifier = Modifier.fillMaxWidth(),
+        content = {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Box { controls() }
+        },
+    ) { children, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val label = children[0].measure(loose)
+        val value = children[1].measure(loose)
+        val wrap = label.width + 8.dp.roundToPx() + value.width > constraints.maxWidth
+        val height = if (wrap) label.height + value.height else maxOf(label.height, value.height)
+        layout(constraints.maxWidth, height) {
+            label.placeRelative(0, if (wrap) 0 else (height - label.height) / 2)
+            value.placeRelative(constraints.maxWidth - value.width, if (wrap) label.height else (height - value.height) / 2)
         }
     }
 }
@@ -1321,29 +1518,67 @@ private fun NumberSetting(title: String, value: Int, range: IntRange, unit: Stri
     val focus = LocalFocusManager.current
     val number = draft.trim().toIntOrNull()
     val valid = number != null && number in range
+    val changed = draft != value.toString()
+    fun applyDraft() {
+        if (changed && valid) save(number)
+    }
     Column {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it.take(8) },
-                modifier = Modifier.weight(1f).onFocusChanged {
-                    if (focused && !it.isFocused) draft = value.toString()
-                    focused = it.isFocused
-                },
-                label = { Text(title) },
-                suffix = unit?.let { { Text(it) } },
-                singleLine = true,
-                isError = !valid,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { if (valid) number?.let(save); focus.clearFocus() }),
-            )
-            if (step > 0) {
-                IconButton(onClick = { save((value - step).coerceIn(range)) }, enabled = value > range.first) { Icon(BridgeIcons.Minus, "减少$title") }
-                IconButton(onClick = { save((value + step).coerceIn(range)) }, enabled = value < range.last) { Icon(Icons.Outlined.Add, "增加$title") }
+        val fieldStyle = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum")
+        val maxDigits = rememberTextMeasurer().measure(range.last.toString(), style = fieldStyle).size.width
+        val numericWidth = with(LocalDensity.current) { maxOf(48.dp, maxDigits.toDp() + 8.dp) }
+        SettingValueRow(title) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                GatewayNumber(
+                    title, draft, { draft = it.take(8) },
+                    modifier = Modifier.width(numericWidth).onFocusChanged {
+                        if (focused && !it.isFocused) draft = value.toString()
+                        focused = it.isFocused
+                    },
+                    isError = !valid, onDone = ::applyDraft,
+                )
+                if (unit != null) Text(unit, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium)
+                if (step == 0) {
+                    GatewayAction(onClick = { applyDraft(); focus.clearFocus() }, enabled = changed && valid) { Text("应用") }
+                } else {
+                    Box(Modifier.width(90.dp), contentAlignment = Alignment.CenterEnd) {
+                        if (changed) {
+                            GatewayAction(onClick = { applyDraft(); focus.clearFocus() }, enabled = valid) { Text("保存") }
+                        } else {
+                            Stepper(
+                                title, value > range.first, value < range.last,
+                                onStep = { direction ->
+                                    focus.clearFocus()
+                                    save((value + direction * step).coerceIn(range))
+                                },
+                            )
+                        }
+                    }
+                }
             }
-            if (draft != value.toString()) TextButton(enabled = valid, onClick = { focus.clearFocus(); number?.let(save) }) { Text("保存") }
         }
-        if (!valid) Text("请输入 ${range.first}–${range.last}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        if (focused || !valid) {
+            Text("范围 ${range.first}–${range.last} ${unit.orEmpty()}",
+                color = if (valid) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun Stepper(title: String, canDecrease: Boolean, canIncrease: Boolean, onStep: (Int) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().height(34.dp).background(colors.surfaceContainerLow, RoundedCornerShape(11.dp)))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { onStep(-1) }, enabled = canDecrease, modifier = Modifier.weight(1f)) {
+                Icon(BridgeIcons.Minus, "减少$title", Modifier.size(18.dp))
+            }
+            Box(Modifier.width(1.dp).height(16.dp).background(strongBorderColor()))
+            IconButton(onClick = { onStep(1) }, enabled = canIncrease, modifier = Modifier.weight(1f)) {
+                Icon(BridgeIcons.Plus, "增加$title", Modifier.size(19.dp))
+            }
+        }
     }
 }
 
@@ -1351,16 +1586,16 @@ private fun NumberSetting(title: String, value: Int, range: IntRange, unit: Stri
 private fun BatteryOptimizationSetting(runtime: BridgeRuntime) {
     val context = LocalContext.current
     val exempt = rememberBatteryOptimizationExempt()
-    DetailValue("电池优化", if (exempt) "已忽略" else "系统默认")
+    SettingsInfoRow(
+        title = "当前状态",
+        value = if (exempt) "已忽略" else "系统默认",
+        icon = if (exempt) BridgeIcons.CheckCircle else BridgeIcons.AlertCircle,
+        tone = if (exempt) SettingsTone.POSITIVE else SettingsTone.WARNING,
+    )
     if (!exempt) {
-        Text(
-            "锁屏后若连接中断，可允许应用忽略电池优化。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        SettingsDescription("锁屏后若连接中断，可允许应用忽略电池优化。")
     }
-    HorizontalDivider()
-    TextButton(
+    GatewayAction(
         onClick = {
             val settings = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
             runCatching {
@@ -1423,29 +1658,34 @@ private fun FloatingOverlaySetting(
             openOverlayPermission()
         }
     }
-    if (enabled) {
-        ChoiceSetting("悬浮窗样式", style, OverlayStyle.entries, { it.label }, onStyleChange)
-    }
+    FunctionChoices(
+        options = OverlayStyle.entries,
+        selection = style,
+        title = { it.label },
+        icon = {
+            when (it) {
+                OverlayStyle.ORB -> BridgeIcons.Visible
+                OverlayStyle.STEALTH_DOT -> BridgeIcons.Hidden
+            }
+        },
+        modifier = Modifier.padding(top = 2.dp, bottom = 6.dp),
+        onSelect = onStyleChange,
+    )
     if (enabled && !granted) {
         Text(
             "未授予悬浮窗权限，服务运行时无法显示悬浮窗。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
-        TextButton(onClick = { pendingEnable = true; openOverlayPermission() }, modifier = Modifier.fillMaxWidth()) {
+        GatewayAction(onClick = { pendingEnable = true; openOverlayPermission() }, modifier = Modifier.fillMaxWidth()) {
             Text("前往授予悬浮窗权限")
         }
     } else {
-        val hint = when {
-            !enabled -> "服务运行时显示轻量系统悬浮窗，可降低后台被系统冻结或清理的概率。"
-            style == OverlayStyle.ORB -> "服务运行时在屏幕边缘显示可拖动状态悬浮球，无操作 3 秒后自动贴边半隐藏。"
-            else -> "服务运行时在屏幕右上角显示几乎不可见的隐藏窗口。"
+        val hint = when (style) {
+            OverlayStyle.ORB -> "状态悬浮球可拖动，闲置 3 秒后自动贴边半隐藏。"
+            OverlayStyle.STEALTH_DOT -> "隐藏窗口位于屏幕右上角，几乎不可见。"
         }
-        Text(
-            hint,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        SettingsDescription(if (enabled) hint else "开启后可降低服务在后台被系统冻结或清理的概率。$hint")
     }
 }
 
@@ -1498,67 +1738,102 @@ private fun usedMegabytes(bytes: Long): String {
     }
 }
 
+private fun GatewayConfig.keyEditProblem(id: String?, name: String, key: String): String? {
+    if (name.isBlank()) return "请填写名称"
+    if (key.isEmpty()) return "请填写 API Key"
+    if (id != null && accessKeys.none { it.id == id }) return "API Key 已变更，请重新打开"
+    if (key.length > 512 && accessKeys.none { it.id == id && it.value == key }) return "API Key 不能超过 512 个字符"
+    return LocalAccessKey.problem(
+        accessKeys.filterNot { it.id == id } + LocalAccessKey(id ?: "new", name, key, true), required = true
+    )
+}
+
 @Composable
-internal fun KeyEditorToolbar(runtime: BridgeRuntime, nav: BridgeNavigation, config: GatewayConfig) {
+internal fun KeyEditorToolbar(runtime: BridgeRuntime, nav: BridgeNavigation, config: GatewayConfig, id: String?) {
     val toast = LocalToast.current
     val key = LocalApiKey.normalize(nav.keyDraft)
-    val allowEmpty = !config.allowLan && !config.cloudflareTunnelEnabled
-    val canSave = ((key.isEmpty() && allowEmpty) || LocalApiKey.valid(key)) && !nav.pageBusy
-    TextButton(onClick = {
+    val name = nav.keyNameDraft.trim()
+    val canSave = config.keyEditProblem(id, name, key) == null && !nav.pageBusy
+    GatewayAction(onClick = {
         nav.pageBusy = true
         runtime.scope.perform(runtime) {
             try {
-                runtime.saveConfig { it.copy(apiKey = key) }
-                nav.keyDraft = ""
+                runtime.saveConfig { current ->
+                    val keys = current.accessKeys
+                    current.withAccessKeys(if (id == null) keys + LocalAccessKey.create(name, key)
+                        else keys.map { if (it.id == id) it.copy(name = name, value = key) else it })
+                }
                 nav.pageBusy = false
                 nav.back()
-                toast(if (key.isEmpty()) "已清空 API Key（仅本机免密）" else "已保存 API Key")
+                toast("已保存 API Key")
             } finally { nav.pageBusy = false }
         }
     }, enabled = canSave) { Text("保存") }
 }
 
 @Composable
-internal fun KeyEditor(nav: BridgeNavigation, config: GatewayConfig) {
+internal fun KeyEditor(runtime: BridgeRuntime, nav: BridgeNavigation, config: GatewayConfig, id: String?) {
     val context = LocalContext.current
     val toast = LocalToast.current
     val normalized = LocalApiKey.normalize(nav.keyDraft)
-    val allowEmpty = !config.allowLan && !config.cloudflareTunnelEnabled
-    val errorText = when {
-        normalized.isEmpty() && !allowEmpty -> "开启局域网访问或隧道时 API Key 不能为空"
-        normalized.isNotEmpty() && !LocalApiKey.valid(normalized) -> "API Key 只能使用英文字母、数字和英文符号"
-        else -> null
-    }
-    Column(Modifier.fillMaxSize().padding(16.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        OutlinedTextField(
-            value = nav.keyDraft,
-            onValueChange = { nav.keyDraft = it },
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            label = { Text("API Key") },
-            isError = errorText != null,
+    val name = nav.keyNameDraft.trim()
+    val errorText = config.keyEditProblem(id, name, normalized)
+    var deleting by remember { mutableStateOf(false) }
+    val remaining = config.accessKeys.filterNot { it.id == id }
+    val deleteProblem = LocalAccessKey.problem(remaining, config.allowLan || config.cloudflareTunnelEnabled)
+    Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        GatewayEditor(nav.keyNameDraft, { nav.keyNameDraft = it }, "名称", enabled = !nav.pageBusy)
+        GatewayEditor(
+            value = nav.keyDraft, onValueChange = { nav.keyDraft = it },
+            title = "API Key", minLines = 3, maxLines = 8,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
             enabled = !nav.pageBusy,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
         )
         if (errorText != null) {
             Text(errorText, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-        } else if (allowEmpty) {
-            Text(
-                "留空时仅允许本机回环免密钥调用；开启局域网访问或隧道时会自动生成随机 API Key。",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-            )
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(onClick = { nav.keyDraft = LocalApiKey.generate() }, enabled = !nav.pageBusy, modifier = Modifier.weight(1f)) {
+            GatewayAction(onClick = { nav.keyDraft = LocalApiKey.generate() }, enabled = !nav.pageBusy, modifier = Modifier.weight(1f)) {
                 Text("生成随机 Key")
             }
-            FilledTonalButton(
+            GatewayAction(
                 onClick = { copyText(context, "API Key", normalized, sensitive = true); toast("已复制 API Key") },
-                enabled = LocalApiKey.valid(normalized),
-                modifier = Modifier.weight(1f),
-            ) { Text("复制") }
+                enabled = LocalApiKey.valid(normalized), modifier = Modifier.weight(1f),
+            ) {
+                Icon(BridgeIcons.Copy, null, Modifier.size(16.dp))
+                Text("复制", Modifier.padding(start = 6.dp))
+            }
+        }
+        if (id != null) {
+            GatewayAction(tone = MaterialTheme.colorScheme.error, modifier = Modifier.fillMaxWidth(),
+                enabled = !nav.pageBusy, onClick = { if (deleteProblem == null) deleting = true else toast(deleteProblem) }) {
+                Text("删除 API Key")
+            }
         }
     }
+    if (deleting && id != null) GatewayDialog(
+        onDismissRequest = { deleting = false },
+        title = { Text("删除 API Key？") },
+        text = { Text(if (remaining.isEmpty()) "删除最后一个 API Key 后，本机应用无需 API Key 即可调用。"
+            else "使用此 API Key 的客户端将无法继续调用。") },
+        dismissButton = { TextButton(onClick = { deleting = false }) { Text("取消") } },
+        confirmButton = {
+            GatewayAction(tone = MaterialTheme.colorScheme.error, onClick = {
+                deleting = false
+                nav.pageBusy = true
+                runtime.scope.perform(runtime) {
+                    try {
+                        runtime.saveConfig { current -> current.withAccessKeys(current.accessKeys.filterNot { it.id == id }) }
+                        nav.pageBusy = false
+                        nav.back()
+                        toast("已删除 API Key")
+                    } finally { nav.pageBusy = false }
+                }
+            }) { Text("删除") }
+        },
+    )
 }
 
 private fun maskedTunnelToken(token: String): String {
@@ -1575,7 +1850,7 @@ internal fun CloudflareTunnelToolbar(runtime: BridgeRuntime, nav: BridgeNavigati
         if (draft.isEmpty()) null else runCatching { CloudflareTunnelToken.parse(draft) }.getOrNull()
     }
     val canSave = (draft.isEmpty() || parsed != null) && !nav.pageBusy
-    TextButton(
+    GatewayAction(
         onClick = {
             nav.pageBusy = true
             runtime.scope.perform(runtime) {
@@ -1611,13 +1886,13 @@ internal fun CloudflareTunnelEditor(runtime: BridgeRuntime, nav: BridgeNavigatio
     val parsed = parsedResult?.getOrNull()
     val parseError = parsedResult?.exceptionOrNull()?.message
 
-    Column(Modifier.fillMaxSize().padding(16.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        OutlinedTextField(
+    Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        GatewayEditor(
             value = nav.tunnelTokenDraft,
             onValueChange = { nav.tunnelTokenDraft = it },
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            label = { Text("Tunnel Token 或安装命令") },
-            placeholder = { Text("粘贴 eyJh... 或 cloudflared service install eyJh...") },
+            title = "Tunnel Token 或安装命令", minLines = 8, maxLines = 14,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
             isError = parseError != null,
             enabled = !nav.pageBusy,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
@@ -1637,10 +1912,10 @@ internal fun CloudflareTunnelEditor(runtime: BridgeRuntime, nav: BridgeNavigatio
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (draft.isNotEmpty()) {
-            TextButton(
+            GatewayAction(
                 onClick = { nav.tunnelTokenDraft = "" },
                 enabled = !nav.pageBusy,
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                tone = MaterialTheme.colorScheme.error,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("清除 Token") }
         }

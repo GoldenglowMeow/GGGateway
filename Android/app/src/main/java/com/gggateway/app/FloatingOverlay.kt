@@ -8,10 +8,8 @@ import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
-import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Build
 import android.os.Handler
@@ -24,22 +22,31 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.core.content.edit
 import com.gggateway.gateway.OverlayStyle
 import kotlin.math.PI
-import kotlin.math.asin
-import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 internal enum class OverlayOrbState {
     STARTING,
     RUNNING,
     GENERATING,
     ERROR,
+}
+
+/** Shared drag and persistence bounds for the top of the overlay window. */
+internal class OverlayVerticalRange(screenHeight: Int, windowHeight: Int, margin: Int) {
+    private val available = (screenHeight - windowHeight).coerceAtLeast(0)
+    private val top = minOf(margin, available / 2)
+    private val bottom = available - top
+
+    fun clamp(y: Int) = y.coerceIn(top, bottom)
+    fun fraction(y: Int) = (clamp(y) - top).toFloat() / (bottom - top).coerceAtLeast(1)
+    fun position(fraction: Float) = top + ((bottom - top) * fraction.coerceIn(0f, 1f)).roundToInt()
 }
 
 internal class FloatingOverlayController(
@@ -71,7 +78,7 @@ internal class FloatingOverlayController(
     private var attachedStyle: OverlayStyle? = null
 
     private var side: EdgeSide = if (prefs.getString(KEY_SIDE, "RIGHT") == "LEFT") EdgeSide.LEFT else EdgeSide.RIGHT
-    private var yFraction: Float = prefs.getFloat(KEY_Y_FRACTION, 0.38f).coerceIn(0.05f, 0.92f)
+    private var yFraction: Float = prefs.getFloat(KEY_Y_FRACTION, 0.38f).takeIf { it.isFinite() } ?: 0.38f
     private var dockProgress: Float = 0f
     private var isDocked: Boolean = false
     private var dragging: Boolean = false
@@ -247,12 +254,9 @@ internal class FloatingOverlayController(
                         if (dragging) {
                             val minCenterX = orbRadiusPx
                             val maxCenterX = (screenW - orbRadiusPx).coerceAtLeast(minCenterX)
-                            val minCenterY = (verticalSafeMarginPx + orbRadiusPx).coerceAtMost(screenH / 2f)
-                            val maxCenterY = (screenH - verticalSafeMarginPx - orbRadiusPx).coerceAtLeast(minCenterY)
                             val centerX = (startCenterX + dx).coerceIn(minCenterX, maxCenterX)
-                            val centerY = (startCenterY + dy).coerceIn(minCenterY, maxCenterY)
                             params.x = (centerX - awakeSizePx / 2f).roundToInt().coerceIn(0, (screenW - awakeSizePx).coerceAtLeast(0))
-                            params.y = (centerY - awakeSizePx / 2f).roundToInt().coerceIn(0, (screenH - awakeSizePx).coerceAtLeast(0))
+                            params.y = verticalRange(screenH).clamp((startCenterY + dy - awakeSizePx / 2f).roundToInt())
                             updateWindowLayout()
                         }
                         return true
@@ -268,8 +272,7 @@ internal class FloatingOverlayController(
                         } else {
                             val centerX = params.x + params.width / 2f
                             side = if (centerX < screenW / 2f) EdgeSide.LEFT else EdgeSide.RIGHT
-                            val usableH = (screenH - verticalSafeMarginPx * 2 - awakeSizePx).coerceAtLeast(1)
-                            yFraction = ((params.y - verticalSafeMarginPx).toFloat() / usableH).coerceIn(0f, 1f)
+                            yFraction = verticalRange(screenH).fraction(params.y)
                             prefs.edit {
                                 putString(KEY_SIDE, side.name)
                                 putFloat(KEY_Y_FRACTION, yFraction)
@@ -374,10 +377,8 @@ internal class FloatingOverlayController(
     private fun awakeEdgeX(screenW: Int): Int =
         if (side == EdgeSide.LEFT) edgeMarginPx else (screenW - awakeSizePx - edgeMarginPx).coerceAtLeast(0)
 
-    private fun resolvedY(screenH: Int): Int {
-        val usableH = (screenH - verticalSafeMarginPx * 2 - awakeSizePx).coerceAtLeast(0)
-        return (verticalSafeMarginPx + (usableH * yFraction).roundToInt()).coerceIn(0, (screenH - awakeSizePx).coerceAtLeast(0))
-    }
+    private fun verticalRange(screenH: Int) = OverlayVerticalRange(screenH, awakeSizePx, verticalSafeMarginPx)
+    private fun resolvedY(screenH: Int): Int = verticalRange(screenH).position(yFraction)
 
     private fun updateWindowLayout() {
         val view = orbView ?: return
@@ -567,7 +568,7 @@ internal class FloatingOverlayController(
             canvas.translate(cx - markSize * 0.50f, cy - markSize * 0.51f)
             canvas.scale(scale, scale)
             canvas.translate(-20.25f, -8.5f)
-            canvas.clipPath(bandContourPath)
+            canvas.clipPath(GatewayPaths.bandContour.asAndroidPath())
             fillPaint.color = outerColor
             canvas.drawCircle(60f, 60f, 41f, fillPaint)
             fillPaint.color = middleColor
@@ -591,72 +592,14 @@ internal class FloatingOverlayController(
             val starR = orbDiameter * 0.115f * starScale
             val starX = cx + orbRadius * 0.45f
             val starY = cy - orbRadius * 0.44f
-            buildFourPointStar(starPath, starX, starY, starR, 0.35f)
+            GatewayPaths.fourPointStar(starX, starY, starR, 0.35f, starPath)
             fillPaint.color = starColor
-            canvas.drawPath(starPath, fillPaint)
+            canvas.drawPath(starPath.asAndroidPath(), fillPaint)
         }
 
         private fun colorWithAlpha(color: Int, alphaFraction: Float): Int {
             val alpha = (alphaFraction.coerceIn(0f, 1f) * 255f).roundToInt()
             return (color and 0x00FFFFFF) or (alpha shl 24)
-        }
-
-        companion object {
-            private val bandContourPath: Path by lazy {
-                val c = 60f
-                val r0 = 39.75f
-                val r3 = 13.0f
-                val a0 = -45.0
-                val yTop = 57.5f
-                val ro = 5.2f
-                val ri = 2.8f
-
-                fun rad(deg: Double) = deg * PI / 180.0
-                fun deg(r: Double) = r * 180.0 / PI
-                fun px(cx: Float, r: Float, angleDeg: Double) = cx + (r * cos(rad(angleDeg))).toFloat()
-                fun py(cy: Float, r: Float, angleDeg: Double) = cy + (r * sin(rad(angleDeg))).toFloat()
-
-                val ang1 = a0 - deg(asin((ro / (r0 - ro)).toDouble()))
-                val ang2 = a0 - deg(asin((ri / (r3 + ri)).toDouble()))
-                val dy3 = (yTop + ro) - c
-                val dx3 = sqrt((r0 - ro) * (r0 - ro) - dy3 * dy3)
-                val ang3 = deg(atan2(dy3.toDouble(), dx3.toDouble()))
-                val dy4 = (yTop + ri) - c
-                val dx4 = sqrt((r3 + ri) * (r3 + ri) - dy4 * dy4)
-                val ang4 = deg(atan2(dy4.toDouble(), dx4.toDouble()))
-
-                val c1x = px(c, r0 - ro, ang1)
-                val c1y = py(c, r0 - ro, ang1)
-                val c2x = px(c, r3 + ri, ang2)
-                val c2y = py(c, r3 + ri, ang2)
-                val c3x = c + dx3
-                val c3y = yTop + ro
-                val c4x = c + dx4
-                val c4y = yTop + ri
-
-                Path().apply {
-                    moveTo(px(c1x, ro, 45.0), py(c1y, ro, 45.0))
-                    arcTo(RectF(c1x - ro, c1y - ro, c1x + ro, c1y + ro), 45f, (ang1 - 45.0).toFloat(), false)
-                    arcTo(RectF(c - r0, c - r0, c + r0, c + r0), ang1.toFloat(), (-(360.0 - (ang3 - ang1))).toFloat(), false)
-                    arcTo(RectF(c3x - ro, c3y - ro, c3x + ro, c3y + ro), ang3.toFloat(), (-90.0 - ang3).toFloat(), false)
-                    lineTo(c4x, yTop)
-                    arcTo(RectF(c4x - ri, c4y - ri, c4x + ri, c4y + ri), -90f, ((ang4 - 180.0) - (-90.0)).toFloat(), false)
-                    arcTo(RectF(c - r3, c - r3, c + r3, c + r3), ang4.toFloat(), ((360.0 + ang2) - ang4).toFloat(), false)
-                    arcTo(RectF(c2x - ri, c2y - ri, c2x + ri, c2y + ri), (ang2 + 180.0).toFloat(), (45.0 - (ang2 + 180.0)).toFloat(), false)
-                    close()
-                }
-            }
-
-            private fun buildFourPointStar(out: Path, cx: Float, cy: Float, radius: Float, innerRatio: Float) {
-                val a = radius * innerRatio
-                out.reset()
-                out.moveTo(cx, cy - radius)
-                out.cubicTo(cx, cy - a, cx + a, cy, cx + radius, cy)
-                out.cubicTo(cx + a, cy, cx, cy + a, cx, cy + radius)
-                out.cubicTo(cx, cy + a, cx - a, cy, cx - radius, cy)
-                out.cubicTo(cx - a, cy, cx, cy - a, cx, cy - radius)
-                out.close()
-            }
         }
     }
 

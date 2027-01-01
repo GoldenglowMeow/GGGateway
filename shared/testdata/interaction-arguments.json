@@ -1,0 +1,20 @@
+[
+  {"name":"default","request":{},"steps":["step.start","step.stop"]},
+  {"name":"generation_config.stream_function_call_arguments=true","request":{"generation_config":{"stream_function_call_arguments":true}},"steps":["step.start","step.delta","step.stop"]},
+  {"name":"generation_config.stream_function_call_arguments=false","request":{"generation_config":{"stream_function_call_arguments":false}},"steps":["step.start","step.stop"]},
+  {"name":"generation_config.stream_function_call_arguments=null","request":{"generation_config":{"stream_function_call_arguments":null}},"steps":["step.start","step.stop"]},
+  {"name":"generation_config.streamFunctionCallArguments=true","request":{"generation_config":{"streamFunctionCallArguments":true}},"steps":["step.start","step.delta","step.stop"]},
+  {"name":"generation_config.streamFunctionCallArguments=false","request":{"generation_config":{"streamFunctionCallArguments":false}},"steps":["step.start","step.stop"]},
+  {"name":"generation_config.streamFunctionCallArguments=null","request":{"generation_config":{"streamFunctionCallArguments":null}},"steps":["step.start","step.stop"]},
+  {"name":"generationConfig.stream_function_call_arguments=true","request":{"generationConfig":{"stream_function_call_arguments":true}},"steps":["step.start","step.delta","step.stop"]},
+  {"name":"generationConfig.stream_function_call_arguments=false","request":{"generationConfig":{"stream_function_call_arguments":false}},"steps":["step.start","step.stop"]},
+  {"name":"generationConfig.stream_function_call_arguments=null","request":{"generationConfig":{"stream_function_call_arguments":null}},"steps":["step.start","step.stop"]},
+  {"name":"generationConfig.streamFunctionCallArguments=true","request":{"generationConfig":{"streamFunctionCallArguments":true}},"steps":["step.start","step.delta","step.stop"]},
+  {"name":"generationConfig.streamFunctionCallArguments=false","request":{"generationConfig":{"streamFunctionCallArguments":false}},"steps":["step.start","step.stop"]},
+  {"name":"generationConfig.streamFunctionCallArguments=null","request":{"generationConfig":{"streamFunctionCallArguments":null}},"steps":["step.start","step.stop"]},
+  {"name":"null-config","request":{"generation_config":null,"generationConfig":{"streamFunctionCallArguments":true}},"steps":["step.start","step.delta","step.stop"]},
+  {"name":"null-option","request":{"generation_config":{"stream_function_call_arguments":null,"streamFunctionCallArguments":true}},"steps":["step.start","step.delta","step.stop"]},
+  {"name":"both-null","request":{"generation_config":null,"generationConfig":{"stream_function_call_arguments":null,"streamFunctionCallArguments":true}},"steps":["step.start","step.delta","step.stop"]},
+  {"name":"first-false","request":{"generationConfig":{"stream_function_call_arguments":false,"streamFunctionCallArguments":true}},"steps":["step.start","step.stop"]},
+  {"name":"first-config-wins","request":{"generation_config":{"stream_function_call_arguments":false},"generationConfig":{"streamFunctionCallArguments":true}},"steps":["step.start","step.stop"]}
+]

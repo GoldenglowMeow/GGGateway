@@ -19,10 +19,15 @@ import java.util.concurrent.atomic.AtomicInteger
 
 @Serializable(with = ApiProtocolSerializer::class)
 enum class ApiProtocol(val label: String) {
-    OPENAI("OpenAI"), GEMINI("Gemini"), DEBUG("Debug");
+    OPENAI("OpenAI"), GEMINI("Gemini"), RESPONSES("Responses"), INTERACTIONS("Interactions"), DEBUG("Debug");
+
+    internal val stateless: Boolean get() = this == RESPONSES || this == INTERACTIONS
 
     companion object {
         fun infer(path: String): ApiProtocol = when {
+            path == "/v1/responses" || path.startsWith("/v1/responses/") -> RESPONSES
+            path == "/v1/interactions" || path == "/v1beta/interactions" ||
+                path.startsWith("/v1/interactions/") || path.startsWith("/v1beta/interactions/") -> INTERACTIONS
             path.startsWith("/v1beta/") || path.startsWith("/v1/models/") && ':' in path -> GEMINI
             path.startsWith("/v1/chat/") -> OPENAI
             else -> OPENAI
@@ -146,21 +151,73 @@ object LocalApiKey {
 }
 
 @Serializable
+data class LocalAccessKey(val id: String, val name: String, val value: String, val enabled: Boolean, val version: String? = null) {
+    override fun toString() = "LocalAccessKey(enabled=$enabled)"
+
+    companion object {
+        const val DEFAULT_NAME = "默认 API Key"
+        const val LOCAL = "@local"
+        const val UNKNOWN = "@unknown"
+        const val DELETED = "@deleted"
+        fun create(name: String, value: String = LocalApiKey.generate()) = LocalAccessKey(UUID.randomUUID().toString(), name, value, true)
+
+        fun problem(keys: List<LocalAccessKey>, required: Boolean): String? {
+            if ((required || keys.isNotEmpty()) && keys.none { it.enabled }) return "请至少保留一个已启用的 API Key"
+            val ids = mutableSetOf<String>()
+            val names = mutableSetOf<String>()
+            val values = mutableSetOf<String>()
+            for (key in keys) {
+                if (key.id.isBlank() || key.id.startsWith("@") || !ids.add(key.id)) return "API Key 配置无效"
+                if (key.name.isBlank() || key.name.trim() != key.name || key.name.any(Char::isISOControl) ||
+                    key.name.toByteArray().size > 120 || key.name in setOf("本机免密", "未记录", "已删除的 API Key")
+                ) return "请检查 API Key 名称"
+                if (!LocalApiKey.valid(key.value)) return "API Key 只能使用英文字母、数字和英文符号"
+                if (!names.add(key.name) || !values.add(key.value)) return "API Key 或名称已存在"
+            }
+            if (names.any { it in values }) return "请勿将 API Key 用作名称"
+            return null
+        }
+    }
+}
+
+fun List<LocalAccessKey>.enabledKeyOrFirst(preferredId: String?): LocalAccessKey? =
+    firstOrNull { it.enabled && it.id == preferredId } ?: firstOrNull { it.enabled }
+
+fun List<LocalAccessKey>.matchingKey(candidate: String?): LocalAccessKey? {
+    if (candidate.isNullOrBlank()) return null
+    val bytes = LocalApiKey.normalize(candidate).toByteArray()
+    return firstOrNull { it.enabled && LocalApiKey.valid(it.value) && MessageDigest.isEqual(it.value.toByteArray(), bytes) }
+}
+
+@Serializable
+data class ModelListing(
+    val thinking: Boolean = false,
+    val search: Boolean = false,
+    val combined: Boolean = false,
+)
+
+@Serializable
 data class GatewayConfig(
     val port: Int = DEFAULT_PORT,
     val ipv6Loopback: Boolean = true,
     val allowLan: Boolean = false,
+    val mdnsEnabled: Boolean = false,
+    val mdnsDefault: String = LanName.generate(),
+    val mdnsName: String? = null,
     val compatibleRoutes: Boolean = true,
+    val modelListing: ModelListing = ModelListing(),
     val sseKeepalive: Boolean = true,
     val tunnelPreHeaderKeepalive: Boolean = true,
     val cloudflareTunnelEnabled: Boolean = false,
     val cloudflareTunnelToken: String = "",
     val cloudflareTunnelConnections: Int = 1,
     val apiKey: String = LocalApiKey.generate(),
+    val apiKeys: List<LocalAccessKey> = emptyList(),
     val routing: RoutingStrategy = RoutingStrategy.STICKY,
     val autoRetry: Boolean = false,
     val retryCount: Int = 1,
     val retryIntervalMs: Int = 5_000,
+    val retryPolicy: RetryPolicy = RetryPolicy(),
     val activeWebViews: Int = 2,
     val signerMode: SignerMode = SignerMode.WAA_BRIDGE,
     val retainInvocations: Boolean = true,
@@ -170,19 +227,39 @@ data class GatewayConfig(
     val logDays: Int = 30,
     val logLimitMB: Int = 100,
     val saveCaptures: Boolean = false,
+    val keepReceiving: Boolean = false,
     val captureHours: Int = 168,
     val captureLimitMB: Int = 200,
     val floatingOverlay: Boolean = false,
     val overlayStyle: OverlayStyle = OverlayStyle.ORB,
     val appearance: Appearance = Appearance.SYSTEM,
+    val hideFromRecents: Boolean = false,
 ) {
+    // Older versions only know apiKey. Mirror the first enabled value there on every edit.
+    @kotlinx.serialization.Transient
+    val accessKeys = apiKeys.ifEmpty {
+        val original = LocalApiKey.normalize(apiKey)
+        if (original.isEmpty()) emptyList() else listOf(LocalAccessKey("default", LocalAccessKey.DEFAULT_NAME, original, true))
+    }
+
+    fun ensureAccessKey(): GatewayConfig = if (accessKeys.isEmpty())
+        withAccessKeys(listOf(LocalAccessKey.create(LocalAccessKey.DEFAULT_NAME))) else this
+
+    fun withAccessKeys(keys: List<LocalAccessKey>): GatewayConfig {
+        LocalAccessKey.problem(keys, allowLan || cloudflareTunnelEnabled)?.let { throw GatewayFailure(400, it) }
+        return copy(apiKeys = keys, apiKey = keys.firstOrNull { it.enabled }?.value.orEmpty())
+    }
+
     companion object {
         const val DEFAULT_PORT = 18080
         val PORT_RANGE = 1025..65_535
     }
 
     fun normalized(): GatewayConfig {
-        val normalizedKey = LocalApiKey.normalize(apiKey)
+        if (apiKeys.isNotEmpty()) {
+            require(LocalAccessKey.problem(apiKeys, required = true) == null) { "API Key 配置无效" }
+        }
+        val normalizedKey = apiKeys.firstOrNull { it.enabled }?.value ?: LocalApiKey.normalize(apiKey)
         val requiresKey = allowLan || cloudflareTunnelEnabled
         val key = when {
             normalizedKey.isEmpty() && !requiresKey -> ""
@@ -193,21 +270,27 @@ data class GatewayConfig(
         val cleanedTunnel = if (rawTunnel.isEmpty()) "" else (CloudflareTunnelToken.extractRawToken(rawTunnel) ?: rawTunnel)
         val validTunnel = cleanedTunnel.isNotEmpty() && runCatching { CloudflareTunnelToken.parse(cleanedTunnel) }.isSuccess
         return copy(port = port.takeIf { it in PORT_RANGE } ?: DEFAULT_PORT, apiKey = key,
+            mdnsDefault = LanName.normalize(mdnsDefault) ?: LanName.generate(),
+            mdnsName = mdnsName?.let(LanName::normalize),
             cloudflareTunnelEnabled = cloudflareTunnelEnabled && validTunnel && LocalApiKey.valid(key),
             cloudflareTunnelToken = cleanedTunnel,
             cloudflareTunnelConnections = cloudflareTunnelConnections.coerceIn(1, 4),
-            retryCount = retryCount.coerceIn(1, 5), retryIntervalMs = retryIntervalMs.coerceIn(0, 60_000),
+            retryPolicy = retryPolicy.normalized(),
+            retryCount = retryCount.coerceIn(1, 10), retryIntervalMs = retryIntervalMs.coerceIn(0, 60_000),
             activeWebViews = activeWebViews.coerceIn(1, 4), invocationDays = invocationDays.coerceIn(1, 365),
             invocationLimitMB = invocationLimitMB.coerceIn(1, 1024),
             logDays = logDays.coerceIn(1, 365), logLimitMB = logLimitMB.coerceIn(1, 1024),
             captureHours = captureHours.coerceIn(1, 24 * 365), captureLimitMB = captureLimitMB.coerceIn(1, 1024))
     }
 
+    val lanHostLabel: String get() = mdnsName ?: mdnsDefault
     val baseUrl: String get() = "http://127.0.0.1:$port"
 }
 
 @Serializable
-data class Cooldown(val until: Long = 0, val reason: String = "")
+data class Cooldown(val until: Long = 0, val reason: String = "") {
+    val daily: Boolean get() = "日请求" in reason || reason.contains("日 token", ignoreCase = true)
+}
 
 @Serializable
 enum class AccountCookieSource { PROFILE, JAR, DEFAULT_WEBVIEW }
@@ -264,8 +347,27 @@ class GatewayState(initial: GatewayPreferences, private val persist: suspend (Ga
     val snapshot: GatewayPreferences get() = updates.value
 
     suspend fun update(persist: Boolean = true, change: (GatewayPreferences) -> GatewayPreferences) = storageLock.withLock {
-        val next = change(snapshot)
-        if (next != snapshot) withContext(NonCancellable) {
+        val previous = snapshot
+        var next = change(previous)
+        if (previous.config.accessKeys != next.config.accessKeys && next.config.apiKeys.isNotEmpty()) {
+            val existing = previous.config.accessKeys.associateBy { it.id }
+            val keys = next.config.apiKeys.map { key ->
+                val old = existing[key.id]
+                when {
+                    old == null -> key
+                    old.value != key.value -> key.copy(version = UUID.randomUUID().toString())
+                    else -> key.copy(version = old.version)
+                }
+            }
+            next = next.copy(config = next.config.copy(apiKeys = keys))
+        }
+        if (previous.config.retryPolicy.dailyCooldown && !next.config.retryPolicy.dailyCooldown) {
+            val cleared = System.currentTimeMillis()
+            next = next.copy(accounts = next.accounts.map { account ->
+                account.copy(cooldowns = account.cooldowns.filterValues { !it.daily }, cooldownClearedAt = cleared)
+            })
+        }
+        if (next != previous) withContext(NonCancellable) {
             if (persist) this@GatewayState.persist(next)
             updates.value = next
         }
@@ -304,11 +406,14 @@ class GatewayState(initial: GatewayPreferences, private val persist: suspend (Ga
         cursor.set(0)
     }
 
-    fun candidates(catalog: Catalog, model: String, now: Long = System.currentTimeMillis(), excluding: (String) -> Boolean = { false }): List<Account> {
+    fun candidates(
+        catalog: Catalog, model: String, now: Long = System.currentTimeMillis(),
+        thinking: String? = null, excluding: (String) -> Boolean = { false },
+    ): List<Account> {
         val current = snapshot
         val entry = catalog.requestEntry(model) ?: return emptyList()
         val allowed = current.accounts.filter {
-            it.available && !excluding(it.id) && it.cooldown(model, now) == null && entry.acceptsRequest(it, catalog.usesDefaults)
+            it.available && !excluding(it.id) && it.cooldown(model, now) == null && entry.acceptsRequest(it, catalog.usesDefaults, thinking)
         }
         val (listed, rest) = allowed.partition { it.id in entry.accountIds }
         val (unknown, unlisted) = rest.partition { it.models.isNullOrEmpty() }
@@ -321,14 +426,15 @@ class GatewayState(initial: GatewayPreferences, private val persist: suspend (Ga
 }
 
 // Allow a missing built-in even after a partial refresh, but never override a known tier restriction.
-internal fun CatalogEntry?.acceptsRequest(account: Account, usesDefaults: Boolean): Boolean {
+internal fun CatalogEntry?.acceptsRequest(account: Account, usesDefaults: Boolean, thinking: String? = null): Boolean {
     this ?: return false
     val own = account.models?.firstOrNull { it.name == model.name }
-    if (own != null) return own.availableTo(account.tier)
+    if (own != null) return own.availableTo(account.tier) && (thinking == null || own.supportsThinkingVariant(thinking))
     if (Catalog.isKnownBuiltInModel(model.name)) {
-        return model.availableTo(account.tier) && Catalog.builtInTierAllows(model.name, account.tier)
+        return model.availableTo(account.tier) && Catalog.builtInTierAllows(model.name, account.tier) &&
+            (thinking == null || Catalog.supportsThinkingVariant(model.name, thinking))
     }
-    return accepts(account, usesDefaults)
+    return if (account.models.isNullOrEmpty()) model.availableTo(account.tier) else accepts(account, usesDefaults)
 }
 
 internal fun CatalogEntry?.accepts(account: Account, usesDefaults: Boolean): Boolean {

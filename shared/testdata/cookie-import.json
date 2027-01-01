@@ -1,0 +1,18 @@
+[
+  {"input":{"cookie":"Cookie: SAPISID=mock"},"valid":true},
+  {"input":{"cookies":"Cookie: SAPISID=mock"},"valid":true},
+  {"input":"#HttpOnly_.google.com\tTRUE\t/\tTRUE\t0\tSAPISID\tmock","valid":true},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com"},"valid":true},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","hostOnly":true},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":"google.com","hostOnly":false},"valid":true},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","partitionKey":{"topLevelSite":"https://example.invalid"}},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","partitioned":true},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","expires":"1540000000000"},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","expirationDate":1540000000000},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","expiresAt":"1540000000"},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","expires":3,"session":true},"valid":true},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","expires":-1},"valid":true},
+  {"input":{"name":"SAPISID","value":"mock","domain":".google.com","expires":0},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":".com"},"valid":false},
+  {"input":{"name":"SAPISID","value":"mock","domain":"alkalimakersuite-pa.clients6.google.com","hostOnly":true},"valid":true}
+]

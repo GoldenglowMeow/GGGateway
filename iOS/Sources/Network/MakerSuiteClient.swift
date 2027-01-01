@@ -13,6 +13,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         case httpError(MakerSuiteHTTPError)
         case invalidWireStream(String)
         case transportError(status: Int, message: String)
+        case responseFailure(status: Int, message: String, retryAfter: Int)
 
         var errorDescription: String? {
             switch self {
@@ -36,10 +37,11 @@ final class MakerSuiteClient: @unchecked Sendable {
                 if failure.kind == .unsupportedRegion {
                     return "\(MakerSuiteClient.regionPauseNotice)\n\(failure.message)"
                 }
+                if failure.rawBody.isEmpty { return "上游 HTTP \(failure.statusCode)" }
                 return "上游 HTTP \(failure.statusCode): \(failure.message)"
             case .invalidWireStream(let msg):
                 return msg
-            case .transportError(_, let message):
+            case .transportError(_, let message), .responseFailure(_, let message, _):
                 return message
             }
         }
@@ -63,9 +65,11 @@ final class MakerSuiteClient: @unchecked Sendable {
             case .accountsRequireVerification, .tierRequired, .regionPaused: return 403
             case .allCooldown: return 429
             case .httpError(let failure):
-                return failure.kind == .invalidArgument ? 400 : failure.statusCode
+                if failure.kind == .invalidArgument { return 400 }
+                // 499 in local records is reserved for cancellation by our own client.
+                return failure.statusCode == 499 || (300..<400).contains(failure.statusCode) ? 502 : failure.statusCode
             case .invalidWireStream: return 502
-            case .transportError(let status, _): return status
+            case .transportError(let status, _), .responseFailure(let status, _, _): return status
             }
         }
 
@@ -157,8 +161,12 @@ final class MakerSuiteClient: @unchecked Sendable {
         }
 
         var retryAfterSeconds: Int? {
-            guard case .allCooldown(let seconds) = self else { return nil }
-            return max(1, seconds)
+            switch self {
+            case .allCooldown(let seconds): return max(1, seconds)
+            case .httpError(let error): return error.retryAfterSeconds
+            case .responseFailure(_, _, let delay): return delay
+            default: return nil
+            }
         }
     }
 
@@ -282,8 +290,9 @@ final class MakerSuiteClient: @unchecked Sendable {
         geminiBody: JSONValue,
         spec: PlaygroundModelSpec,
         trace: InvocationTrace,
-        capture: UpstreamCaptureCollector? = nil
-    ) -> AsyncThrowingStream<GeminiDecodedChunk, Error> {
+        capture: UpstreamCaptureCollector? = nil,
+        budget: StreamBufferBudget = StreamBufferBudget()
+    ) -> GenerationStream {
         AsyncThrowingStream { continuation in
             let callID = UUID()
             let handle = ActiveCallHandle { error in
@@ -299,6 +308,7 @@ final class MakerSuiteClient: @unchecked Sendable {
                         spec: spec,
                         trace: trace,
                         capture: capture,
+                        budget: budget,
                         continuation: continuation
                     )
                     continuation.finish()
@@ -307,6 +317,7 @@ final class MakerSuiteClient: @unchecked Sendable {
                 }
             }
             handle.bindCancel { task.cancel() }
+            ClientDisconnectWatch.current?.bindUpstreamCancellation { [weak handle] in handle?.cancelTaskOnly() }
             continuation.onTermination = { [weak self] _ in
                 handle.cancelTaskOnly()
                 self?.unregisterActiveCall(callID)
@@ -333,6 +344,8 @@ final class MakerSuiteClient: @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
+        let observeLogin = LoginDiagnostics.shared.begin(request, endpoint: .models,
+            diagnostics: UpstreamDiagnostics(accountID: account.id, revision: account.modelCatalogRevision))
         let callID = UUID()
         let entry = accountSession(for: account.id, revision: account.modelCatalogRevision)
         let handle = ActiveCallHandle()
@@ -351,6 +364,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         let failure = http.statusCode == 200 ? nil : MakerSuiteHTTPError(
             statusCode: http.statusCode, rawBody: String(decoding: data, as: UTF8.self)
         )
+        observeLogin(http.statusCode, failure?.message)
         if let failure, failure.kind == .unsupportedRegion {
             pauseForRegion(failure.message, currentCallID: callID)
             throw UpstreamError.httpError(failure)
@@ -414,6 +428,8 @@ final class MakerSuiteClient: @unchecked Sendable {
             request.setValue(v, forHTTPHeaderField: k)
         }
 
+        let observeLogin = LoginDiagnostics.shared.begin(request, endpoint: .tier,
+            diagnostics: UpstreamDiagnostics(accountID: accountID, revision: profile.modelCatalogRevision))
         let entry = accountSession(for: accountID, revision: profile.modelCatalogRevision)
         let startedAt = ContinuousClock.now
         guard let (data, http) = try? await entry.multiplexer.performOneShot(request, on: entry.session, endpoint: .tier),
@@ -423,6 +439,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         let durationMs = max(0, startedAt.duration(to: .now).wholeMilliseconds)
         let rawText = String(data: data, encoding: .utf8) ?? ""
         let failure = http.statusCode == 200 ? nil : MakerSuiteHTTPError(statusCode: http.statusCode, rawBody: rawText)
+        observeLogin(http.statusCode, failure?.message)
         let cleaned = rawText
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "^\\)\\]\\}'\\s*", with: "", options: .regularExpression)
@@ -524,7 +541,7 @@ final class MakerSuiteClient: @unchecked Sendable {
             throw CandidateUnavailable.ineligible(.notSignedIn)
         }
         let accountPolicy = spec.policy(for: profile.id)
-        guard accountPolicy.allows(tier: profile.session.accountTier) else {
+        guard spec.allows(profile) else {
             throw CandidateUnavailable.ineligible(
                 .tierRequired(
                     tier: accountPolicy.minimumTier ?? spec.minimumTier ?? .pro,
@@ -550,13 +567,14 @@ final class MakerSuiteClient: @unchecked Sendable {
         spec: PlaygroundModelSpec,
         trace: InvocationTrace,
         capture: UpstreamCaptureCollector?,
-        continuation: AsyncThrowingStream<GeminiDecodedChunk, Error>.Continuation
+        budget: StreamBufferBudget,
+        continuation: GenerationStream.Continuation
     ) async throws {
         try Task.checkCancellation()
         let requestID = trace.id
         trace.inspectInput(geminiBody, notify: false)
         trace.enableQuotaTracking()
-        let wire = try MakerSuiteWireEncoder.encodeRequest(geminiBody, upstreamModel: spec.upstreamModel)
+        let wire = try MakerSuiteWireEncoder.encodeRequest(geminiBody, upstreamModel: spec.upstreamModel, capabilities: spec.wireCapabilities)
         let digest = MakerSuiteWireEncoder.contentDigest(for: wire)
         let promptSample = Self.extractPromptSample(from: geminiBody)
         var outputContinuation = MakerSuiteOutputContinuation(
@@ -594,24 +612,32 @@ final class MakerSuiteClient: @unchecked Sendable {
         }
 
         let settings = currentConfig()
-        var retriesRemaining = settings.autoRetryEnabled ? settings.autoRetryCount : 0
-        let retryInterval = Duration.milliseconds(settings.autoRetryIntervalMilliseconds)
+        let policy = settings.retryPolicy
+        var accountsUsed = 0
         var lastError: Error?
         var lastUnavailable = UpstreamError.notSignedIn
         var attempt = 0
 
         for (index, account) in candidates.enumerated() {
+            guard policy.canAttempt(attempt), accountsUsed == 0 || policy.canSwitch(accountsUsed) else { break }
+            var retries = 0
+            var resuming = false
             var didSelectAccount = false
             var authRefreshUsed = false
             var forceRebootstrap = false
+            var allowSwitchOnUnavailable = true
             var hasYieldedAnyChunk = false
             var signedRevision: UUID?
             var signedProof: String?
+            var carriedPrelude: [GeminiDecodedChunk] = []
 
             while true {
+                try Task.checkCancellation()
                 let rebootstrapThisAttempt = forceRebootstrap
                 forceRebootstrap = false
                 var capturedUpstreamBytes = false
+                var generationLogin: LoginDiagnostics.Observation?
+                let hint = RetryAfterHint()
 
                 do {
                     if !(index == 0 && attempt == 0 && !rebootstrapThisAttempt && firstAccountPrechecked) {
@@ -619,10 +645,12 @@ final class MakerSuiteClient: @unchecked Sendable {
                     }
                     if !didSelectAccount {
                         didSelectAccount = true
+                        accountsUsed += 1
                         trace.select(account, strategy: settings.routingStrategy)
                         logger.info("Pool", "[\(requestID)] 选中账号[\(account.label)]，候选 \(index + 1)/\(candidates.count)")
                     }
-                    attempt += 1
+                    if !resuming { attempt += 1 }
+                    resuming = false
                     let round = try await executeAttempt(
                         callID: callID,
                         account: account,
@@ -635,37 +663,58 @@ final class MakerSuiteClient: @unchecked Sendable {
                         forceRebootstrap: rebootstrapThisAttempt,
                         signedRevision: &signedRevision,
                         signedProof: &signedProof,
+                        carriedPrelude: &carriedPrelude,
                         outputContinuation: outputContinuation,
                         responseID: responseID,
                         capture: capture,
                         trace: trace,
                         hasYieldedAnyChunk: &hasYieldedAnyChunk,
                         capturedUpstreamBytes: &capturedUpstreamBytes,
+                        generationLogin: &generationLogin,
+                        retryAfter: hint,
+                        budget: budget,
                         continuation: continuation
                     )
+                    // A 200 stream may still end in an unauthenticated RPC error.
+                    generationLogin?(200, nil)
                     if let token = try round.nextToken() {
+                        try ClientDisconnectWatch.current?.endTransport()
                         try outputContinuation?.advance(with: token, usage: round.usage)
                         capture?.finishRound()
                         responseID = round.clientResponseID
                         hasYieldedAnyChunk = false
-                        authRefreshUsed = false
+                        resuming = true
                         if let next = outputContinuation {
                             logger.info("Upstream", "[\(requestID)] 开始第 \(next.roundNumber) 轮续写，累计输出上限 \(next.roundLimit) tokens")
                         }
                         continue
                     }
+                    trace.recordQuotaRecovery(accountID: account.id, upstreamModel: spec.upstreamModel)
                     await MainActor.run { pool.recordOutcome(accountID: account.id, revision: account.modelCatalogRevision, success: true) }
                     return
                 } catch let unavailable as CandidateUnavailable {
+                    try ClientDisconnectWatch.current?.endTransport()
                     let continuingOutput = outputContinuation?.token != nil
                     let reason = unavailable.upstreamError(continuingOutput: continuingOutput)
                     trace.add(.skipped, "\(account.label) · \(reason.localizedDescription)")
                     if continuingOutput { throw reason }
+                    // A change during backoff cannot turn a same-account-only
+                    // retry or session refresh into an implicit failover.
+                    if !allowSwitchOnUnavailable, let lastError { throw lastError }
                     lastUnavailable = reason
                     break
                 } catch {
                     try Task.checkCancellation()
-                    let reportedError = UpstreamError.classifyTransportError(error, hadOutput: hasYieldedAnyChunk) ?? error
+                    let connected = ClientDisconnectWatch.current?.finishTransport() ?? true
+                    if !connected && error is CancellationError { throw error }
+                    // Local queue pressure is unrelated to account health. Do not retry,
+                    // switch accounts, or enter cooldown for it.
+                    if let failure = budget.failure { throw failure }
+                    var reportedError: Error = UpstreamError.classifyTransportError(error, hadOutput: hasYieldedAnyChunk) ?? error
+                    if case .httpError(var response)? = reportedError as? UpstreamError, hint.value > 0 {
+                        response.retryAfterSeconds = hint.value
+                        reportedError = UpstreamError.httpError(response)
+                    }
                     switch reportedError as? UpstreamError {
                     case .regionPaused?, .serviceNotRunning?: throw reportedError
                     default: break
@@ -676,6 +725,7 @@ final class MakerSuiteClient: @unchecked Sendable {
                     let failure: MakerSuiteHTTPError?
                     if case .httpError(let response)? = reportedError as? UpstreamError {
                         failure = response
+                        generationLogin?(response.statusCode, response.message)
                         logger.warn("Upstream", "[\(requestID)] 第 \(attempt) 次尝试收到 HTTP \(response.statusCode)，账号[\(account.label)]，原因 \(response.kind)")
                         if !capturedUpstreamBytes {
                             capture?.appendUpstreamData(Data(response.rawBody.utf8))
@@ -703,53 +753,90 @@ final class MakerSuiteClient: @unchecked Sendable {
                         logger.warn("Upstream", "[\(requestID)] 第 \(attempt) 次尝试失败，账号[\(account.label)]：\(reportedError.localizedDescription)")
                     }
 
-                    switch MakerSuiteRetryAction(
+                    let cause: RetryCause?
+                    if let failure {
+                        cause = failure.retryCause(for: spec.upstreamModel)
+                        if failure.statusCode == 421 {
+                            await invalidateAccountSession(for: account.id, cancelInFlight: false)
+                        }
+                    } else if reportedError is MakerSuiteOutputContinuation.ContinuationError {
+                        throw reportedError
+                    } else if let wireError = reportedError as? WireStreamDecoder.DecodeError {
+                        guard let wireCause = wireError.retryCause(for: spec.upstreamModel) else { throw reportedError }
+                        cause = wireCause
+                    } else if case .transportError(let status, _) = reportedError as? UpstreamError {
+                        cause = status == 504 ? .timeout : .disconnect
+                    } else {
+                        cause = generationLogin == nil ? .signing : .other
+                    }
+                    // Keep the original error for policy selection. A malformed or
+                    // truncated HTTP 200 can still carry a valid Retry-After header.
+                    if failure == nil, hint.value > 0, generationLogin != nil {
+                        let status = (reportedError as? UpstreamError)?.statusCode ?? 502
+                        reportedError = UpstreamError.responseFailure(
+                            status: status, message: reportedError.localizedDescription, retryAfter: hint.value
+                        )
+                        lastError = reportedError
+                    }
+                    let action = cause.map { policy[$0] } ?? .stop
+                    let canAttempt = connected && policy.canAttempt(attempt)
+                    let mayReplay = canAttempt && !(outputContinuation?.token != nil && (cause == .daily || generationLogin == nil))
+                    let wait = policy.waitMs(base: settings.autoRetryIntervalMilliseconds, number: retries + 1, retryAfter: hint.value)
+                    let remaining = settings.autoRetryEnabled && mayReplay && wait != nil ? settings.autoRetryCount - retries : 0
+                    let decision = MakerSuiteRetryAction(
                         failure: failure, hasOutput: hasYieldedAnyChunk,
-                        authRefreshUsed: authRefreshUsed, retriesRemaining: retriesRemaining
-                    ) {
+                        authRefreshUsed: authRefreshUsed, retriesRemaining: remaining,
+                        action: action, allowRefresh: policy.refresh && mayReplay && wait != nil
+                    )
+                    switch decision {
                     case .pauseRegion(let message):
                         await pauseForRegion(message, currentCallID: callID)
                         throw reportedError
                     case .rejectRequest:
                         throw reportedError
-                    case .stopAfterOutput:
-                        await MainActor.run { pool.recordOutcome(accountID: account.id, revision: account.modelCatalogRevision, success: false) }
-                        throw reportedError
+                    case .stopAfterOutput, .returnError:
+                        // Stopping delivery must not bypass account state updates.
+                        break
                     case .refreshSession:
+                        if hint.value > 0 { try await Task.sleep(for: .seconds(hint.value)) }
+                        allowSwitchOnUnavailable = action.switches
                         authRefreshUsed = true
                         forceRebootstrap = true
-                        trace.retry("\(account.label) · 刷新登录后重试")
+                        trace.retry("\(account.label) · 认证失败", refreshing: true)
                         logger.warn("Upstream", "[\(requestID)] 账号[\(account.label)] 将刷新登录态并重试")
                         continue
-                    case .requireLogin:
+                    case .retrySameAccount:
+                        guard let wait else { throw reportedError }
+                        retries += 1
+                        logger.info("Upstream", "[\(requestID)] 账号[\(account.label)] 将在 \(wait) 毫秒后重试")
+                        try await Task.sleep(for: .milliseconds(wait))
+                        allowSwitchOnUnavailable = action.switches
+                        trace.retry("\(account.label) · 等待 \(wait) ms 后重试")
+                        continue
+                    case .requireLogin, .tryNextAccount:
+                        break
+                    }
+                    if failure?.kind == .authentication, failure?.statusCode == 401 {
                         await MainActor.run {
                             pool.markLoginRequired(for: account.id, revision: account.modelCatalogRevision)
                         }
-                    case .retrySameAccount:
-                        retriesRemaining -= 1
-                        logger.info("Upstream", "[\(requestID)] 账号[\(account.label)] 将在 \(settings.autoRetryIntervalMilliseconds) 毫秒后重试")
-                        try await Task.sleep(for: retryInterval)
-                        trace.retry("\(account.label) · 等待 \(settings.autoRetryIntervalMilliseconds) ms 后重试")
-                        continue
-                    case .tryNextAccount:
-                        break
                     }
-
-                    if let failure, let cooldown = failure.modelCooldown(for: spec.upstreamModel) {
-                        logger.info("Pool", "[\(requestID)] 账号[\(account.label)] 冷却范围 \(spec.upstreamModel)，恢复 \(cooldown.until.formatted())")
-                        try await MainActor.run {
+                    if let failure, let cooldown = failure.modelCooldown(for: spec.upstreamModel, policy: policy) {
+                        let applied = try await MainActor.run {
                             try Task.checkCancellation()
-                            pool.markCooldown(
+                            return pool.markCooldown(
                                 accountID: account.id, revision: account.modelCatalogRevision, scopeKey: spec.upstreamModel,
                                 until: cooldown.until, reason: cooldown.reason
                             )
                         }
-                        trace.add(.cooledDown, "\(account.label) · \(spec.upstreamModel) · \(cooldown.until.formatted()) 恢复")
+                        if applied {
+                            trace.add(.cooledDown, "\(account.label) · \(spec.upstreamModel) · \(cooldown.until.formatted()) 恢复")
+                        }
                     }
                     await MainActor.run {
                         pool.recordOutcome(accountID: account.id, revision: account.modelCatalogRevision, success: false)
                     }
-                    if outputContinuation?.token != nil {
+                    if !decision.allowsSwitch(action) || outputContinuation?.token != nil || !canAttempt || !policy.canSwitch(accountsUsed) {
                         // A continuation checkpoint belongs to the active request and account.
                         throw reportedError
                     }
@@ -776,13 +863,17 @@ final class MakerSuiteClient: @unchecked Sendable {
         forceRebootstrap: Bool,
         signedRevision: inout UUID?,
         signedProof: inout String?,
+        carriedPrelude: inout [GeminiDecodedChunk],
         outputContinuation: MakerSuiteOutputContinuation?,
         responseID: String?,
         capture: UpstreamCaptureCollector?,
         trace: InvocationTrace,
         hasYieldedAnyChunk: inout Bool,
         capturedUpstreamBytes: inout Bool,
-        continuation: AsyncThrowingStream<GeminiDecodedChunk, Error>.Continuation
+        generationLogin: inout LoginDiagnostics.Observation?,
+        retryAfter: RetryAfterHint,
+        budget: StreamBufferBudget,
+        continuation: GenerationStream.Continuation
     ) async throws -> MakerSuiteOutputContinuation.Round {
         let model = spec.upstreamModel
         let accountID = account.id
@@ -851,15 +942,14 @@ final class MakerSuiteClient: @unchecked Sendable {
             capture.setWireBody(JSONValue.array(redactedWire).encodedString())
         }
         let accountTier = account.session.accountTier
-        let byteStream = try await openRawStreamingRequest(request, for: accountID, revision: account.modelCatalogRevision, spec: spec, requestID: requestID) { statusCode, headerFields in
-            if (200..<300).contains(statusCode), !isContinuationRound {
-                trace.recordUpstreamCallAccepted(
-                    accountID: accountID,
-                    accountLabel: accountLabel,
-                    accountTier: accountTier,
-                    upstreamModel: model
-                )
-            }
+        generationLogin = LoginDiagnostics.shared.begin(request, endpoint: .generate,
+            diagnostics: UpstreamDiagnostics(accountID: accountID, requestID: requestID, revision: account.modelCatalogRevision))
+        let transport = try ClientDisconnectWatch.current?.prepareTransport(
+            wireBytes: capture?.retainedWireBytes ?? 0, retainedResponseBytes: capture?.retainedResponseBytes ?? 0
+        )
+        let byteStream = try await openRawStreamingRequest(request, for: accountID, revision: account.modelCatalogRevision,
+                                                           spec: spec, requestID: requestID, budget: budget, transport: transport) { statusCode, headerFields in
+            retryAfter.receive(headerFields)
             guard !headerFields.isEmpty else { return }
             Task { @MainActor in
                 await self.pool.ingestSetCookieHeaders(
@@ -871,9 +961,13 @@ final class MakerSuiteClient: @unchecked Sendable {
         var thoughtParts = 0
         var textParts = 0
         var lastUsage: GeminiUsageMetadata?
-
-        for try await dataChunk in byteStream {
+        var accepted = isContinuationRound
+        var prelude = carriedPrelude
+        var metadataBytes = prelude.reduce(0) { $0 + $1.queuedByteCount }
+        var pendingFinish: GeminiDecodedChunk?
+        for try await pending in byteStream {
             try Task.checkCancellation()
+            let dataChunk = try pending.read()
             capturedUpstreamBytes = true
             capture?.appendUpstreamData(dataChunk)
             let decodedChunks: [GeminiDecodedChunk]
@@ -883,7 +977,44 @@ final class MakerSuiteClient: @unchecked Sendable {
                 throw UpstreamError.httpError(failure)
             }
             for decoded in decodedChunks {
-                guard let chunk = try round.process(decoded) else { continue }
+                let billable = !decoded.parts.isEmpty || decoded.finishReason != nil ||
+                    decoded.promptFeedback?.isBlocked == true || (decoded.usageMetadata?.effectiveTotal ?? 0) > 0
+                if !accepted && billable {
+                    trace.recordUpstreamCallAccepted(accountID: accountID, accountLabel: accountLabel,
+                        accountTier: accountTier, upstreamModel: model)
+                    accepted = true
+                }
+                guard var chunk = try round.process(decoded) else { continue }
+                if !hasYieldedAnyChunk {
+                    if !chunk.commitsOutput {
+                        if let usage = chunk.usageMetadata { trace.chargeEarlyUsage(usage) }
+                        if let reason = chunk.finishReason {
+                            pendingFinish = GeminiDecodedChunk(finishReason: reason, finishMessage: chunk.finishMessage,
+                                responseID: chunk.responseID, hasCandidate: true)
+                            chunk.finishReason = nil
+                            chunk.finishMessage = nil
+                            chunk.hasCandidate = !chunk.parts.isEmpty || chunk.groundingMetadata != nil
+                                || !chunk.ratings.isEmpty || !chunk.citations.isEmpty
+                        }
+                        if chunk.hasCandidate || chunk.usageMetadata != nil || chunk.promptFeedback != nil {
+                            let cost = chunk.queuedByteCount
+                            if cost <= 4 * 1024 * 1024 - metadataBytes, prelude.count < 256 {
+                                metadataBytes += cost
+                                prelude.append(chunk)
+                            } else if !chunk.parts.isEmpty {
+                                throw WireStreamDecoder.DecodeError.bufferOverflow
+                            }
+                        }
+                        continue
+                    }
+                    for pending in prelude {
+                        trace.observe(pending)
+                        continuation.yield(try budget.enqueue(pending))
+                    }
+                    prelude.removeAll()
+                    carriedPrelude.removeAll()
+                }
+                if chunk.finishReason != nil || chunk.promptFeedback?.isBlocked == true { pendingFinish = nil }
                 trace.observe(chunk)
                 if emittedChunks == 0 {
                     logger.debug("Upstream", "[\(requestID)] 收到首个上游响应块，账号[\(accountLabel)]")
@@ -896,17 +1027,19 @@ final class MakerSuiteClient: @unchecked Sendable {
                 }
                 if let u = chunk.usageMetadata {
                     var merged = lastUsage ?? GeminiUsageMetadata()
-                    merged.promptTokenCount = max(merged.promptTokenCount, u.promptTokenCount)
-                    merged.candidatesTokenCount = max(merged.candidatesTokenCount, u.candidatesTokenCount)
-                    merged.thoughtsTokenCount = max(merged.thoughtsTokenCount, u.thoughtsTokenCount)
-                    merged.cachedContentTokenCount = max(merged.cachedContentTokenCount, u.cachedContentTokenCount)
-                    merged.totalTokenCount = max(merged.totalTokenCount, u.totalTokenCount)
+                    merged.mergeCumulative(u)
                     lastUsage = merged
                 }
-                continuation.yield(chunk)
+                continuation.yield(try budget.enqueue(chunk))
             }
-            if let trailingFailure = decoder.takePendingUpstreamStatus() {
-                throw UpstreamError.httpError(trailingFailure)
+            if let trailingFailure = decoder.takePendingFailure() {
+                if case .upstreamStatus(let response) = trailingFailure {
+                    throw UpstreamError.httpError(response)
+                }
+                throw trailingFailure
+            }
+            if let capture {
+                try ClientDisconnectWatch.current?.checkUpstream(retainedResponseBytes: capture.retainedResponseBytes)
             }
         }
         try Task.checkCancellation()
@@ -915,12 +1048,19 @@ final class MakerSuiteClient: @unchecked Sendable {
         } catch WireStreamDecoder.DecodeError.upstreamStatus(let failure) {
             throw UpstreamError.httpError(failure)
         }
-        if let finish = round.finalChunk() {
+        if let finish = round.finalChunk() ?? pendingFinish {
+            for pending in prelude {
+                trace.observe(pending)
+                continuation.yield(try budget.enqueue(pending))
+            }
             trace.observe(finish)
             hasYieldedAnyChunk = true
-            continuation.yield(finish)
+            continuation.yield(try budget.enqueue(finish))
+        } else if !hasYieldedAnyChunk {
+            // Advance this checkpoint only after the entire round has been validated.
+            carriedPrelude = prelude
         }
-        let usageLog = lastUsage.map { "in=\($0.promptTokenCount) out=\($0.candidatesTokenCount) thoughts=\($0.thoughtsTokenCount) total=\($0.totalTokenCount)" } ?? "none"
+        let usageLog = lastUsage.map { "in=\($0.totalInputTokens) out=\($0.candidatesTokenCount) thoughts=\($0.thoughtsTokenCount) total=\($0.effectiveTotal)" } ?? "none"
         logger.debug("Upstream", "[\(requestID)] 流式结束 account=[\(accountLabel)] chunks=\(emittedChunks) thoughtParts=\(thoughtParts) textParts=\(textParts) usage=[\(usageLog)]")
         return round
     }
@@ -949,8 +1089,9 @@ final class MakerSuiteClient: @unchecked Sendable {
             try checkAccountAvailability(accountID, revision: accountRevision, spec: spec)
             throw UpstreamError.httpError(MakerSuiteHTTPError(statusCode: 401, rawBody: message))
         } catch AccountSignerInstance.SignerError.verificationRequired(let message) {
-            pool.markVerificationRequired(for: accountID, revision: accountRevision, message: message)
-            throw CandidateUnavailable.ineligible(.accountsRequireVerification(message: message))
+            // This attempt reached the signer. Honor the verification rule just as
+            // we do for the same denial from GenerateContent.
+            throw UpstreamError.httpError(MakerSuiteHTTPError(statusCode: 403, rawBody: message))
         } catch AccountSignerInstance.SignerError.regionUnsupported(let message) {
             pauseForRegion(message, currentCallID: callID)
             throw UpstreamError.regionPaused(message: message)
@@ -1005,11 +1146,12 @@ final class MakerSuiteClient: @unchecked Sendable {
         headers["x-goog-authuser"] = !session.authUserIndex.isEmpty
             ? session.authUserIndex
             : (headers["x-goog-authuser"] ?? "0")
-        if headers["x-aistudio-g1-tier"]?.uppercased() == "TIER0" {
+        // A confirmed tier supersedes a stale template, including downgrades.
+        if url == Self.generateURL {
+            let fallback = AccountTier(headerValue: headers["x-aistudio-g1-tier"] ?? "")
+            headers["x-aistudio-g1-tier"] = (session.accountTier == .unknown ? fallback : session.accountTier).headerValue
+        } else {
             headers.removeValue(forKey: "x-aistudio-g1-tier")
-        }
-        if let tierHeader = session.accountTier.headerValue, headers["x-aistudio-g1-tier"] == nil {
-            headers["x-aistudio-g1-tier"] = tierHeader
         }
         headers["authorization"] = Self.computeSAPISIDAuthorization(sapisid)
         headers["cookie"] = cookieHeader
@@ -1107,9 +1249,12 @@ final class MakerSuiteClient: @unchecked Sendable {
         revision: UUID?,
         spec: PlaygroundModelSpec,
         requestID: String,
+        budget: StreamBufferBudget,
+        transport: ClientDisconnectWatch.Transport?,
         onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void
-    ) throws -> AsyncThrowingStream<Data, Error> {
+    ) throws -> UpstreamByteStream {
         try checkAccountAvailability(accountID, revision: revision, spec: spec)
+        guard transport?.canSend != false else { throw CancellationError() }
         let entry = accountSession(for: accountID, revision: revision)
         let session = entry.session
         let multiplexer = entry.multiplexer
@@ -1118,19 +1263,24 @@ final class MakerSuiteClient: @unchecked Sendable {
             for: accountID,
             revision: revision,
             requestID: requestID,
+            budget: budget,
+            transport: transport,
             onResponseHeaders: onResponseHeaders,
-            fallback: { multiplexer.openStream(request, on: session, requestID: requestID, onResponseHeaders: onResponseHeaders) }
+            fallback: { multiplexer.openStream(request, on: session, requestID: requestID, budget: budget,
+                                               transport: transport, onResponseHeaders: onResponseHeaders) }
         ) {
             return h2Stream
         }
-        return multiplexer.openStream(request, on: session, requestID: requestID, onResponseHeaders: onResponseHeaders)
+        return multiplexer.openStream(request, on: session, requestID: requestID, budget: budget,
+                                      transport: transport, onResponseHeaders: onResponseHeaders)
     }
 }
 
 private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private enum TaskMode {
         case stream(
-            continuation: AsyncThrowingStream<Data, Error>.Continuation,
+            continuation: UpstreamByteStream.Continuation,
+            budget: StreamBufferBudget,
             onResponseHeaders: @Sendable (Int, [String: String]) -> Void
         )
         case oneShot(continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>)
@@ -1145,6 +1295,7 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
         var response: HTTPURLResponse?
         var buffer = Data()
         var metrics: UpstreamTimings?
+        var transport: ClientDisconnectWatch.Transport?
     }
 
     private let accountID: UUID
@@ -1161,21 +1312,28 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
         _ request: URLRequest,
         on session: URLSession,
         requestID: String,
+        budget: StreamBufferBudget,
+        transport: ClientDisconnectWatch.Transport?,
         onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void
-    ) -> AsyncThrowingStream<Data, Error> {
+    ) -> UpstreamByteStream {
         return AsyncThrowingStream { continuation in
             let task = session.dataTask(with: request)
             let taskID = task.taskIdentifier
             lock.lock()
             tasks[taskID] = TaskState(
-                mode: .stream(continuation: continuation, onResponseHeaders: onResponseHeaders),
+                mode: .stream(continuation: continuation, budget: budget, onResponseHeaders: onResponseHeaders),
                 endpoint: .generate,
-                diagnostics: UpstreamDiagnostics(accountID: accountID, requestID: requestID)
+                diagnostics: UpstreamDiagnostics(accountID: accountID, requestID: requestID),
+                transport: transport
             )
             lock.unlock()
             continuation.onTermination = { [weak self] _ in
                 self?.cancelStreamTask(taskID)
                 task.cancel()
+            }
+            guard !Task.isCancelled, transport?.canSend != false else {
+                continuation.finish(throwing: CancellationError())
+                return
             }
             task.resume()
         }
@@ -1209,9 +1367,18 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
         lock.lock()
         let removed = tasks.removeValue(forKey: taskID)
         lock.unlock()
-        if case .stream(let continuation, _) = removed?.mode {
+        if case .stream(let continuation, _, _) = removed?.mode {
             continuation.finish()
         }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64, totalBytesExpectedToSend: Int64
+    ) {
+        guard totalBytesExpectedToSend > 0, totalBytesSent >= totalBytesExpectedToSend else { return }
+        let transport = lock.withLock { tasks[task.taskIdentifier]?.transport }
+        transport?.didSend()
     }
 
     func urlSession(
@@ -1227,8 +1394,9 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
         if var state = tasks[dataTask.taskIdentifier] {
             state.statusCode = code
             state.response = http
+            if http != nil, code >= 200 { state.transport?.didSend() }
             tasks[dataTask.taskIdentifier] = state
-            if case .stream(_, let onHeaders) = state.mode, http != nil {
+            if case .stream(_, _, let onHeaders) = state.mode, http != nil {
                 headerCallback = onHeaders
             }
         }
@@ -1240,13 +1408,13 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        var streamYield: AsyncThrowingStream<Data, Error>.Continuation?
+        var streamYield: (UpstreamByteStream.Continuation, StreamBufferBudget)?
         lock.lock()
         if var state = tasks[dataTask.taskIdentifier] {
             switch state.mode {
-            case .stream(let continuation, _):
+            case .stream(let continuation, let budget, _):
                 if state.statusCode >= 200 && state.statusCode < 300 {
-                    streamYield = continuation
+                    streamYield = (continuation, budget)
                 } else if state.buffer.count < 256 * 1024 {
                     state.buffer.append(data)
                     tasks[dataTask.taskIdentifier] = state
@@ -1259,7 +1427,13 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
             }
         }
         lock.unlock()
-        streamYield?.yield(data)
+        if let (continuation, budget) = streamYield {
+            do {
+                continuation.yield(try budget.enqueue(data))
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
@@ -1285,8 +1459,9 @@ private final class AccountSessionMultiplexer: NSObject, URLSessionDataDelegate,
         }
 
         switch state.mode {
-        case .stream(let continuation, _):
-            if let error {
+        case .stream(let continuation, _, _):
+            if let error, state.response == nil || (200..<300).contains(state.statusCode)
+                || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 continuation.finish(throwing: error)
                 return
             }

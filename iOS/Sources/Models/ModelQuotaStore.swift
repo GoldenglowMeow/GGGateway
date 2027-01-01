@@ -55,6 +55,10 @@ enum QuotaRestrictionKind: Equatable, Sendable {
     case requests
     case tokens
     case both
+    case mixed
+
+    var restrictsRequests: Bool { self == .requests || self == .both }
+    var restrictsTokens: Bool { self == .tokens || self == .both }
 }
 
 struct AccountModelQuotaStat: Identifiable, Equatable, Sendable {
@@ -158,16 +162,31 @@ final class ModelQuotaStore: ObservableObject {
         var isImported: Bool = false
         var importedBaseline: [String: [String: ModelQuotaCap]] = [:]
         var overrides: [String: [String: ModelQuotaCap]] = [:]
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            importedBaseline = try c.decode([String: [String: ModelQuotaCap]].self, forKey: .importedBaseline)
+            overrides = try c.decode([String: [String: ModelQuotaCap]].self, forKey: .overrides)
+            isImported = try c.decodeIfPresent(Bool.self, forKey: .isImported) ?? !importedBaseline.isEmpty
+        }
+    }
+
+    private struct StorageError: LocalizedError {
+        var errorDescription: String? { "配额配置读取失败，原配置已保留，请重试。" }
     }
 
     enum ImportError: LocalizedError {
         case emptyClipboard
         case invalidJSON
+        case conflict
 
         var errorDescription: String? {
             switch self {
             case .emptyClipboard: return "剪贴板为空"
             case .invalidJSON: return "剪贴板内容不是有效的配额 JSON"
+            case .conflict: return "同一模型的配额上限不一致"
             }
         }
     }
@@ -175,16 +194,32 @@ final class ModelQuotaStore: ObservableObject {
     static let defaultsKey = "com.gggateway.app.modelQuotas.v1"
 
     @Published private(set) var state: PersistedState
+    @Published private(set) var readFailed = false
 
     private let userDefaults: UserDefaults
 
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
-        if let data = userDefaults.data(forKey: Self.defaultsKey),
-           let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) {
-            self.state = decoded
-        } else {
+        do {
+            self.state = try Self.load(userDefaults)
+        } catch {
+            // The fallback is display-only until the original configuration can be decoded.
             self.state = PersistedState()
+            self.readFailed = true
+        }
+    }
+
+    private static func load(_ defaults: UserDefaults) throws -> PersistedState {
+        guard let value = defaults.object(forKey: defaultsKey) else { return PersistedState() }
+        guard let data = value as? Data,
+              let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) else { throw StorageError() }
+        return decoded
+    }
+
+    func requireReadable() throws {
+        if readFailed {
+            state = try Self.load(userDefaults)
+            readFailed = false
         }
     }
 
@@ -297,7 +332,8 @@ final class ModelQuotaStore: ObservableObject {
         models.filter { isModified(upstreamModel: $0, tier: tier) }.count
     }
 
-    func setCap(_ newCap: ModelQuotaCap, for upstreamModel: String, tier: AccountTier) {
+    func setCap(_ newCap: ModelQuotaCap, for upstreamModel: String, tier: AccountTier) throws {
+        try requireReadable()
         let canonical = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel)
         guard !canonical.isEmpty, !PlaygroundModelCatalog.isExcludedAlias(canonical) else { return }
         let effectiveTier = tier.quotaTier
@@ -317,10 +353,11 @@ final class ModelQuotaStore: ObservableObject {
             next.overrides[effectiveTier.rawValue, default: [:]][canonical] = clamped
         }
         next.isImported = !next.importedBaseline.isEmpty
-        save(next)
+        try save(next)
     }
 
-    func restoreDefault(for upstreamModel: String, tier: AccountTier) {
+    func restoreDefault(for upstreamModel: String, tier: AccountTier) throws {
+        try requireReadable()
         let canonical = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel)
         let effectiveTier = tier.quotaTier
         var next = state
@@ -333,11 +370,12 @@ final class ModelQuotaStore: ObservableObject {
             next.overrides.removeValue(forKey: effectiveTier.rawValue)
         }
         next.isImported = !next.importedBaseline.isEmpty
-        save(next)
+        try save(next)
     }
 
-    func restoreAllDefaults() {
-        save(PersistedState())
+    func restoreAllDefaults() throws {
+        try requireReadable()
+        try save(PersistedState())
     }
 
     func exportJSON(models: [String]) -> String {
@@ -370,12 +408,14 @@ final class ModelQuotaStore: ObservableObject {
     }
 
     func previewImport(jsonString: String, knownModels: [String]) throws -> QuotaImportPreview {
+        try requireReadable()
         let trimmed = jsonString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ImportError.emptyClipboard }
         guard let root = try? JSONValue.parse(trimmed),
               let rootObj = root.objectValue else {
             throw ImportError.invalidJSON
         }
+        if let version = rootObj["version"], !version.isNull, version.intValue != 1 { throw ImportError.invalidJSON }
         let tiersNode = rootObj["tiers"]?.objectValue ?? rootObj
         var parsedTiers: [String: [String: ModelQuotaCap]] = [:]
         var diffs: [QuotaImportDiffItem] = []
@@ -412,6 +452,10 @@ final class ModelQuotaStore: ObservableObject {
                 guard matchedAny else { continue }
 
                 let newCap = ModelQuotaCap(maxRequests: nextReq, maxTokens: nextTok)
+                if let previous = parsedTiers[tier.rawValue]?[upstream] {
+                    guard previous == newCap else { throw ImportError.conflict }
+                    continue
+                }
                 parsedTiers[tier.rawValue, default: [:]][upstream] = newCap
                 let display = PlaygroundModelCatalog.canonicalDisplayModel(upstream)
                 if nextReq != current.maxRequests {
@@ -434,7 +478,8 @@ final class ModelQuotaStore: ObservableObject {
         return QuotaImportPreview(parsedTiers: parsedTiers, changes: diffs)
     }
 
-    func applyImport(_ preview: QuotaImportPreview) {
+    func applyImport(_ preview: QuotaImportPreview) throws {
+        try requireReadable()
         var next = state
         for (tierRaw, modelCaps) in preview.parsedTiers {
             let tier = AccountTier(rawOrLegacy: tierRaw)
@@ -454,7 +499,7 @@ final class ModelQuotaStore: ObservableObject {
             }
         }
         next.isImported = !next.importedBaseline.isEmpty
-        save(next)
+        try save(next)
     }
 
     func computeModelStats(
@@ -485,6 +530,8 @@ final class ModelQuotaStore: ObservableObject {
             return accounts
         }()
 
+        // The detail sheet computes the full comparison separately.
+        let scopedUsage = scopedAccountID.map { id in usageByAccount.filter { $0.key == id } } ?? usageByAccount
         var usedRows: [ModelQuotaRowStat] = []
         var unusedRows: [ModelQuotaRowStat] = []
 
@@ -492,13 +539,13 @@ final class ModelQuotaStore: ObservableObject {
             let row = buildRowStat(
                 upstreamModel: upstream,
                 targetAccounts: targetAccounts,
-                allAccounts: accounts,
+                allAccounts: targetAccounts,
                 catalogEntries: catalogEntries,
                 usesDefaults: usesDefaults,
                 accountModels: accountModels,
                 accountLabels: accountLabels,
                 accountTiers: accountTiers,
-                usageByAccount: usageByAccount,
+                usageByAccount: scopedUsage,
                 period: period,
                 scopedAccountID: scopedAccountID,
                 isSingleAccount: scopedAccountID != nil,
@@ -514,11 +561,38 @@ final class ModelQuotaStore: ObservableObject {
 
         usedRows.sort { a, b in
             if a.isRestricted != b.isRestricted { return a.isRestricted && !b.isRestricted }
-            if abs(a.urgency - b.urgency) > 0.0001 { return a.urgency > b.urgency }
+            if a.urgency != b.urgency { return a.urgency > b.urgency }
             if a.calls != b.calls { return a.calls > b.calls }
             return a.displayModel < b.displayModel
         }
         return (usedRows, unusedRows)
+    }
+
+    static func cycleAccounts(
+        accounts: [AccountProfile],
+        usage: [UUID: [String: ModelCycleUsage]],
+        labels: [UUID: String],
+        tiers: [UUID: AccountTier],
+        period: QuotaPeriod
+    ) -> [AccountProfile] {
+        var result = accounts
+        if period.isPrevious {
+            for index in result.indices {
+                if let tier = ModelCycleUsage.latestTier(in: usage[result[index].id]) {
+                    result[index].session.accountTier = tier
+                }
+            }
+        }
+        let existing = Set(accounts.map(\.id))
+        let extra = usage.keys.filter { !existing.contains($0) && usage[$0]?.isEmpty == false }
+        for id in extra.sorted(by: { (labels[$0] ?? "") < (labels[$1] ?? "") }) {
+            let models = usage[id]
+            let name = labels[id] ?? models?.values.first(where: { !$0.lastKnownLabel.isEmpty })?.lastKnownLabel ?? "历史账号"
+            var session = StoredSession()
+            session.accountTier = ModelCycleUsage.latestTier(in: models) ?? tiers[id] ?? .unknown
+            result.append(AccountProfile(id: id, label: name, isEnabled: false, session: session))
+        }
+        return result
     }
 
     func buildRowStat(
@@ -537,35 +611,16 @@ final class ModelQuotaStore: ObservableObject {
         storageUnavailable: Bool = false,
         now: Date = .now
     ) -> ModelQuotaRowStat {
-        var detailProfiles = allAccounts.isEmpty ? targetAccounts : allAccounts
-        var historicalIDs: Set<UUID> = []
-        let existingIDs = Set(detailProfiles.map(\.id))
-        for (accID, modelMap) in usageByAccount where !existingIDs.contains(accID) && !modelMap.isEmpty {
-            historicalIDs.insert(accID)
-            let anyUsage = modelMap[upstreamModel] ?? modelMap.values.first
-            let restoredLabel = accountLabels[accID]
-                ?? (anyUsage?.lastKnownLabel).flatMap({ $0.isEmpty ? nil : $0 })
-                ?? "历史账号"
-            let restoredTier = ModelCycleUsage.latestTier(in: modelMap)
-                ?? accountTiers[accID]
-                ?? .unknown
-            var session = StoredSession()
-            session.accountTier = restoredTier
-            detailProfiles.append(AccountProfile(
-                id: accID,
-                label: restoredLabel,
-                isEnabled: false,
-                session: session
-            ))
-        }
-
+        let source = allAccounts.isEmpty ? targetAccounts : allAccounts
+        let detailProfiles = Self.cycleAccounts(accounts: source, usage: usageByAccount, labels: accountLabels,
+                                               tiers: accountTiers, period: period)
+        let historicalIDs = detailProfiles.dropFirst(source.count).map(\.id)
         let allPerAccount = detailProfiles.map { account in
-            let cycleAccountTier = ModelCycleUsage.latestTier(in: usageByAccount[account.id])
             return accountStat(
                 for: account,
                 upstreamModel: upstreamModel,
                 usage: usageByAccount[account.id]?[upstreamModel],
-                historicalCycleTier: cycleAccountTier,
+                historicalCycleTier: account.session.accountTier,
                 period: period,
                 catalogEntries: catalogEntries,
                 usesDefaults: usesDefaults,
@@ -577,7 +632,7 @@ final class ModelQuotaStore: ObservableObject {
             if a.isRestricted != b.isRestricted { return a.isRestricted && !b.isRestricted }
             let ua = max(a.rawRequestRatio, a.rawTokenRatio * 0.85)
             let ub = max(b.rawRequestRatio, b.rawTokenRatio * 0.85)
-            if abs(ua - ub) > 0.0001 { return ua > ub }
+            if ua != ub { return ua > ub }
             return a.calls > b.calls
         }
 
@@ -631,70 +686,24 @@ final class ModelQuotaStore: ObservableObject {
         var rem = 0
         var activeEligibleCount = 0
         var restrictedActiveCount = 0
-        var retryableRestrictedCount = 0
+        var hasRestrictedInScope = false
+        var hasRequestOnlyLimit = false
+        var hasTokenOnlyLimit = false
+        var hasRetryableLimit = false
         var hasUnknownCapReq = false
         var hasUnknownCapTok = false
         var hasUnknownRemReq = false
 
+        let currentCycle = !period.isPrevious
         for item in scopedPerAccount {
             calls = RequestRecord.add(calls, item.calls)
             tokens = RequestRecord.add(tokens, item.tokens)
             exactCalls += Double(item.calls)
             exactTokens += Double(item.tokens)
-            if period.isPrevious {
-                if item.capRequests < 0 {
-                    hasUnknownCapReq = true
-                } else {
-                    capR = RequestRecord.add(capR, item.capRequests)
-                    solidR = RequestRecord.add(solidR, item.solidRequests)
-                    lockedR = RequestRecord.add(lockedR, item.lockedRequests)
-                    exactCapR += Double(item.capRequests)
-                    exactSolidR += Double(item.solidRequests)
-                    exactLockedR += Double(item.lockedRequests)
-                }
-                if item.capTokens < 0 {
-                    hasUnknownCapTok = true
-                } else {
-                    capT = RequestRecord.add(capT, item.capTokens)
-                    solidT = RequestRecord.add(solidT, item.solidTokens)
-                    lockedT = RequestRecord.add(lockedT, item.lockedTokens)
-                    exactCapT += Double(item.capTokens)
-                    exactSolidT += Double(item.solidTokens)
-                    exactLockedT += Double(item.lockedTokens)
-                }
-                if item.capRequests != 0 || item.calls > 0 || item.isRestricted {
-                    activeEligibleCount += 1
-                    if item.isRestricted { restrictedActiveCount += 1 }
-                }
-            } else if item.isSchedulable && item.isEligible {
-                if item.capRequests < 0 {
-                    hasUnknownCapReq = true
-                    if !item.isRestricted { hasUnknownRemReq = true }
-                } else {
-                    capR = RequestRecord.add(capR, item.capRequests)
-                    solidR = RequestRecord.add(solidR, item.solidRequests)
-                    lockedR = RequestRecord.add(lockedR, item.lockedRequests)
-                    exactCapR += Double(item.capRequests)
-                    exactSolidR += Double(item.solidRequests)
-                    exactLockedR += Double(item.lockedRequests)
-                    rem = RequestRecord.add(rem, item.remainingRequests)
-                }
-                if item.capTokens < 0 {
-                    hasUnknownCapTok = true
-                } else {
-                    capT = RequestRecord.add(capT, item.capTokens)
-                    solidT = RequestRecord.add(solidT, item.solidTokens)
-                    lockedT = RequestRecord.add(lockedT, item.lockedTokens)
-                    exactCapT += Double(item.capTokens)
-                    exactSolidT += Double(item.solidTokens)
-                    exactLockedT += Double(item.lockedTokens)
-                }
-                activeEligibleCount += 1
-                if item.isRestricted {
-                    restrictedActiveCount += 1
-                    if item.retryableAfterLimit { retryableRestrictedCount += 1 }
-                }
-            } else if item.calls > 0 || item.tokens > 0 {
+            if item.isRestricted { hasRestrictedInScope = true }
+            // An inactive account still contributes what it used, but adds no spare capacity.
+            if currentCycle && (!item.isSchedulable || !item.isEligible) {
+                if item.calls <= 0 && item.tokens <= 0 { continue }
                 capR = RequestRecord.add(capR, item.calls)
                 capT = RequestRecord.add(capT, item.tokens)
                 solidR = RequestRecord.add(solidR, item.calls)
@@ -703,13 +712,49 @@ final class ModelQuotaStore: ObservableObject {
                 exactCapT += Double(item.tokens)
                 exactSolidR += Double(item.calls)
                 exactSolidT += Double(item.tokens)
+                continue
+            }
+            if item.capRequests < 0 {
+                hasUnknownCapReq = true
+                if currentCycle && !item.isRestricted { hasUnknownRemReq = true }
+            } else {
+                capR = RequestRecord.add(capR, item.capRequests)
+                solidR = RequestRecord.add(solidR, item.solidRequests)
+                lockedR = RequestRecord.add(lockedR, item.lockedRequests)
+                exactCapR += Double(item.capRequests)
+                exactSolidR += Double(item.solidRequests)
+                exactLockedR += Double(item.lockedRequests)
+                if currentCycle { rem = RequestRecord.add(rem, item.remainingRequests) }
+            }
+            if item.capTokens < 0 {
+                hasUnknownCapTok = true
+            } else {
+                capT = RequestRecord.add(capT, item.capTokens)
+                solidT = RequestRecord.add(solidT, item.solidTokens)
+                lockedT = RequestRecord.add(lockedT, item.lockedTokens)
+                exactCapT += Double(item.capTokens)
+                exactSolidT += Double(item.solidTokens)
+                exactLockedT += Double(item.lockedTokens)
+            }
+            if !currentCycle && item.capRequests == 0 && item.calls <= 0 && !item.isRestricted { continue }
+            activeEligibleCount += 1
+            if item.isRestricted {
+                restrictedActiveCount += 1
+                if item.restriction == .requests { hasRequestOnlyLimit = true }
+                if item.restriction == .tokens { hasTokenOnlyLimit = true }
+                if currentCycle && item.retryableAfterLimit { hasRetryableLimit = true }
             }
         }
 
         let allRestricted = activeEligibleCount > 0 && restrictedActiveCount == activeEligibleCount
-        let hasRestrictedInScope = scopedPerAccount.contains(where: \.isRestricted)
-        let restriction: QuotaRestrictionKind = allRestricted ? .both : .none
-        let poolRetryable = allRestricted && retryableRestrictedCount > 0
+        let restriction: QuotaRestrictionKind = {
+            guard allRestricted else { return .none }
+            if hasRequestOnlyLimit && hasTokenOnlyLimit { return .mixed }
+            if hasRequestOnlyLimit { return .requests }
+            if hasTokenOnlyLimit { return .tokens }
+            return .both
+        }()
+        let poolRetryable = allRestricted && hasRetryableLimit
         let finalCapR = hasUnknownCapReq ? -1 : capR
         let finalCapT = hasUnknownCapTok ? -1 : capT
         let finalExactCapR = hasUnknownCapReq ? -1.0 : exactCapR
@@ -796,64 +841,20 @@ final class ModelQuotaStore: ObservableObject {
         }()
 
         let isRestricted = restriction != .none
-        if !eligible && calls == 0 && tokens == 0 && !isRestricted {
-            return AccountModelQuotaStat(
-                accountID: account.id,
-                accountLabel: account.label,
-                accountTier: effectiveTier,
-                isSchedulable: schedulable,
-                isEligible: false,
-                calls: 0,
-                tokens: 0,
-                capRequests: 0,
-                capTokens: 0,
-                solidRequests: 0,
-                lockedRequests: 0,
-                solidTokens: 0,
-                lockedTokens: 0,
-                remainingRequests: 0,
-                restriction: .none,
-                retryableAfterLimit: false,
-                overCapWithoutRestriction: false
-            )
-        }
-
-        let modelCap = cap(for: canonical, tier: effectiveTier)
+        let hasUsageOrRestriction = calls != 0 || tokens != 0 || isRestricted
+        let modelCap = eligible || hasUsageOrRestriction ? cap(for: canonical, tier: effectiveTier) : .unavailable
         let solidR = modelCap.maxRequests < 0 ? 0 : min(modelCap.maxRequests, calls)
         let solidT = modelCap.maxTokens < 0 ? 0 : min(modelCap.maxTokens, tokens)
 
-        if !period.isPrevious && (!schedulable || !eligible) {
-            let lockedR = (isRestricted && modelCap.maxRequests >= 0) ? max(0, modelCap.maxRequests - solidR) : 0
-            let lockedT = (isRestricted && modelCap.maxTokens >= 0) ? max(0, modelCap.maxTokens - solidT) : 0
-            return AccountModelQuotaStat(
-                accountID: account.id,
-                accountLabel: account.label,
-                accountTier: effectiveTier,
-                isSchedulable: schedulable,
-                isEligible: eligible,
-                calls: calls,
-                tokens: tokens,
-                capRequests: modelCap.maxRequests,
-                capTokens: modelCap.maxTokens,
-                solidRequests: solidR,
-                lockedRequests: lockedR,
-                solidTokens: solidT,
-                lockedTokens: lockedT,
-                remainingRequests: 0,
-                restriction: restriction,
-                retryableAfterLimit: retryableAfterLimit,
-                overCapWithoutRestriction: false
-            )
-        }
-
         let lockedR = (isRestricted && modelCap.maxRequests >= 0) ? max(0, modelCap.maxRequests - solidR) : 0
         let lockedT = (isRestricted && modelCap.maxTokens >= 0) ? max(0, modelCap.maxTokens - solidT) : 0
+        let canUseRemaining = !period.isPrevious && schedulable && eligible && !isRestricted
         let rem: Int = {
-            if period.isPrevious || isRestricted { return 0 }
+            guard canUseRemaining else { return 0 }
             if modelCap.maxRequests < 0 { return -1 }
             return max(0, modelCap.maxRequests - calls)
         }()
-        let overCap = !period.isPrevious && !isRestricted && (
+        let overCap = canUseRemaining && (
             (modelCap.maxRequests > 0 && calls >= modelCap.maxRequests)
                 || (modelCap.maxTokens > 0 && tokens >= modelCap.maxTokens)
         )
@@ -887,16 +888,26 @@ final class ModelQuotaStore: ObservableObject {
         accountModels: [UUID: [PlaygroundCatalogModel]]
     ) -> Bool {
         if PlaygroundModelCatalog.isExcludedAlias(upstreamModel) { return false }
-        if let cached = accountModels[account.id], !cached.isEmpty {
-            return cached.contains {
-                $0.upstreamModel == upstreamModel && $0.isAvailable(to: account.session.accountTier)
-            }
+        if let own = accountModels[account.id]?.first(where: { $0.upstreamModel == upstreamModel }) {
+            return own.isAvailable(to: account.session.accountTier)
         }
+        // A partial catalog can still fall back to a known built-in for
+        // direct requests. Apply the same tier policy to its balance.
         if let entry = catalogEntries.first(where: { $0.model.upstreamModel == upstreamModel }) {
-            return entry.accepts(account, usesDefaults: usesDefaults, cachedModels: nil)
+            if PlaygroundModelCatalog.baseModels.contains(where: { $0.upstreamModel == upstreamModel }) {
+                return entry.model.isAvailable(to: account.session.accountTier) && account.supportsTierPriority(for: upstreamModel)
+            }
+            return entry.accepts(account, usesDefaults: usesDefaults, cachedModels: accountModels[account.id])
         }
         guard PlaygroundModelCatalog.resolve(upstreamModel) != nil else { return false }
         return account.supportsTierPriority(for: upstreamModel)
+    }
+
+    // 配额设置只列目录和内置模型。历史用量和冷却记录仍参与额度统计。
+    static func quotaSettingsModels(catalogEntries: [PlaygroundCatalogEntry]) -> [String] {
+        orderedUniqueUpstreamModels(
+            catalogEntries.map(\.model.upstreamModel), usageByAccount: [:], accounts: []
+        )
     }
 
     static func orderedUniqueUpstreamModels(
@@ -952,10 +963,9 @@ final class ModelQuotaStore: ObservableObject {
         return nil
     }
 
-    private func save(_ next: PersistedState) {
+    private func save(_ next: PersistedState) throws {
+        let data = try JSONEncoder().encode(next)
+        userDefaults.set(data, forKey: Self.defaultsKey)
         state = next
-        if let data = try? JSONEncoder().encode(next) {
-            userDefaults.set(data, forKey: Self.defaultsKey)
-        }
     }
 }

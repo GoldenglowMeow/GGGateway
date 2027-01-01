@@ -30,6 +30,10 @@ final class MakerSuiteHTTPErrorTests: XCTestCase {
             XCTAssertEqual(daily.dailyQuotas.first?.limit, limit)
             XCTAssertEqual(daily.dailyQuotas.first?.resetsAt, Date(timeIntervalSince1970: 1_795_075_200))
             let beforeReset = Date(timeIntervalSince1970: 1_795_075_140)
+            var noDaily = RetryPolicy()
+            noDaily.dailyCooldown = false
+            XCTAssertNil(daily.modelCooldown(for: "gemini-test", now: beforeReset, policy: noDaily))
+            XCTAssertNotNil(daily.modelCooldown(for: "other", now: beforeReset, policy: noDaily))
             XCTAssertEqual(daily.modelCooldown(for: "gemini-test", now: beforeReset)?.until,
                            daily.dailyQuotas.first?.resetsAt)
         }
@@ -253,7 +257,8 @@ final class MakerSuiteHTTPErrorTests: XCTestCase {
         let limited = MakerSuiteHTTPError(statusCode: 429, rawBody: rpcError(8, "Resource exhausted", details: [info]))
 
         XCTAssertEqual(demand.kind, .highDemand)
-        XCTAssertEqual(routingGlitch404.kind, .highDemand)
+        XCTAssertEqual(routingGlitch404.kind, .routing)
+        XCTAssertEqual(routingGlitch404.retryCause(for: "gemma-4-26b-a4b-it"), .service)
         XCTAssertNil(routingGlitch404.modelCooldown(for: "gemma-4-26b-a4b-it"))
         XCTAssertEqual(MakerSuiteRetryAction(failure: routingGlitch404, hasOutput: false, authRefreshUsed: false, retriesRemaining: 1), .retrySameAccount)
         XCTAssertEqual(MakerSuiteRetryAction(failure: real404, hasOutput: false, authRefreshUsed: false, retriesRemaining: 1), .rejectRequest)
@@ -283,11 +288,60 @@ final class MakerSuiteHTTPErrorTests: XCTestCase {
         }
     }
 
+    func testIndependentRetryAndCooldownPolicy() throws {
+        let config = try JSONDecoder().decode(ProxyConfig.self, from: Data(#"{"autoRetryEnabled":true,"autoRetryCount":10}"#.utf8))
+        var policy = config.retryPolicy
+        XCTAssertEqual(config.autoRetryCount, 10)
+        XCTAssertEqual(policy[.service], .retrySwitch)
+        XCTAssertEqual(policy[.disconnect], .retry)
+        XCTAssertEqual(policy[.daily], .switchAccount)
+        XCTAssertTrue(policy.canSwitch(1))
+        policy.maxAttempts = 2
+        policy.maxAccounts = 2
+        XCTAssertFalse(policy.canAttempt(2))
+        XCTAssertFalse(policy.canSwitch(2))
+        XCTAssertTrue(policy.canSwitch(1))
+        let server = MakerSuiteHTTPError(statusCode: 503, rawBody: "Unavailable")
+        XCTAssertEqual(server.retryCause(for: "model"), .service)
+        XCTAssertEqual(MakerSuiteRetryAction(failure: server, hasOutput: false, authRefreshUsed: false,
+                                             retriesRemaining: 1, action: policy[.service]), .retrySameAccount)
+        XCTAssertEqual(MakerSuiteRetryAction(failure: server, hasOutput: true, authRefreshUsed: false,
+                                             retriesRemaining: 1, action: policy[.service]), .stopAfterOutput)
+        policy.serviceSeconds = 0
+        XCTAssertNil(server.modelCooldown(for: "model", policy: policy))
+        policy[.service] = .stop
+        var saved = config
+        saved.retryPolicy = policy
+        let restored = try JSONDecoder().decode(ProxyConfig.self, from: JSONEncoder().encode(saved))
+        XCTAssertEqual(restored.retryPolicy, policy)
+        let hint = RetryAfterHint()
+        hint.receive(["retry-after": "Sun, 06 Nov 1994 08:49:37 GMT"], now: Date(timeIntervalSince1970: 784111768.25))
+        XCTAssertEqual(hint.value, 9)
+        XCTAssertEqual(policy.waitMs(base: 5_000, number: 2, retryAfter: hint.value), 9_000)
+        XCTAssertNil(policy.waitMs(base: 0, number: 1, retryAfter: 61))
+        policy.interval = .exponential
+        XCTAssertEqual(policy.waitMs(base: 5_000, number: 5), 60_000)
+    }
+
     func testDecodesConfigWithoutRetrySettings() throws {
         let config = try JSONDecoder().decode(ProxyConfig.self, from: Data("{}".utf8))
         XCTAssertFalse(config.autoRetryEnabled)
         XCTAssertEqual(config.autoRetryCount, 1)
         XCTAssertEqual(config.autoRetryIntervalMilliseconds, 5_000)
+        XCTAssertEqual(config.retryPolicy[.other], .stop)
+    }
+
+    func testOtherRetryRulePreservesExistingRules() throws {
+        var old = RetryPolicy()
+        old[.service] = .switchAccount
+        let decoder = JSONDecoder()
+        var loaded = try decoder.decode(RetryPolicy.self, from: JSONEncoder().encode(old))
+        XCTAssertEqual(loaded[.other], .stop)
+        loaded[.other] = .retrySwitch
+        let saved = try decoder.decode(RetryPolicy.self, from: JSONEncoder().encode(loaded))
+        XCTAssertEqual(saved[.service], .switchAccount)
+        XCTAssertEqual(saved[.other], .retrySwitch)
+        XCTAssertEqual(MakerSuiteClient.UpstreamError.httpError(MakerSuiteHTTPError(statusCode: 499, rawBody: "Remote closed")).statusCode, 502)
     }
 
     func testRetryCountDoesNotEnableRetriesWithoutTheSwitch() throws {

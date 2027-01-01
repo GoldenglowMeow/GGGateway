@@ -125,6 +125,147 @@ final class RawTrafficStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
     }
 
+    func testPreviewAndSelectedRequestRoundTripAcrossUTF8Boundaries() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = RawTrafficStore(directory: directory, maxStorageMB: 8, retentionHours: 24)
+        let base = String(repeating: "a", count: CaptureFile.previewBytes + 3)
+        let tail = String(repeating: "🙂中\n\\\"/\u{0001}", count: 18_000)
+        let client = base + tail
+        let first = base + "图" + tail
+        let last = base + "照片" + tail
+        store.saveCapture(
+            category: .chat, method: "POST", clientPath: "/test", protocolKind: .openAI, model: "test",
+            stream: true, httpStatus: 200, durationMs: 42, clientRequestBody: client, upstreamWireBody: last,
+            upstreamRounds: [
+                .init(number: 1, wireBody: first, rawResponse: "first"),
+                .init(number: 7, wireBody: last, rawResponse: "last")
+            ], clientRawResponse: "ok", errorMessage: nil
+        )
+        _ = await store.loadEntry(id: "flush")
+        let file = try XCTUnwrap(try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .first { $0.pathExtension == "json" })
+        let id = file.deletingPathExtension().lastPathComponent
+        let reopened = RawTrafficStore(directory: directory, maxStorageMB: 8, retentionHours: 24)
+        let loaded = await reopened.loadPreview(id: id)
+        let preview = try XCTUnwrap(loaded)
+        XCTAssertLessThanOrEqual(preview.clientRequestBody.utf8.count, CaptureFile.previewBytes + 4)
+        XCTAssertFalse(preview.clientRequestBody.contains("\u{fffd}"))
+        XCTAssertEqual(preview.upstreamRounds?.map(\.rawResponse), ["first", "last"])
+        let clientCopy = await reopened.fullRequest(id: id, key: CaptureFile.client, prefix: preview.clientRequestBody)
+        XCTAssertEqual(clientCopy, client)
+        for round in try XCTUnwrap(preview.upstreamRounds) {
+            let copy = await reopened.fullRequest(id: id, key: CaptureFile.round(round.number), prefix: round.wireBody)
+            XCTAssertEqual(copy, round.number == 1 ? first : last)
+        }
+        let full = await reopened.loadEntry(id: id)
+        XCTAssertEqual(full?.upstreamWireBody, last)
+        XCTAssertEqual(full?.clientRequestBody, client)
+        let exported = await reopened.loadEntryData(id: id)
+        let json = try JSONSerialization.jsonObject(with: XCTUnwrap(exported)) as? [String: Any]
+        XCTAssertEqual(json?["upstreamWireBody"] as? String, last)
+        XCTAssertEqual(json?["clientRequestBody"] as? String, client)
+        XCTAssertNil(json?["requestTails"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).allSatisfy { !$0.hasSuffix(".pending") })
+    }
+
+    private func largeCapture(in directory: URL) async throws -> (RawTrafficStore, URL) {
+        let store = RawTrafficStore(directory: directory, maxStorageMB: 4, retentionHours: 24)
+        store.saveCapture(
+            category: .chat, method: "POST", clientPath: "/test", protocolKind: .openAI, model: "test",
+            stream: true, httpStatus: 200, durationMs: 42, clientRequestBody: String(repeating: "A", count: 200_000),
+            clientRawResponse: "ok", errorMessage: nil
+        )
+        _ = await store.loadEntry(id: "flush")
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        return (store, try XCTUnwrap(files.first { $0.pathExtension == "json" }))
+    }
+
+    func testTruncatedTailCannotSurviveIndexRebuildAsAValidPreview() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (_, file) = try await largeCapture(in: directory)
+        let data = try Data(contentsOf: file)
+        let newline = try XCTUnwrap(data.firstIndex(of: 10))
+        try data.prefix(newline + 32).write(to: file)
+        let reopened = RawTrafficStore(directory: directory, maxStorageMB: 4, retentionHours: 24)
+        let preview = await reopened.loadPreview(id: file.deletingPathExtension().lastPathComponent)
+        XCTAssertNil(preview)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    func testCopyValidatesDamagedTailWithoutRemovingValidCaptureOnReadFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (store, file) = try await largeCapture(in: directory)
+        let id = file.deletingPathExtension().lastPathComponent
+        let preview = await store.loadPreview(id: id)
+        let prefix = try XCTUnwrap(preview).clientRequestBody
+        let wrongRound = await store.fullRequest(id: id, key: CaptureFile.round(7), prefix: prefix)
+        XCTAssertNil(wrongRound)
+        let moved = file.appendingPathExtension("unavailable")
+        try FileManager.default.moveItem(at: file, to: moved)
+        let unreadable = await store.fullRequest(id: id, key: CaptureFile.client, prefix: prefix)
+        XCTAssertNil(unreadable)
+        try FileManager.default.moveItem(at: moved, to: file)
+        let restored = await store.fullRequest(id: id, key: CaptureFile.client, prefix: prefix)
+        XCTAssertEqual(restored?.utf8.count, 200_000)
+
+        // Keep valid JSON and the closing braces, but remove the required client tail.
+        var damaged = try Data(contentsOf: file)
+        let key = try XCTUnwrap(damaged.range(of: Data(#""client":"#.utf8)))
+        damaged.replaceSubrange(key, with: Data(#""broken":"#.utf8))
+        try damaged.write(to: file)
+        let failedCopy = await store.fullRequest(id: id, key: CaptureFile.client, prefix: prefix)
+        XCTAssertNil(failedCopy)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+        let removed = await store.loadPreview(id: id)
+        XCTAssertNil(removed)
+    }
+
+    func testCancelledExportCleansUpBeforePresentationAndKeepsOtherExport() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try await CaptureExportFile.prepare("keep", filename: "same.txt", root: directory)
+        let (stream, ready) = AsyncStream<URL>.makeStream()
+        let pending = Task<Void, Error> {
+            defer { ready.finish() }
+            let file = try await CaptureExportFile.prepare("discard", filename: "same.txt", root: directory)
+            defer { withExtendedLifetime(file) {} }
+            ready.yield(file.url)
+            try await Task.sleep(for: .seconds(30))
+        }
+        var iterator = stream.makeAsyncIterator()
+        let value = await iterator.next()
+        let second = try XCTUnwrap(value)
+        XCTAssertNotEqual(first.url, second)
+        pending.cancel()
+        do {
+            try await pending.value
+            XCTFail("Expected cancellation before presentation")
+        } catch is CancellationError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.deletingLastPathComponent().path))
+        XCTAssertEqual(try String(contentsOf: first.url, encoding: .utf8), "keep")
+    }
+
+    func testEscapingCanExceedBudgetWithoutEvictingEarlierCapture() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = RawTrafficStore(directory: directory, maxStorageMB: 1, retentionHours: 24)
+        for body in ["retained", String(repeating: "\"", count: 700_000)] {
+            store.saveCapture(category: .chat, method: "POST", clientPath: "/test", protocolKind: .openAI,
+                              model: "test", stream: false, httpStatus: 200, durationMs: 1,
+                              clientRequestBody: body, clientRawResponse: "", errorMessage: nil)
+        }
+        _ = await store.loadEntry(id: "flush")
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 2)
+        let file = try XCTUnwrap(files.first { $0.pathExtension == "json" })
+        let preview = await store.loadPreview(id: file.deletingPathExtension().lastPathComponent)
+        XCTAssertEqual(preview?.clientRequestBody, "retained")
+    }
+
     func testLargeRequestBodiesStayCompleteWhenSaved() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

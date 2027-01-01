@@ -6,6 +6,58 @@ final class UpstreamDiagnosticsTests: XCTestCase {
     let account = UUID(uuidString: "F86D4A00-1234-5678-90AB-CDEF01234567")!
     let request = "b7a661b6-65d4-40f0-83db-44013ae2e48b"
 
+    func testLoginDiagnosticsRetainOnlyPresenceAndCompareAtDispatch() {
+        final class Messages: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lines: [String] = []
+            func append(_ line: String) { lock.withLock { lines.append(line) } }
+            var all: [String] { lock.withLock { lines } }
+        }
+        let output = Messages()
+        let history = LoginDiagnostics { _, text in output.append(DiagnosticRedaction.sanitize(text)) }
+        let complete = "SID=x; HSID=x; SSID=x; __Secure-1PSID=x; __Secure-3PSID=x; SAPISID=x; __Secure-1PAPISID=x; __Secure-3PAPISID=x"
+        let partial = "SID=; SIDCC=x; private-name=private-value; SAPISID=a=b"
+        let context = UpstreamDiagnostics(accountID: account, requestID: request)
+        func begin(_ header: String, _ d: UpstreamDiagnostics, endpoint: UpstreamDiagnostics.Endpoint = .generate) -> @Sendable (Int) -> Void {
+            var outgoing = URLRequest(url: MakerSuiteClient.generateURL)
+            outgoing.setValue(header, forHTTPHeaderField: "Cookie")
+            outgoing.setValue("private-auth", forHTTPHeaderField: "Authorization")
+            outgoing.setValue("private-index", forHTTPHeaderField: "x-goog-authuser")
+            let finish = history.begin(outgoing, endpoint: endpoint, diagnostics: d)
+            return { finish($0, "Request is missing required authentication credential. private-payload") }
+        }
+        begin(complete, context)(200)
+        begin(complete, context)(200)
+        XCTAssertEqual(output.all.count, 1)
+        let pending = begin(partial, context)
+        begin(partial, context)(200)
+        pending(401)
+        let comparison = output.all.last ?? ""
+        XCTAssertTrue(comparison.contains("类型=missing"))
+        XCTAssertTrue(comparison.contains("上次成功[八项齐全") && comparison.contains("本次发出[缺 SID,__Secure-1PSID,__Secure-3PSID"))
+        begin(partial, context)(200)
+        XCTAssertEqual(output.all.count, 4)
+        begin(partial, context, endpoint: .tier)(401)
+        begin(partial, UpstreamDiagnostics(accountID: UUID()))(401)
+        begin(partial, UpstreamDiagnostics(accountID: account, revision: UUID()))(401)
+        XCTAssertTrue(output.all.suffix(3).allSatisfy { $0.contains("无记录") })
+        XCTAssertFalse(output.all.contains { $0.contains("private") || $0.contains("a=b") })
+    }
+
+    func testLoginDiagnosticsRespectCookieScopeAndExpiryWithoutChangingSession() {
+        var session = StoredSession()
+        session.cookies = [
+            AuthCookieRecord(name: "SID", value: "private", domain: "aistudio.google.com"),
+            AuthCookieRecord(name: "__Secure-1PSID", value: "private", expiresAt: 1),
+            AuthCookieRecord(name: "__Secure-3PSID", value: "private", path: "/unrelated"),
+            AuthCookieRecord(name: "SAPISID", value: "private")
+        ]
+        let before = session
+        XCTAssertEqual(LoginCookies(session: session), LoginCookies(header: "SAPISID=x"))
+        XCTAssertEqual(session, before)
+        XCTAssertTrue(session.hasSAPISID)
+    }
+
     func testTimeoutWithMissingTimestampsDoesNotGuessDNSOrTCP() throws {
         let context = UpstreamDiagnostics(accountID: account)
         let start = Date(timeIntervalSince1970: 100)

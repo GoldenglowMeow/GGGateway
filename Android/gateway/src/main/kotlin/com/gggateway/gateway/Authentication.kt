@@ -59,6 +59,7 @@ object CookieImport {
         val rows = when {
             json is JsonArray -> json.mapNotNull(::parseRow)
             json is JsonObject && json["cookies"] is JsonArray -> json["cookies"].items.mapNotNull(::parseRow)
+            json is JsonObject && json["name"].text != null && json["value"].text != null -> listOfNotNull(parseRow(json))
             json is JsonObject -> {
                 val header = json["cookie"].text ?: json["cookies"].text
                 if (header != null) fromHeader(header) else json.entries.mapNotNull { (key, field) ->
@@ -104,12 +105,13 @@ object CookieImport {
         }
 
     private fun parseRow(row: kotlinx.serialization.json.JsonElement): CookieSeed? {
+        if (row["partitionKey"].present != null || row["partitioned"].boolean == true) return null
         val name = row["name"].text?.trim() ?: return null
         val content = row["value"].text ?: return null
         val expirationDate = row["expirationDate"].number
         val expires = when {
             row["session"].boolean == true || expirationDate == 0.0 -> null
-            else -> expirationSeconds(expirationDate ?: row["expires"].number)
+            else -> expirationSeconds(expirationDate ?: row["expires"].number ?: row["expiresAt"].number)
         }
         val savedDomain = row["domain"].text?.trim()?.lowercase()?.takeIf(String::isNotEmpty) ?: ".google.com"
         val domain = when (row["hostOnly"].boolean) {

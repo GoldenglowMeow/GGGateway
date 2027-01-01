@@ -110,7 +110,38 @@ private struct DiagonalHatchStrip: View {
     }
 }
 
+private struct QuotaGaugeLabel: View {
+    let label: String
+    let usedText: String
+    let capText: String
+    let tone: Color?
+
+    var body: some View {
+        let name = Text(label)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(AppTheme.textMuted)
+        let amounts = (Text(usedText)
+            .fontWeight(.semibold)
+            .foregroundStyle(tone ?? AppTheme.textPrimary)
+            + Text(" / \(capText)")
+            .foregroundStyle(tone ?? AppTheme.textSecondary))
+            .font(.caption.monospacedDigit())
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                name
+                Spacer(minLength: 2)
+                amounts
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                name
+                amounts.fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct QuotaDualRowView: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     let title: String
     let isModelTitle: Bool
     var tierBadge: AccountTier? = nil
@@ -152,14 +183,14 @@ struct QuotaDualRowView: View {
 
     private var requestValueTone: Color? {
         if isRestricted {
-            return (restriction == .requests || restriction == .both) ? AppTheme.danger : nil
+            return restriction.restrictsRequests ? AppTheme.danger : nil
         }
         return (rawRequestRatio >= 0.8 || effectiveRequestRatio >= 0.8) ? AppTheme.warning : nil
     }
 
     private var tokenValueTone: Color? {
         if isRestricted {
-            return (restriction == .tokens || restriction == .both) ? AppTheme.danger : nil
+            return restriction.restrictsTokens ? AppTheme.danger : nil
         }
         return (rawTokenRatio >= 0.8 || effectiveTokenRatio >= 0.8) ? AppTheme.warning : nil
     }
@@ -167,7 +198,10 @@ struct QuotaDualRowView: View {
     var body: some View {
         HStack(spacing: 7) {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .center, spacing: 6) {
+                let headline = textSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                    : AnyLayout(HStackLayout(spacing: 6))
+                headline {
                     HStack(spacing: 6) {
                         Text(title)
                             .font(isModelTitle ? .system(.footnote, design: .monospaced).weight(.semibold) : .subheadline.weight(.semibold))
@@ -177,11 +211,11 @@ struct QuotaDualRowView: View {
                             GatewayTag(title: tierBadge.displayName, color: AppTheme.tierColor(for: tierBadge))
                         }
                     }
-                    Spacer(minLength: 4)
+                    if !textSize.isAccessibilitySize { Spacer(minLength: 4) }
                     rightHeadline
                 }
 
-                HStack(alignment: .center, spacing: 11) {
+                HStack(alignment: .bottom, spacing: 11) {
                     gaugeColumn(
                         label: "次数",
                         usedText: calls.formatted(),
@@ -190,7 +224,8 @@ struct QuotaDualRowView: View {
                         solid: effSolidReq,
                         locked: effLockedReq,
                         cap: effCapReq,
-                        rawRatio: rawRequestRatio
+                        rawRatio: rawRequestRatio,
+                        metricRestricted: restriction.restrictsRequests
                     )
 
                     Rectangle()
@@ -205,7 +240,8 @@ struct QuotaDualRowView: View {
                         solid: effSolidTok,
                         locked: effLockedTok,
                         cap: effCapTok,
-                        rawRatio: rawTokenRatio
+                        rawRatio: rawTokenRatio,
+                        metricRestricted: restriction.restrictsTokens
                     )
                 }
             }
@@ -277,30 +313,17 @@ struct QuotaDualRowView: View {
         solid: Double,
         locked: Double,
         cap: Double,
-        rawRatio: Double
+        rawRatio: Double,
+        metricRestricted: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(label)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(AppTheme.textMuted)
-                    .fixedSize()
-                Spacer(minLength: 2)
-                (Text(usedText)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(tone ?? AppTheme.textPrimary)
-                 + Text(" / \(capText)")
-                    .foregroundStyle(tone ?? AppTheme.textSecondary))
-                    .font(.caption.monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
+            QuotaGaugeLabel(label: label, usedText: usedText, capText: capText, tone: tone)
             QuotaHatchProgressBar(
                 solid: solid,
                 locked: locked,
                 cap: cap,
                 rawRatio: rawRatio,
-                isRowRestricted: isRestricted
+                isRowRestricted: metricRestricted
             )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -326,11 +349,12 @@ struct ModelQuotaListView: View {
             let usageMap = invocations.history.cycleModelUsage(
                 previous: period.isPrevious, live: server.liveInvocations, at: now
             )
-            let selectableAccounts = Self.mergedSelectableAccounts(
-                poolAccounts: pool.accounts,
-                usageMap: usageMap,
+            let selectableAccounts = ModelQuotaStore.cycleAccounts(
+                accounts: pool.accounts,
+                usage: usageMap,
                 labels: invocations.history.accountLabels,
-                tiers: invocations.history.accountTiers
+                tiers: invocations.history.accountTiers,
+                period: period
             )
             let effectiveSelectedID = selectedAccountID.flatMap { id in
                 selectableAccounts.contains(where: { $0.id == id }) ? id : nil
@@ -400,37 +424,16 @@ struct ModelQuotaListView: View {
         }
     }
 
-    static func mergedSelectableAccounts(
-        poolAccounts: [AccountProfile],
-        usageMap: [UUID: [String: ModelCycleUsage]],
-        labels: [UUID: String],
-        tiers: [UUID: AccountTier]
-    ) -> [AccountProfile] {
-        var out = poolAccounts
-        let existing = Set(poolAccounts.map(\.id))
-        let extraIDs = usageMap.keys.filter { !existing.contains($0) && !(usageMap[$0]?.isEmpty ?? true) }
-        for id in extraIDs.sorted(by: { (labels[$0] ?? "") < (labels[$1] ?? "") }) {
-            let modelMap = usageMap[id]
-            let sample = modelMap?.values.first
-            let name = labels[id] ?? (sample?.lastKnownLabel).flatMap({ $0.isEmpty ? nil : $0 }) ?? "历史账号"
-            let tier = ModelCycleUsage.latestTier(in: modelMap) ?? tiers[id] ?? .unknown
-            var session = StoredSession()
-            session.accountTier = tier
-            out.append(AccountProfile(id: id, label: name, isEnabled: false, session: session))
-        }
-        return out
-    }
-
     private func scopeControls(scopedAccount: AccountProfile?, selectableAccounts: [AccountProfile]) -> some View {
-        HStack(spacing: 8) {
+        let accountPicker = Group {
             Menu {
                 Button {
                     selectedAccountID = nil
                 } label: {
                     if scopedAccount == nil {
-                        Label("全部账号（\(pool.accounts.count)）", systemImage: "checkmark")
+                        Label("全部账号（\(selectableAccounts.count)）", systemImage: "checkmark")
                     } else {
-                        Text("全部账号（\(pool.accounts.count)）")
+                        Text("全部账号（\(selectableAccounts.count)）")
                     }
                 }
                 if !selectableAccounts.isEmpty {
@@ -462,7 +465,7 @@ struct ModelQuotaListView: View {
                     if let tier = scopedAccount?.session.accountTier, tier != .unknown {
                         GatewayTag(title: tier.displayName, color: AppTheme.tierColor(for: tier))
                     } else if scopedAccount == nil {
-                        Text("\(pool.accounts.count)")
+                        Text("\(selectableAccounts.count)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(AppTheme.textMuted)
                     }
@@ -475,17 +478,61 @@ struct ModelQuotaListView: View {
                 .frame(minHeight: 36)
                 .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(AppTheme.hairline))
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            Picker("周期", selection: $period) {
-                ForEach(QuotaPeriod.allCases) { item in
-                    Text(item.rawValue).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 150)
         }
+        let periodPicker = Picker("周期", selection: $period) {
+            ForEach(QuotaPeriod.allCases) { item in
+                Text(item.rawValue).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                accountPicker.frame(minWidth: 150)
+                periodPicker.frame(width: 150)
+            }
+            VStack(spacing: 4) {
+                accountPicker
+                periodPicker
+            }
+        }
+    }
+
+    private func modelRow(_ row: ModelQuotaRowStat, unused: Bool = false) -> some View {
+        Button {
+            selectedModel = row.upstreamModel
+        } label: {
+            QuotaDualRowView(
+                title: row.displayModel,
+                isModelTitle: true,
+                calls: row.calls,
+                tokens: row.tokens,
+                capRequests: row.capRequests,
+                capTokens: row.capTokens,
+                solidRequests: row.solidRequests,
+                lockedRequests: row.lockedRequests,
+                solidTokens: row.solidTokens,
+                lockedTokens: row.lockedTokens,
+                exactCalls: row.exactCalls,
+                exactTokens: row.exactTokens,
+                exactCapRequests: row.exactCapRequests,
+                exactCapTokens: row.exactCapTokens,
+                exactSolidRequests: row.exactSolidRequests,
+                exactLockedRequests: row.exactLockedRequests,
+                exactSolidTokens: row.exactSolidTokens,
+                exactLockedTokens: row.exactLockedTokens,
+                remainingRequests: row.remainingRequests,
+                restriction: row.restriction,
+                retryableAfterLimit: row.retryableAfterLimit,
+                overCapWithoutRestriction: row.overCapWithoutRestriction,
+                isPreviousPeriod: period.isPrevious,
+                showsUnusedHint: unused
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func unifiedModelList(used: [ModelQuotaRowStat], unused: [ModelQuotaRowStat]) -> some View {
@@ -500,40 +547,11 @@ struct ModelQuotaListView: View {
             }
 
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(used.enumerated()), id: \.element.id) { index, row in
-                    if index > 0 {
+                ForEach(used) { row in
+                    if row.id != used.first?.id {
                         Divider().padding(.leading, 13)
                     }
-                    Button {
-                        selectedModel = row.upstreamModel
-                    } label: {
-                        QuotaDualRowView(
-                            title: row.displayModel,
-                            isModelTitle: true,
-                            calls: row.calls,
-                            tokens: row.tokens,
-                            capRequests: row.capRequests,
-                            capTokens: row.capTokens,
-                            solidRequests: row.solidRequests,
-                            lockedRequests: row.lockedRequests,
-                            solidTokens: row.solidTokens,
-                            lockedTokens: row.lockedTokens,
-                            exactCalls: row.exactCalls,
-                            exactTokens: row.exactTokens,
-                            exactCapRequests: row.exactCapRequests,
-                            exactCapTokens: row.exactCapTokens,
-                            exactSolidRequests: row.exactSolidRequests,
-                            exactLockedRequests: row.exactLockedRequests,
-                            exactSolidTokens: row.exactSolidTokens,
-                            exactLockedTokens: row.exactLockedTokens,
-                            remainingRequests: row.remainingRequests,
-                            restriction: row.restriction,
-                            retryableAfterLimit: row.retryableAfterLimit,
-                            overCapWithoutRestriction: row.overCapWithoutRestriction,
-                            isPreviousPeriod: period.isPrevious
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    modelRow(row)
                 }
 
                 if !unused.isEmpty {
@@ -567,37 +585,7 @@ struct ModelQuotaListView: View {
                     if showsUnused {
                         ForEach(unused) { row in
                             Divider().padding(.leading, 13)
-                            Button {
-                                selectedModel = row.upstreamModel
-                            } label: {
-                                QuotaDualRowView(
-                                    title: row.displayModel,
-                                    isModelTitle: true,
-                                    calls: row.calls,
-                                    tokens: row.tokens,
-                                    capRequests: row.capRequests,
-                                    capTokens: row.capTokens,
-                                    solidRequests: row.solidRequests,
-                                    lockedRequests: row.lockedRequests,
-                                    solidTokens: row.solidTokens,
-                                    lockedTokens: row.lockedTokens,
-                                    exactCalls: row.exactCalls,
-                                    exactTokens: row.exactTokens,
-                                    exactCapRequests: row.exactCapRequests,
-                                    exactCapTokens: row.exactCapTokens,
-                                    exactSolidRequests: row.exactSolidRequests,
-                                    exactLockedRequests: row.exactLockedRequests,
-                                    exactSolidTokens: row.exactSolidTokens,
-                                    exactLockedTokens: row.exactLockedTokens,
-                                    remainingRequests: row.remainingRequests,
-                                    restriction: row.restriction,
-                                    retryableAfterLimit: row.retryableAfterLimit,
-                                    overCapWithoutRestriction: row.overCapWithoutRestriction,
-                                    isPreviousPeriod: period.isPrevious,
-                                    showsUnusedHint: true
-                                )
-                            }
-                            .buttonStyle(.plain)
+                            modelRow(row, unused: true)
                         }
                     }
                 }
@@ -751,13 +739,13 @@ struct ModelQuotaDetailSheet: View {
     private func heroCard(stat: ModelQuotaRowStat, scopedName: String?) -> some View {
         let reqTone: Color? = {
             if stat.isRestricted {
-                return (stat.restriction == .requests || stat.restriction == .both) ? AppTheme.danger : nil
+                return stat.restriction.restrictsRequests ? AppTheme.danger : nil
             }
             return (stat.rawRequestRatio >= 0.8 || stat.effectiveRequestRatio >= 0.8) ? AppTheme.warning : nil
         }()
         let tokTone: Color? = {
             if stat.isRestricted {
-                return (stat.restriction == .tokens || stat.restriction == .both) ? AppTheme.danger : nil
+                return stat.restriction.restrictsTokens ? AppTheme.danger : nil
             }
             return (stat.rawTokenRatio >= 0.8 || stat.effectiveTokenRatio >= 0.8) ? AppTheme.warning : nil
         }()
@@ -811,21 +799,15 @@ struct ModelQuotaDetailSheet: View {
                 }
             }
 
-            HStack(alignment: .center, spacing: 11) {
+            HStack(alignment: .bottom, spacing: 11) {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text("次数")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(AppTheme.textMuted)
-                        Spacer(minLength: 2)
-                        let capReqText = stat.capRequests < 0 ? "-" : stat.capRequests.formatted()
-                        (Text(stat.calls.formatted()).fontWeight(.semibold).foregroundStyle(reqTone ?? AppTheme.textPrimary)
-                         + Text(" / \(capReqText)").foregroundStyle(reqTone ?? AppTheme.textSecondary))
-                            .font(.caption.monospacedDigit())
-                    }
+                    QuotaGaugeLabel(
+                        label: "次数", usedText: stat.calls.formatted(),
+                        capText: stat.capRequests < 0 ? "-" : stat.capRequests.formatted(), tone: reqTone
+                    )
                     QuotaHatchProgressBar(
                         solid: stat.exactSolidRequests, locked: stat.exactLockedRequests, cap: stat.exactCapRequests,
-                        rawRatio: stat.rawRequestRatio, isRowRestricted: stat.isRestricted, isLarge: true
+                        rawRatio: stat.rawRequestRatio, isRowRestricted: stat.restriction.restrictsRequests, isLarge: true
                     )
                 }
                 .frame(maxWidth: .infinity)
@@ -835,19 +817,13 @@ struct ModelQuotaDetailSheet: View {
                     .frame(width: 0.5, height: 26)
 
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text("Token")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(AppTheme.textMuted)
-                        Spacer(minLength: 2)
-                        let capTokText = stat.capTokens < 0 ? "-" : ModelQuotaFormatting.compactTokens(stat.capTokens)
-                        (Text(ModelQuotaFormatting.compactTokens(stat.tokens)).fontWeight(.semibold).foregroundStyle(tokTone ?? AppTheme.textPrimary)
-                         + Text(" / \(capTokText)").foregroundStyle(tokTone ?? AppTheme.textSecondary))
-                            .font(.caption.monospacedDigit())
-                    }
+                    QuotaGaugeLabel(
+                        label: "Token", usedText: ModelQuotaFormatting.compactTokens(stat.tokens),
+                        capText: stat.capTokens < 0 ? "-" : ModelQuotaFormatting.compactTokens(stat.capTokens), tone: tokTone
+                    )
                     QuotaHatchProgressBar(
                         solid: stat.exactSolidTokens, locked: stat.exactLockedTokens, cap: stat.exactCapTokens,
-                        rawRatio: stat.rawTokenRatio, isRowRestricted: stat.isRestricted, isLarge: true
+                        rawRatio: stat.rawTokenRatio, isRowRestricted: stat.restriction.restrictsTokens, isLarge: true
                     )
                 }
                 .frame(maxWidth: .infinity)
@@ -860,21 +836,11 @@ struct QuotaSettingsView: View {
     @EnvironmentObject private var quotaStore: ModelQuotaStore
     @EnvironmentObject private var pool: WebViewSignerPool
     @EnvironmentObject private var server: LocalHTTPServer
-    @EnvironmentObject private var invocations: InvocationStore
 
     @State private var selectedTier: AccountTier = .pro
     @State private var importPreview: QuotaImportPreview?
     @State private var showsResetConfirmation = false
     @State private var toast: TransientMessage?
-
-    private var allKnownModels: [String] {
-        let catalog = server.quotaCatalogSnapshot.entries.map(\.model.upstreamModel)
-        let historyModels = Array(invocations.history.models)
-        let configured = quotaStore.configuredUpstreamModels
-        return ModelQuotaStore.orderedUniqueUpstreamModels(
-            catalog + historyModels + configured, usageByAccount: [:], accounts: pool.accounts
-        ).filter { !PlaygroundModelCatalog.isExcludedAlias($0) }
-    }
 
     private var heldTierSummary: String? {
         var counts: [AccountTier: Int] = [:]
@@ -889,10 +855,29 @@ struct QuotaSettingsView: View {
     }
 
     var body: some View {
-        let models = allKnownModels
+        if quotaStore.readFailed {
+            ContentUnavailableView {
+                Label("配额配置读取失败", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text("原配置已保留。")
+            } actions: {
+                Button("重试读取") {
+                    do { try quotaStore.requireReadable() }
+                    catch { toast = TransientMessage(text: error.localizedDescription) }
+                }
+            }
+            .navigationTitle("配额上限")
+            .gatewayToast($toast)
+        } else {
+            settings
+        }
+    }
+
+    private var settings: some View {
+        let models = ModelQuotaStore.quotaSettingsModels(catalogEntries: server.quotaCatalogSnapshot.entries)
         let modCount = quotaStore.modifiedCount(in: selectedTier, models: models)
 
-        List {
+        return List {
             Section {
                 LabeledContent("数据来源", value: quotaStore.sourceLabel)
                     .listRowBackground(AppTheme.surface)
@@ -983,16 +968,24 @@ struct QuotaSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $importPreview) { preview in
             QuotaImportPreviewSheet(preview: preview) {
-                quotaStore.applyImport(preview)
                 importPreview = nil
-                toast = TransientMessage(text: "已更新 \(preview.changes.count) 项配额上限")
+                do {
+                    try quotaStore.applyImport(preview)
+                    toast = TransientMessage(text: "已更新 \(preview.changes.count) 项配额上限")
+                } catch {
+                    toast = TransientMessage(text: error.localizedDescription)
+                }
             }
             .appPresentationTheme()
         }
         .confirmationDialog("恢复全部默认配额？", isPresented: $showsResetConfirmation, titleVisibility: .visible) {
             Button("恢复默认", role: .destructive) {
-                quotaStore.restoreAllDefaults()
-                toast = TransientMessage(text: "已恢复全部默认配额")
+                do {
+                    try quotaStore.restoreAllDefaults()
+                    toast = TransientMessage(text: "已恢复全部默认配额")
+                } catch {
+                    toast = TransientMessage(text: error.localizedDescription)
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -1050,6 +1043,7 @@ struct QuotaEditView: View {
     @State private var requestsDraft = ""
     @State private var tokensDraft = ""
     @State private var didInitialize = false
+    @State private var toast: TransientMessage?
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -1160,6 +1154,7 @@ struct QuotaEditView: View {
         .scrollContentBackground(.hidden)
         .background(AppTheme.background.ignoresSafeArea())
         .navigationTitle("编辑上限")
+        .gatewayToast($toast)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
         .toolbar {
@@ -1220,7 +1215,12 @@ struct QuotaEditView: View {
         guard let next = parsedDraftCap() else { return }
         let current = quotaStore.cap(for: upstreamModel, tier: tier)
         if next != current {
-            quotaStore.setCap(next, for: upstreamModel, tier: tier)
+            do {
+                try quotaStore.setCap(next, for: upstreamModel, tier: tier)
+            } catch {
+                toast = TransientMessage(text: error.localizedDescription)
+                return
+            }
             onSaved?()
         }
         dismiss()

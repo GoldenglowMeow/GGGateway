@@ -7,6 +7,9 @@ struct ParsedHTTPRequest: Sendable {
     let query: [String: String]
     let headers: [String: String]
     let body: Data
+    var apiKeyID: String?
+    var apiKeyName: String?
+    var apiKeyVersion: String?
 }
 
 struct HTTPRequestHead: Sendable {
@@ -253,8 +256,17 @@ enum GatewayRoutePath {
             return isGeminiModelListPath(collapsed) ? "/v1beta/models" : "/v1/models"
         }
         if collapsed.hasSuffix("/chat/completions") { return "/v1/chat/completions" }
+        if collapsed.hasSuffix("/responses") { return "/v1/responses" }
+        if collapsed.hasSuffix("/interactions") {
+            return collapsed.hasSuffix("/v1beta/interactions") ? "/v1beta/interactions" : "/v1/interactions"
+        }
         if let rewritten = rewriteGeminiAction(collapsed) { return rewritten }
         return collapsed
+    }
+
+    static func usesBodyModel(_ path: String) -> Bool {
+        path == "/v1/chat/completions" || path == "/v1/responses"
+            || path == "/v1/interactions" || path == "/v1beta/interactions"
     }
 
     private static func isGeminiModelListPath(_ collapsed: String) -> Bool {
@@ -284,7 +296,9 @@ enum GatewayRoutePath {
     }
 
     private static func isValidModelSegment(_ segment: Substring) -> Bool {
-        !segment.isEmpty && !segment.contains("/") && !segment.contains(":")
+        (1...160).contains(segment.utf8.count) && segment.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 || $0 == 95
+        }
     }
 
     private static func collapseSlashes(_ path: String) -> String {
@@ -334,14 +348,23 @@ enum GatewayRoutePath {
 }
 
 enum LocalBrowserAccess {
-    @TaskLocal static var allowedOrigin: String?
+    @TaskLocal static var corsEnabled = false
+    static let corsOrigin = "*"
+    private static let apiCORSHeaders =
+        "Access-Control-Allow-Origin: \(corsOrigin)\r\n" +
+        "Access-Control-Allow-Headers: *, Authorization\r\n" +
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+        "Access-Control-Expose-Headers: Retry-After\r\n" +
+        "Vary: Origin\r\n"
 
-    static func origin(
-        for head: HTTPRequestHead, port: UInt16, hasAPIKey: Bool, allowLANAccess: Bool = false
-    ) throws -> String? {
+    static var corsHeaders: String { corsEnabled ? apiCORSHeaders : "" }
+
+    static func allowsCORS(
+        for head: HTTPRequestHead, port: UInt16, hasAPIKey: Bool, allowLANAccess: Bool = false, publishedHost: String? = nil
+    ) throws -> Bool {
         let host = head.headers["host"]?.lowercased()
         if let host {
-            guard isAllowedHost(host, port: port, allowLANAccess: allowLANAccess) else {
+            guard isAllowedHost(host, port: port, allowLANAccess: allowLANAccess, publishedHost: publishedHost) else {
                 throw HTTPRequestError(
                     status: 403,
                     message: allowLANAccess ? "Host is not allowed" : "Only loopback hosts are allowed"
@@ -358,22 +381,22 @@ enum LocalBrowserAccess {
             let normalizedHost = port == 80 && host.hasSuffix(":80") ? String(host.dropLast(3)) : host
             return origin.lowercased() == "http://\(normalizedHost)"
         } ?? (site != "cross-site" && site != "same-site")
-        guard !sameOrigin else { return nil }
+        guard !sameOrigin else { return false }
 
-        guard hasAPIKey, let origin, origin == "null" || isWebOrigin(origin) else {
+        guard hasAPIKey, let origin, !origin.isEmpty else {
             throw HTTPRequestError(status: 403, message: "Cross-origin request denied")
         }
-        return origin
+        return true
     }
 
-    static func allowsPrivateNetwork(for headers: [String: String], origin: String?) -> Bool {
-        guard origin != nil else { return false }
+    static func allowsPrivateNetwork(for headers: [String: String]) -> Bool {
+        guard corsEnabled else { return false }
         return headers["access-control-request-private-network"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() == "true"
     }
 
-    static func isAllowedHost(_ host: String, port: UInt16, allowLANAccess: Bool) -> Bool {
+    static func isAllowedHost(_ host: String, port: UInt16, allowLANAccess: Bool, publishedHost: String? = nil) -> Bool {
         let hostname: String
         let portSuffix = ":\(port)"
         if host.hasSuffix(portSuffix) {
@@ -386,7 +409,12 @@ enum LocalBrowserAccess {
         if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "[::1]" {
             return true
         }
-        return allowLANAccess && isPrivateLANIPv4(hostname)
+        guard allowLANAccess else { return false }
+        if let publishedHost, hostname.utf8.allSatisfy({ $0 < 128 }) {
+            let name = hostname.lowercased()
+            if name == publishedHost || name == publishedHost + "." { return true }
+        }
+        return isPrivateLANIPv4(hostname)
     }
 
     static func isPrivateLANIPv4(_ host: String) -> Bool {
@@ -411,7 +439,7 @@ enum LocalBrowserAccess {
             || (a == 100 && (64...127).contains(b))
     }
 
-    static func preferredLANIPv4() -> String? {
+    static func preferredLANLink() -> (name: String, ip: String)? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
@@ -458,15 +486,6 @@ enum LocalBrowserAccess {
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
             if lhs.name != rhs.name { return lhs.name < rhs.name }
             return lhs.ip < rhs.ip
-        })?.ip
-    }
-
-    private static func isWebOrigin(_ origin: String) -> Bool {
-        guard origin.utf8.allSatisfy({ (33...126).contains($0) }), !origin.contains(","),
-              let url = URLComponents(string: origin),
-              url.scheme == "http" || url.scheme == "https",
-              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
-              url.path.isEmpty, url.query == nil, url.fragment == nil else { return false }
-        return true
+        }).map { ($0.name, $0.ip) }
     }
 }

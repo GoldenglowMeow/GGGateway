@@ -1,0 +1,80 @@
+.capturePanel .cardFoot .rpStart {background:var(--card);border-color:var(--line);color:var(--fg)}
+.capturePanel .cardFoot .rpStart:hover,.capturePanel .cardFoot .rpStart.waiting {background:var(--pinkbg);color:var(--pink);border-color:transparent}
+.rpStart:disabled{opacity:.55;cursor:default}
+.rpStart{white-space:nowrap}
+.callDetail .detailLinks:has(.rpStart){display:flex;flex-wrap:wrap;gap:8px}
+.callDetail .detailLinks:has(.rpStart) button{padding-inline:7px;flex:1 0 auto;min-width:40%;font-size:12.5px}
+.phone .callDetail .detailLinks:has(.rpStart) button{flex-basis:0}
+.callDetail .detailLinks:has(.rpStart) button:first-child:nth-last-child(3){flex-basis:100%}
+.rpWaiting{display:flex;align-items:center;font-size:13px;font-weight:520;gap:0;white-space:nowrap;background:var(--pinkbg);color:var(--pink);border-radius:10px;margin-right:8px;flex:none}
+.rpWaiting button{gap:7px;padding:8px 12px;min-height:36px;font-weight:inherit;white-space:nowrap}
+.rpWaiting .rpStop{position:relative;font-size:12.5px}
+.rpWaiting .rpStop:before{content:"";position:absolute;left:0;height:14px;width:1px;background:currentColor;opacity:.27}
+.rpWaiting button:hover{opacity:.78}
+.rpWaiting [data-replay-until]{font-variant-numeric:tabular-nums}
+#rpDialog{width:436px}
+#rpDialog .dialogBody{display:grid;gap:12px}
+#rpDialog .rpExcerpt{padding:12px 14px;background:var(--subtle);border-radius:12px}
+.rpExcerpt .growrow{display:flex;align-items:center;justify-content:space-between;color:var(--sub);margin-bottom:5px}
+.rpExcerpt b,.rpExcerpt small{font-size:12px;font-weight:500}
+.rpExcerpt p{line-height:1.6;font-size:14px;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.rpMeta .kv{min-height:36px;padding:7px 0;gap:12px;font-size:13.5px}
+.rpMeta .kv:first-child {border-top:0}
+.rpMeta .kv>span:first-child{color:var(--sub);flex:none}
+.rpMeta .kv>span:last-child{overflow-wrap:anywhere;text-align:right}
+.rpNote{color:var(--sub);font-size:13px;line-height:1.65}
+#rpDialog .note{margin:0}
+#rpDialog .dialogActions{padding-top:0}
+#rpDialog .dialogActions button{min-height:36px}
+@media(min-width:881px) and (max-width:1130px){
+  .rpWaiting .rpStop{display:none}
+  .rpWaiting{margin-right:0}
+}
+@media(max-width:1180px){
+ .capturePanel .cardFoot:has(.rpStart) button{padding-inline:3px;gap:4px;font-size:12px}
+ .capturePanel .cardFoot:has(.rpStart) button svg{width:13px}
+}
+.phone .rpWaiting{margin:0 0 12px;width:100%;justify-content:space-between}
+.phone header .rpWaiting{margin:0 auto 0 6px;width:auto;border-radius:10px}
+.phone header .rpWaiting .rpStop{display:none}
+.phone header .rpWaiting .rpGo{padding:7px 10px;min-height:36px;font-size:12px;gap:6px}
+.phone .rpWaiting button{min-height:41px}
+.phone .rpWaiting .rpStop:before{display:none}
+.phone .viewTools:has(.rpStart){gap:inherit}
+.phone .viewTools:has(.rpStart) .search{flex-basis:100%}
+.phone .viewTools .rpStart{flex:1;min-height:40px;white-space:nowrap}
+.phone #rpDialog{max-width:100%;width:min(100%,520px);border-radius:22px 22px 0 0;margin:auto auto 0;padding:0 0 env(safe-area-inset-bottom)}
+.phone #rpDialog .sheethead{position:relative;display:flex;justify-content:center;padding:22px 18px 16px}
+.phone #rpDialog .sheethead button{position:absolute;right:14px}
+.phone #rpDialog .sheethead:before{position:absolute;content:"";top:8px;width:34px;height:4px;background:var(--sub);opacity:.35;border-radius:4px}
+.phone #rpDialog .dialogBody{text-align:left;padding:0 18px 16px}
+.phone #rpDialog .dialogActions{padding:0 18px 18px}
+.phone #rpDialog .dialogActions button{min-height:42px}
+#rpDialog .dialogActions .soft{font-weight:600}
+:root:not(.dark) #rpDialog .dialogActions .soft{color:var(--accentText)}
+.phone #rpDialog .dialogActions .soft{flex:1.7}
+.phone #rpDialog .kv{display:flex;align-items:center;justify-content:space-between}
+.phone #rpDialog .rpMeta .kv{font-size:14px}
+.phone .viewMeta .rpMark{order:10;margin-left:auto}
+.phone .viewMeta .rpMark.pink{display:none}
+.rpCode{display:contents}
+.rpCode .rpMark{display:none}
+@container captures (max-width:600px){
+ .rpCode{display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+ .rpCode .rpMark{display:inline-flex;font-size:11px;padding-inline:3px}
+ .capSubject .rpMark{display:none}
+}
+.phone .phoneRows .mCall:has(.rpMark) .row{flex-wrap:wrap}
+.phone .phoneRows .mCall:has(.rpMark) .row small.right{white-space:nowrap}
+@media(max-width:370px){
+ .phone .rpStart.waiting svg{display:none}
+ .phone .phoneRows .mCall:has(.rpMark) .row {gap:4px}
+ .phone .phoneRows .mCall:has(.rpMark) .row .pill{padding-inline:4px}
+}
+
+
+.phone .mLabel .rpWaiting{width:auto;margin:0 auto 0 9px;border-radius:8px}
+.phone .mLabel .rpWaiting .rpStop{display:none}
+.phone .mLabel .rpWaiting .rpGo{position:relative;padding:3px 8px;min-height:26px;font-size:12px;gap:4px}
+.phone .mLabel .rpWaiting .rpGo:after{content:'';position:absolute;inset:-6px 0}
+@media (max-width:360px){ .phone .mLabel .rpWaiting .rpGo .icon{display:none} }

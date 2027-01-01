@@ -1,0 +1,1691 @@
+/* 请求与响应阅读器 */
+body.reading {
+  overflow: hidden;
+}
+#viewer {
+  width: min(90vw, 1520px);
+  max-width: 95vw;
+  height: min(88dvh, 1040px);
+  max-height: 93dvh;
+  overflow: hidden;
+}
+/* The reader already covers most of the viewport. Keep the dim layer,
+   without recompositing a full-window blur on each update. */
+#viewer::backdrop {
+  backdrop-filter: none;
+  background: #10131d66;
+}
+#viewer[open] {
+  display: flex;
+  flex-direction: column;
+}
+#viewer > .sheethead {
+  flex: none;
+  padding: 14px 20px 14px 24px;
+}
+.viewerInner {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  padding: 16px 22px 14px;
+  gap: 14px;
+}
+.viewMeta {
+  min-width: 0;
+}
+.viewMeta b {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.viewMeta small,
+.viewFoot small {
+  font-size: 12px;
+}
+.viewMeta .link {
+  margin-left: auto;
+}
+.viewTools,
+.viewFoot,
+.paneTools,
+.sideTop {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.viewTools {
+  flex-wrap: wrap;
+}
+.viewFoot {
+  justify-content: space-between;
+}
+.viewFoot small {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.viewFoot .link {
+  flex: none;
+}
+.findText {
+  max-width: 460px;
+  margin-right: auto;
+  background-color: var(--subtle);
+}
+.findText input {
+  min-width: 0;
+}
+.findText small {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.findText .iconbtn {
+  width: 24px;
+  height: 26px;
+}
+.viewPanes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 15px;
+  min-height: 0;
+  flex: 1;
+  grid-template-rows: minmax(0, 1fr);
+}
+.viewPane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.sideTop,
+.paneTools {
+  flex: none;
+  padding: 11px 14px;
+  justify-content: space-between;
+}
+.sideTop .end {
+  gap: 2px;
+}
+.sideTop {
+  padding-bottom: 7px;
+  min-height: 53px;
+}
+.sideTop > .seg {
+  background: var(--subtle);
+  border: 1px solid var(--edge);
+}
+.sideTop > .seg button.active {
+  background: var(--pinkbg);
+  color: var(--accentText);
+  box-shadow: none;
+}
+.paneTools {
+  flex-wrap: wrap;
+  padding-top: 0;
+  min-height: 48px;
+  align-content: center;
+}
+.requestExport {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.requestExport .link {
+  min-height: 32px;
+}
+.paneTools .seg {
+  margin-left: auto;
+}
+.paneTools .seg button {
+  font-size: 12px;
+  padding: 3px 9px;
+  min-height: 25px;
+}
+.paneTools .headers {
+  font-size: 12px;
+  color: var(--sub);
+}
+.headers summary {
+  cursor: pointer;
+  padding: 7px 0;
+}
+.headers[open] {
+  flex-basis: 100%;
+}
+.headers .kv {
+  font: 12px/1.6 var(--mono);
+  padding: 4px 0;
+}
+.headers .kv span:last-child {
+  color: var(--fg);
+}
+.viewCode {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 15px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  background: var(--subtle);
+  border-top: 1px solid var(--line);
+  overscroll-behavior: contain;
+}
+.jsonTree,
+.plainCode {
+  font: 13px/1.75 var(--mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  tab-size: 2;
+}
+.jsonTree .node {
+  display: inline;
+}
+.viewCode .lazyLine,
+.viewCode .piece,
+.codeRuns > span {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 5lh;
+}
+.viewCode .piece {
+  contain-intrinsic-block-size: auto 19lh;
+}
+.codeRuns > span {
+  display: block;
+  contain-intrinsic-block-size: auto 60lh;
+}
+.jsonTree .codeRuns > span:first-child,
+.jsonTree .codeRuns > span:last-child {
+  display: inline;
+}
+details > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  list-style: none;
+}
+details > summary::-webkit-details-marker {
+  display: none;
+}
+details > summary::before {
+  content: '';
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+}
+details[open] > summary::before {
+  transform: rotate(45deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  details > summary::before {
+    transition: transform 160ms ease-out;
+  }
+}
+.node > summary {
+  display: inline;
+  color: var(--sub);
+}
+.node > summary::before {
+  width: 5px;
+  height: 5px;
+  margin: 0 6px 2px 2px;
+}
+.node[open] > summary > .collapsedCount {
+  display: none;
+}
+.collapsedCount {
+  color: var(--muted);
+}
+.jsonTree b,
+.plainCode b,
+.capturePanel pre b {
+  color: var(--treeKey);
+  font-weight: 550;
+}
+.jsonTree .str,
+.plainCode .str,
+.capturePanel pre .str {
+  color: var(--treeString);
+}
+.jsonTree .lit,
+.plainCode .lit,
+.capturePanel pre .lit {
+  color: var(--treeLit);
+}
+.truncNote {
+  margin-top: 8px;
+  color: var(--muted);
+  font-style: italic;
+}
+.mediaField {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  vertical-align: top;
+  max-width: 100%;
+  margin: 4px 0;
+}
+.mediaCard {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  max-width: 100%;
+  white-space: normal;
+}
+.mediaThumbBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+  cursor: zoom-in;
+  background:
+    linear-gradient(45deg, color-mix(in srgb, var(--line) 45%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--line) 45%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--line) 45%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--line) 45%, transparent) 75%);
+  background-size: 12px 12px;
+  background-position: 0 0, 0 6px, 6px -6px, -6px 0;
+  flex: none;
+}
+.mediaThumbBtn:hover {
+  border-color: var(--accent);
+}
+.mediaThumb {
+  display: block;
+  max-width: 220px;
+  max-height: 150px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+.capturePanel pre .mediaCard {
+  padding: 6px;
+  gap: 8px;
+}
+.capturePanel pre .mediaThumb {
+  max-width: 120px;
+  max-height: 84px;
+}
+.mediaPill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  white-space: normal;
+}
+.mediaMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--sans);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.mediaBadge {
+  color: var(--fg);
+  font-weight: 550;
+  font-family: var(--sans);
+  font-size: 12px;
+}
+.mediaActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.mediaActions .link {
+  min-height: 22px;
+  padding: 0;
+  font-size: 12px;
+}
+.mediaRaw {
+  display: block;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  font: 12px/1.6 var(--mono);
+  word-break: break-all;
+}
+.mediaRaw[hidden] {
+  display: none;
+}
+.mediaLightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  background: rgba(12, 14, 22, 0.84);
+}
+.mediaLightboxImg {
+  max-width: 100%;
+  max-height: calc(100% - 56px);
+  object-fit: contain;
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  background: var(--card);
+}
+.mediaLightboxBar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--fg);
+}
+.codeNest {
+  padding-left: 17px;
+  border-left: 1px solid var(--line);
+  margin-left: 4px;
+}
+.viewCode mark {
+  background: #ffdf80;
+  color: #30220a;
+  border-radius: 3px;
+}
+.viewCode mark.match {
+  background: #e5447b;
+  color: #fff;
+}
+.piece + .piece {
+  margin-top: 15px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.piece .growrow {
+  margin-bottom: 6px;
+}
+.viewerInner .seg {
+  flex: none;
+}
+.viewerInner .seg button {
+  white-space: nowrap;
+}
+#viewer #notice {
+  position: absolute;
+  bottom: 18px;
+}
+@media (min-width: 881px) and (max-width: 1100px) {
+  #viewer {
+    width: 95vw;
+    height: 92dvh;
+  }
+  .viewerInner {
+    padding: 10px 14px;
+    gap: 10px;
+  }
+  .viewPanes {
+    gap: 10px;
+  }
+  .paneTools .seg button,
+  .sideTop .seg button {
+    padding: 3px 6px;
+    font-size: 12px;
+  }
+  .jsonTree,
+  .plainCode {
+    font-size: 12px;
+  }
+  .codeNest {
+    padding-left: 11px;
+  }
+}
+.phone .viewerInner {
+  padding: 0;
+  gap: 12px;
+}
+.phone .viewMeta {
+  gap: 6px;
+  justify-content: flex-start;
+}
+.phone .viewMeta small {
+  display: block;
+  flex-basis: 100%;
+}
+.phone .viewMeta .link {
+  margin-left: 0;
+}
+.phone .viewPanes {
+  display: block;
+}
+.phone .viewPane {
+  background: var(--card);
+  border-radius: 15px;
+  overflow: hidden;
+}
+.phone .viewCode {
+  background: var(--card);
+  padding: 12px;
+  scrollbar-gutter: auto;
+}
+.phone .viewTools {
+  gap: 8px;
+  align-items: center;
+}
+.phone .findText {
+  max-width: none;
+  min-width: 145px;
+  height: 41px;
+  gap: 5px;
+}
+.phone .findText input {
+  font-size: 16px;
+}
+.phone .findText .iconbtn {
+  width: 24px;
+}
+.phone .viewerInner > .seg button {
+  flex: 1;
+}
+.phone .sideTop,
+.phone .paneTools {
+  gap: 4px;
+  padding-inline: 10px;
+}
+.phone .sideTop .end {
+  gap: 0;
+}
+.phone .sideTop .end button {
+  width: 29px;
+}
+.phone .paneTools:empty {
+  display: none;
+}
+.phone .paneTools > .seg {
+  flex: 1 0 100%;
+  margin-left: 0;
+}
+.phone .sideTop .seg {
+  flex: 1;
+}
+.phone .sideTop .seg button,
+.phone .paneTools .seg button {
+  font-size: 12px;
+  padding: 2px 4px;
+  min-height: 32px;
+}
+.phone .codeNest {
+  padding-left: 9px;
+}
+.phone .jsonTree,
+.phone .plainCode {
+  font-size: 12px;
+  line-height: 1.75;
+}
+.phone .recordActions .iconbtn {
+  width: 38px;
+  height: 40px;
+}
+.phone .dateRange {
+  margin-block: 10px;
+  justify-content: space-between;
+}
+.phone .dateRange input {
+  width: 44%;
+  font-size: 12px;
+  padding: 6px;
+}
+.phone .logStats .seg {
+  min-width: 228px;
+}
+.phone .logStats .right {
+  font-size: 12px;
+}
+.phone .logStats {
+  gap: 6px;
+}
+.phone .logsTools {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 7px;
+  margin-bottom: 10px;
+}
+.phone .logsTools .search {
+  grid-column: 1/-1;
+}
+.phone .logsTools > button {
+  width: 100%;
+  gap: 5px;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+.phone .logsTools select {
+  grid-column: 1/-1;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 24px 0 10px;
+  font-size: 12px;
+}
+@media (min-width: 350px) {
+  .phone .logsTools:has(select) {
+    grid-template-columns: minmax(0, 1fr) 88px 88px;
+  }
+  .phone .logsTools select {
+    grid-column: auto;
+  }
+}
+/* 设置 */
+.prefsLayout {
+  max-width: 1120px;
+  grid-template-columns: 196px minmax(0, 1fr);
+}
+.settingsPane,
+.settingsStack {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  min-height: 0;
+}
+.settingsStack {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior-y: contain;
+  padding: 1px 5px;
+}
+.settingsStack > * {
+  flex: none;
+}
+/* 让最后一节也能滚到分组导航的选中位置。 */
+.settingsEnd {
+  min-height: 100%;
+}
+.prefsBlock {
+  scroll-margin-top: 1px;
+  min-width: 0;
+}
+#saveStatus:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--card);
+  flex: none;
+  z-index: 5;
+  box-shadow: 0 4px 34px #16204116;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  padding: 14px 18px;
+  order: 5;
+}
+#saveStatus .row {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+#saveStatus .row small {
+  color: var(--sub);
+}
+#saveStatus .status {
+  font-size: 13px;
+}
+body:not(.phone) .settingsPane {
+  height: 100%;
+}
+body:not(.phone) #saveStatus {
+  margin-inline: 5px;
+}
+@media (max-width: 1020px) {
+  .prefsLayout {
+    grid-template-columns: 176px minmax(0, 1fr);
+  }
+}
+.phone #saveStatus:not([hidden]) {
+  position: sticky;
+  gap: 7px;
+  padding: 10px 11px;
+  bottom: max(12px, env(safe-area-inset-bottom));
+}
+.phone #saveStatus .status {
+  font-size: 12px;
+}
+.phone #saveStatus .row small {
+  font-size: 11px;
+}
+.phone #saveStatus button {
+  min-height: 36px;
+  padding: 6px 10px;
+}
+.phone .viewerInner .seg button {
+  min-width: 0;
+}
+
+body:not(.phone) .prefsLayout {
+  display: grid;
+  align-items: start;
+}
+body:not(.phone) .prefsLayout .prefNav {
+  display: block;
+  width: 100%;
+  margin: 0;
+  align-self: start;
+}
+body:not(.phone) .prefsLayout .prefNav .nav {
+  display: flex;
+  flex-direction: row;
+}
+.accountsDesktop .dragCol {
+  gap: 2px;
+}
+.accountsDesktop .dragCol .moveGrip {
+  width: 17px;
+}
+@media (min-width: 881px) and (max-width: 1040px) {
+  .accountsDesktop .dragCol .moveGrip {
+    width: 16px;
+  }
+}
+.detailLinks {
+  margin: 14px 0 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.detailLinks button {
+  min-width: 0;
+  flex: 1;
+  white-space: normal;
+  min-height: 34px;
+  padding: 5px 7px;
+  font-size: 12.5px;
+}
+.phone .detailLinks button {
+  min-height: 42px;
+}
+.phone .detailLinks .btn .icon {
+  flex-shrink: 0;
+}
+#viewer .viewCode {
+  scrollbar-gutter: stable;
+}
+body:not(.phone) .prefNav {
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+.phone .headers:not([open]) .kv,
+.viewerInner .headers:not([open]) .kv {
+  display: none;
+}
+body:not(.phone) .accountGrid .mailLine .rowCopy:focus-visible {
+  opacity: 1;
+}
+.prefsBlock input[type='number'] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.prefsBlock input::-webkit-outer-spin-button,
+.prefsBlock input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.numField small {
+  min-width: 40px;
+}
+.phone .phoneConfig #saveStatus:not([hidden]) {
+  margin-top: 13px;
+}
+.clipboardFallback {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+#notice {
+  pointer-events: none;
+}
+body:has(#saveStatus:not([hidden])) > #notice {
+  bottom: 105px;
+}
+.accountsDesktop .aOps {
+  text-align: center;
+  padding: 0;
+}
+.accountsDesktop .aTotal {
+  font-variant-numeric: tabular-nums;
+}
+[role='button'].gridrow:focus-visible {
+  outline-offset: -3px;
+}
+.viewPane .jsonTree .codeLine {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+body:not(.phone) .quotaTable {
+  --cols: minmax(135px, 1.4fr) minmax(90px, 1fr) minmax(98px, 1fr) 75px;
+}
+body:not(.phone) .quotaTable .sortHead {
+  white-space: nowrap;
+  line-height: 1.35;
+}
+@media (min-width: 881px) and (max-width: 1069px) {
+  body:not(.phone) .quotaTable {
+    --cols: minmax(100px, 1.3fr) minmax(78px, 1fr) minmax(86px, 1fr) 49px;
+  }
+  body:not(.phone) .quotaTable .numText {
+    font-size: 11.5px;
+  }
+}
+.phone .detailLinks > button:only-child {
+  width: 100%;
+  font-size: 14px;
+}
+
+/* 模型额度。用实色表示已用量，斜纹表示不可用的余量或未知上限。 */
+:root {
+  --hatchGray: #a9aeb9;
+  --grayTrack: #eff0f4;
+  --qWarning: #b34e0b;
+  --qMuted: #e9ecf1;
+}
+.dark {
+  --hatchGray: #676d7a;
+  --grayTrack: #2b2e37;
+  --qWarning: #ffab72;
+  --qMuted: #30333c;
+}
+.catalogList,
+.qTitle,
+.qIdentity {
+  min-width: 0;
+}
+.qItem {
+  line-height: 1.35;
+}
+.qItem .qTitle {
+  display: grid;
+  align-content: center;
+  gap: 4px;
+  justify-items: start;
+  min-width: 0;
+  text-align: left;
+}
+.qTitle .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+  white-space: nowrap;
+  display: block;
+}
+body:not(.phone) .quotaTable .qItem.active .qTitle > .mono {
+  color: var(--pink);
+}
+.qLimitLabel {
+  font-size: 11.5px;
+  font-weight: 465;
+  line-height: 1.35;
+}
+.limitRed {
+  color: var(--red);
+}
+.limitAmber {
+  color: var(--qWarning);
+}
+.qRemaining {
+  flex: none;
+  font-weight: 600;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.qItem .qRemaining {
+  justify-self: end;
+}
+.qGauge {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  line-height: 1.35;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.qGaugeValue {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  justify-content: space-between;
+}
+.qGaugeValue span span {
+  font-weight: 440;
+  color: var(--sub);
+}
+.qGauge.limitRed .qGaugeValue span span,
+.qGauge.limitAmber .qGaugeValue span span {
+  color: inherit;
+}
+.qGaugeValue small {
+  font-size: 11.5px;
+  color: var(--sub);
+  font-weight: 450;
+}
+.qTrack {
+  display: flex;
+  background: var(--qMuted);
+  width: 100%;
+  height: 5px;
+  border-radius: 20px;
+  overflow: hidden;
+}
+.qTrack i {
+  display: block;
+  height: 100%;
+  background: var(--green);
+}
+.qTrack i:first-child:last-child {
+  border-radius: 8px;
+}
+.qTrack i + i {
+  border-left: 1px solid var(--card);
+}
+.limitAmber .qTrack i {
+  background: var(--warm);
+}
+.qTrack.exhausted i:not(.locked) {
+  background: var(--red);
+}
+.qTrack i.locked,
+.qSwatch.locked {
+  background: repeating-linear-gradient(120deg, transparent 0 2.4px, var(--red) 2.4px 3.8px), var(--error);
+}
+.qTrack.unknown,
+.qSwatch.unknown {
+  background:
+    repeating-linear-gradient(120deg, transparent 0 2.4px, var(--hatchGray) 2.4px 3.8px), var(--grayTrack);
+}
+.qLine,
+.qIdentity,
+.qLegend,
+.qLegend span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.qLine {
+  justify-content: space-between;
+}
+.qIdentity .mono {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.qIdentity b {
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.qPair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  width: 100%;
+}
+.qPair .qGauge + .qGauge {
+  position: relative;
+}
+.qPair .qGauge + .qGauge:before {
+  content: '';
+  position: absolute;
+  left: -10px;
+  height: 85%;
+  top: 8%;
+  border-left: 1px solid var(--line);
+}
+.qLegend {
+  margin: 12px 4px;
+  gap: 5px 16px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--sub);
+  line-height: 1.5;
+}
+.qSwatch {
+  width: 24px;
+  height: 6px;
+  border-radius: 5px;
+}
+.qSummary {
+  margin-top: 15px;
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+  background: var(--subtle);
+  border-radius: 11px;
+  font-size: 13px;
+}
+.quotaClock {
+  font-size: 12px;
+  color: var(--sub);
+  font-weight: 440;
+}
+.quotaClock {
+  margin: 0 3px 11px;
+}
+.qEntry {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: stretch;
+  text-align: left;
+  gap: 9px;
+  border-radius: 0;
+  padding: 14px 0;
+  font-size: 13px;
+  white-space: normal;
+}
+.qEntry + .qEntry {
+  border-top: 1px solid var(--line);
+}
+.qHint {
+  font-size: 12px;
+  font-weight: 445;
+  line-height: 1.4;
+}
+.qEntry:hover {
+  color: var(--fg);
+}
+.qEntry:hover .qIdentity {
+  color: var(--pink);
+}
+.inspector .qEntries:last-child {
+  margin-bottom: -10px;
+}
+.qEntries + .cardFoot {
+  margin-top: 12px;
+}
+.modelWarning {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--red);
+  margin-top: 3px;
+}
+.aState:has(.modelWarning) small {
+  display: none;
+}
+.quotaError {
+  color: var(--red);
+  background: var(--error);
+}
+body:not(.phone) .quotaTable .qItem {
+  min-height: 68px;
+}
+body:not(.phone) .quotaTable .qItem .qGauge {
+  font-size: 12px;
+}
+@media (min-width: 881px) and (max-width: 1100px) {
+  body:not(.phone) .quotaTable .qItem .qGauge {
+    font-size: 11px;
+    letter-spacing: -0.25px;
+  }
+  .qPair {
+    gap: 14px;
+  }
+  .qPair .qGauge + .qGauge:before {
+    left: -7px;
+  }
+  .qPair .qGauge {
+    font-size: 11px;
+  }
+  .qGaugeValue small {
+    font-size: 11px;
+  }
+  .qSummary {
+    padding: 10px 8px;
+  }
+}
+.phone .quotaTable .qItem {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 10px;
+  padding: 14px var(--pad);
+  height: auto;
+  min-height: 88px;
+}
+.phone .quotaTable .qTitle {
+  display: block;
+}
+.phone .quotaTable .qTitle .mono {
+  font-size: 13px;
+  font-weight: 550;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.phone .quotaTable .qLimitLabel {
+  display: block;
+  margin-top: 3px;
+}
+.phone .qRemaining {
+  font-size: 13px;
+}
+.phone .qPair {
+  align-items: end;
+}
+.phone .qGaugeValue {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.phone .qTrack {
+  height: 6px;
+}
+.phone .qEntry {
+  padding: 15px 0;
+}
+.phone .qSummary {
+  margin-bottom: 5px;
+}
+.phone .modelWarning {
+  margin-top: 0;
+  font-size: 12px;
+}
+.phone .paneOpen .catalogList {
+  display: none;
+}
+@media (max-width: 365px) {
+  .phone .qPair {
+    gap: 14px;
+  }
+  .phone .qPair .qGauge + .qGauge:before {
+    left: -7px;
+  }
+  .phone .qGauge {
+    font-size: 11px;
+  }
+  .phone .qGaugeValue small {
+    font-size: 10.5px;
+  }
+  .phone .qSummary {
+    padding: 10px 7px;
+  }
+  .phone .qGaugeValue {
+    gap: 2px;
+  }
+  .phone .qLegend {
+    margin-inline: 0;
+    gap: 5px 10px;
+    font-size: 11px;
+  }
+}
+
+.overviewQuota {
+  padding: 0 var(--pad) 5px;
+}
+.overviewQuota .qEntry {
+  padding: 11px 0;
+  gap: 6px;
+}
+.overviewQuota .qEntry:first-child {
+  padding-top: 0;
+}
+.overviewQuota .qIdentity {
+  display: block;
+  min-width: 0;
+  font-weight: 530;
+}
+.overviewQuota .qHint {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.overviewQuota .qGauge {
+  gap: 4px;
+}
+@media (min-width: 881px) and (max-width: 1370px) {
+  .qPair .qGaugeValue {
+    gap: 2px;
+    letter-spacing: -0.15px;
+  }
+  .qSummary .qGaugeValue {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .qSummary .qGaugeValue small {
+    font-size: 11px;
+  }
+}
+@media (max-width: 365px) {
+  .phone .qSummary .qGaugeValue {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+}
+
+.qPair {
+  container-type: inline-size;
+}
+@container (max-width:264px) {
+  .qPair .qGaugeValue {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}
+
+/* 底栏随上一页一起保留，只有覆盖它的整页在前景滑动。 */
+.phone #surface {
+  -webkit-tap-highlight-color: transparent;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--canvas);
+}
+.phone #stage.presenting {
+  position: relative;
+  z-index: 33;
+  overflow: clip;
+}
+.screenLeaving,
+.screenVeil {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+.screenLeaving {
+  z-index: 30;
+  background: var(--canvas);
+}
+.previousScroll {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  overflow-anchor: none;
+}
+.screenVeil {
+  z-index: 31;
+  background: #05070f;
+  opacity: 0;
+}
+.screenLeaving.movingSheet,
+.screenLeaving.movingPage {
+  z-index: 32;
+}
+.movingSheet,
+.movingPage {
+  will-change: transform;
+}
+#surface.movingSheet,
+#surface.movingPage {
+  position: relative;
+}
+.movingPage {
+  box-shadow: -5px 0 24px #080a151b;
+}
+.movingSheet::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -22px;
+  height: 23px;
+  border-radius: 22px 22px 0 0;
+  background: var(--canvas);
+  box-shadow: 0 -12px 18px #080a150d;
+  pointer-events: none;
+}
+.phone:has(.screenLeaving) {
+  overscroll-behavior-y: none;
+}
+
+.nav.hasDraft {
+  position: relative;
+}
+.nav.hasDraft::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pink);
+  position: absolute;
+  right: 9px;
+  top: 8px;
+}
+.modelTable small.modelID {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+}
+.modelID .mono {
+  min-width: 0;
+}
+@media (hover: none) {
+  .modelTable .rowCopy {
+    opacity: 1;
+  }
+}
+.phone .email {
+  overflow-wrap: anywhere;
+}
+.phone .mCall .row > .pill {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.phone .mCall .row > small.right {
+  flex-shrink: 0;
+}
+.phone .mCall .row > small {
+  white-space: nowrap;
+}
+.phone .tabrail .mobileTab.hasDraft {
+  overflow: visible;
+}
+.phone .toolbar:has(select) select {
+  max-width: 100%;
+}
+.phone .toolbar:has(select[data-select='account']) select {
+  flex: 1;
+}
+
+#login {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.loginCard {
+  max-width: 380px;
+  width: 100%;
+  padding: 34px;
+  display: grid;
+  gap: 12px;
+}
+.loginCard h1 {
+  font-size: 20px;
+  margin-block: 16px 0;
+}
+.loginCard input,
+.form textarea,
+#quotaJSON {
+  display: block;
+  width: 100%;
+  background: var(--subtle);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 12px;
+  font-size: 15px;
+}
+.loginCard .primary {
+  min-height: 42px;
+}
+.loginCard [role='alert'],
+#passwordEditor [role='alert'],
+#importError {
+  color: var(--red);
+  overflow-wrap: anywhere;
+}
+.loginCard [role='alert']:empty, #passwordEditor [role='alert']:empty { display: none; }
+#passwordEditor .dialogBody { text-align: left; }
+#passwordEditor .desc, #passwordEditor [role='alert'] { margin: 0; font-size: 13px; line-height: 1.55; }
+#passwordEditor input { font-weight: 400; margin-bottom: 0; }
+#passwordEditor button:disabled { opacity: .48; cursor: default; }
+.phone #passwordEditor .sheethead { display: grid; grid-template-columns: 32px 1fr 32px; padding: 14px 16px; }
+.phone #passwordEditor h2 { grid-column: 2; text-align: center; font-size: 16px; }
+.phone #passwordEditor .dialogActions button { border-radius: 22px; }
+.form textarea {
+  font-size: 14px;
+  min-height: 145px;
+  resize: vertical;
+}
+.form {
+  display: grid;
+  gap: 12px;
+}
+.loginMethods .seg button {
+  flex: 1;
+  min-height: 34px;
+}
+#browserInfo {
+  line-height: 1.65;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--subtle);
+  color: var(--sub);
+}
+.cookieFields {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+.form #importError:empty {
+  display: none;
+}
+#dlg .form input[hidden] {
+  display: none;
+}
+#confirmBox .dialogBody {
+  max-height: 60dvh;
+  overflow: auto;
+  white-space: pre-line;
+}
+#quotaJSON {
+  margin-top: 10px;
+}
+.cooldowns > .link {
+  margin: 8px 10px 0 0;
+}
+#fileStatus,
+.prefsBlock .kv,
+.callDetail .kv,
+.accountCardInfo .sub,
+.infoTitle,
+.note {
+  overflow-wrap: anywhere;
+}
+.mobileBack + .note,
+.toolbar + .toolbar {
+  margin-top: 10px;
+}
+.note {
+  margin-bottom: var(--gap);
+}
+.toggle[disabled] {
+  opacity: 0.64;
+}
+.phone .loginCard input,
+.phone .form textarea,
+.phone #quotaJSON {
+  font-size: 16px;
+}
+#shell .address .url > span {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  min-width: 0;
+  text-align: left;
+}
+@media (min-width: 881px) and (max-width: 1200px) {
+  .captureTable .sortHead {
+    font-size: 11px;
+  }
+}
+
+.setup {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 56px 18px;
+  gap: 14px;
+}
+.setup .welcome {
+  color: var(--pink);
+  width: 105px;
+  height: auto;
+}
+.setup h2 {
+  font-size: 21px;
+}
+.setup p {
+  max-width: 430px;
+  color: var(--sub);
+}
+.setup .row {
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.phone .setup {
+  padding: 40px 18px;
+  margin-block: 30px 16px;
+}
+.modelShortcut {
+  text-align: center;
+}
+.partial {
+  color: var(--blue);
+}
+.rank.partial {
+  background: var(--cold);
+  color: var(--blue);
+}
+.health i.partial {
+  background: var(--blue);
+}
+.health i.bad {
+  background: var(--red);
+}
+.rank.bad {
+  background: var(--error);
+  color: var(--red);
+}
+.allLogs .gridrow:not(.lbl) {
+  position: relative;
+  --row-pad: 52px;
+  padding-right: 52px;
+}
+.allLogs .logCopy {
+  position: absolute;
+  right: calc(13px + var(--table-inset, 0px));
+  top: 50%;
+  transform: translateY(-50%);
+}
+.phone .allLogs .logCopy {
+  top: 22px;
+}
+.phone .allLogs .logbox {
+  margin-right: -34px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .allLogs .gridrow:not(:hover):not(:focus-within) .logCopy {
+    opacity: 0;
+  }
+}
+.recordSummary {
+  display: grid;
+  grid-template-columns: 1.24fr 1.04fr 1fr 1fr;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.recordSummary section {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px var(--pad);
+}
+.recordSummary section + section {
+  position: relative;
+}
+body:not(.phone) .recordSummary section + section::before {
+  content: "";
+  position: absolute;
+  inset: 14px auto 14px 0;
+  width: 1px;
+  background: var(--line);
+}
+body:not(.phone) .recordSummary {
+  border-bottom: 1px solid var(--line);
+}
+body:not(.phone) .recordSummary + .callRow::before {
+  display: none;
+}
+.recordSummary small {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--sub);
+  text-wrap: pretty;
+}
+.recordSummary strong {
+  font-size: 17px;
+  line-height: 1.23;
+  letter-spacing: -0.3px;
+  white-space: nowrap;
+}
+@container (max-width: 630px) {
+  .recordSummary section {
+    padding: 11px 9px;
+  }
+  .recordSummary small {
+    font-size: 11px;
+  }
+  .recordSummary strong {
+    font-size: 15px;
+  }
+}
+.phone .recordSummary {
+  margin-top: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.phone .recordSummary section {
+  border: 1px solid var(--edge);
+  background: var(--card);
+  border-radius: 13px;
+  box-shadow: var(--shadow);
+  padding: 10px;
+}
+.phone .recordSummary strong {
+  font-size: clamp(14px, 4.7cqi, 18px);
+}
+.callTags {
+  margin-block: 5px;
+}
+.phone .mobileTab.hasDraft {
+  position: relative;
+}
+.phone .mobileTab.hasDraft::after {
+  content: '';
+  position: absolute;
+  top: 7px;
+  left: calc(50% + 13px);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pink);
+}
+.loginCard button {
+  width: 100%;
+}
+#rail .footbar .brand {
+  margin-top: 0;
+}
+.phone .email {
+  overflow-wrap: anywhere;
+}
+.phone .mCall .row > .pill {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.phone .mCall .row > small.right {
+  flex-shrink: 0;
+}
+.phone .mCall .row > small {
+  white-space: nowrap;
+}
+.phone .tabrail .mobileTab.hasDraft {
+  overflow: visible;
+}
+.phone .toolbar:has(select) select {
+  max-width: 100%;
+}
+.phone .toolbar:has(select[data-select='account']) select {
+  flex: 1;
+}
+
+@media (max-width: 540px) {
+  .phone .toolbar:has(select[data-select='quotaPeriod']) > :is(select, button) {
+    flex: 1 1 45%;
+  }
+}
+
+/* The first-use guide occupies the otherwise empty recent calls panel. */
+.setup { position: relative; }
+.setup .dismissSetup {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--sub);
+  background: var(--subtle);
+}
+.setup .dismissSetup:hover { color: var(--pink); background: var(--pinkbg); }
+.setup.setupNext {
+  align-self: stretch;
+  padding: 32px 22px;
+}
+.setupBody {
+  width: min(100%, 430px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  margin-block: auto;
+}
+.setupBody .seg { width: min(100%, 260px); }
+.setupBody .seg button { flex: 1; }
+.setupValues {
+  background: var(--subtle);
+  width: 100%;
+  border-radius: 15px;
+  padding: 0 14px;
+}
+.setupValue {
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  min-height: 45px;
+  gap: 10px;
+  text-align: left;
+  font-size: 13px;
+  padding: 9px 0;
+  white-space: normal;
+}
+.setupValue + .setupValue { border-top: 1px solid var(--line); }
+.setupValue b {
+  text-align: right;
+  font-size: 12.5px;
+  font-weight: 450;
+  overflow-wrap: anywhere;
+  color: var(--sub);
+}
+.setupValue svg, .setupValue:hover b { color: var(--pink); }
+.phone .setup.setupNext { padding: 22px 12px 18px; margin-block: 14px; }
+.phone .setupBody { gap: 12px; }
+.phone .setupValues { padding-inline: 10px; }
+.phone .setupValue { gap: 6px; }
+.phone .setupValue b { font-size: 12px; }
+.phone .setupNext p { font-size: 12px; }
+@media (max-height: 770px) {
+  body:not(.phone) .setupNext { padding-block: 20px; }
+  body:not(.phone) .setupBody { gap: 11px; }
+}

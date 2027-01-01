@@ -1,0 +1,41 @@
+services:
+  gggateway:
+    image: ${GG_IMAGE:-ghcr.io/goldenglowmeow/gggateway}:${GG_VERSION:-0.3.0}
+    init: true
+    restart: unless-stopped
+    depends_on:
+      renderer:
+        condition: service_healthy
+    environment:
+      GG_ADMIN_KEY: "${GG_ADMIN_KEY:-}"
+      GG_ADMIN_KEY_FILE: "${GG_ADMIN_KEY_FILE:-}"
+      GG_PUBLISHED_PORT: "${GG_PORT:-18080}"
+      GG_MANAGED: "${GG_MANAGED:-}"
+    ports:
+      - "${GG_BIND:-127.0.0.1}:${GG_PORT:-18080}:18080"
+    volumes:
+      - "${GG_DATA_DIR:-gateway-data}:/data"
+      - ipc:/ipc:ro
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  renderer:
+    image: ${GG_IMAGE:-ghcr.io/goldenglowmeow/gggateway}-renderer:${GG_VERSION:-0.3.0}
+    network_mode: none
+    init: true
+    restart: unless-stopped
+    read_only: true
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /ipc/renderer.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 3s
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=192m
+    volumes:
+      - ipc:/ipc
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  gateway-data:
+  ipc:

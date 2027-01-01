@@ -1,0 +1,7 @@
+# Add to compose.yaml to publish the management UI on a separate port.
+services:
+  gggateway:
+    environment:
+      GG_ADMIN_ADDR: "0.0.0.0:18081"
+    ports:
+      - "${GG_ADMIN_BIND:-127.0.0.1}:${GG_ADMIN_PORT:-18081}:18081"

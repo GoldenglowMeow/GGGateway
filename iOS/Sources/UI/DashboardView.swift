@@ -10,12 +10,13 @@ struct DashboardView: View {
     @EnvironmentObject private var invocations: InvocationStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    @Binding var overviewKeyID: String
     let actions: AccountActions
     let openAccounts: () -> Void
     let openAccountQuota: (UUID?) -> Void
     let openRecords: (LogsView.LogSection) -> Void
     let openToday: (UUID?) -> Void
-    let openKeepAliveSettings: () -> Void
+    let openSettings: (SettingsRoute) -> Void
 
     @State private var message: TransientMessage?
     @State private var selectedInvocation: RequestRecord?
@@ -57,7 +58,7 @@ struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 headerSection
-
+                ReplayNotice(replay: server.replay)
                 notices
                 serviceCard
                 quickActions
@@ -90,9 +91,6 @@ struct DashboardView: View {
         }
         .sheet(item: $selectedInvocation) { InvocationDetailSheet(record: $0).appPresentationTheme() }
         .onAppear { server.refreshLANAddress() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            server.refreshLANAddress()
-        }
         .gatewayToast($message)
     }
 
@@ -134,7 +132,7 @@ struct DashboardView: View {
         }
         if let error = keepAliveNoticeMessage {
             GatewayNotice(title: "后台保活异常", message: error, icon: "exclamationmark.triangle", tone: AppTheme.warning) {
-                Button("前往设置", systemImage: "chevron.right", action: openKeepAliveSettings)
+                Button("前往设置", systemImage: "chevron.right", action: { openSettings(.background) })
                     .buttonStyle(.bordered)
                     .tint(AppTheme.warning)
             }
@@ -319,12 +317,30 @@ struct DashboardView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private func lanRow(_ title: String, url: String?, hint: String?) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.subheadline.weight(.medium)).fixedSize()
+            Spacer(minLength: 4)
+            Text(verbatim: url ?? hint ?? "")
+                .font(url == nil ? .caption : .system(.caption, design: .monospaced))
+                .foregroundStyle(url == nil ? AppTheme.textMuted : AppTheme.textSecondary)
+                .lineLimit(1).truncationMode(.middle)
+            if let url {
+                Button("复制\(title)", systemImage: "doc.on.doc") { copy(url, message: "已复制\(title)") }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+            }
+        }
+    }
+
     private var serviceCard: some View {
         let running = server.isRunning
         let starting = server.isStarting
         let paused = running && pool.regionPauseMessage != nil
         let port = server.boundPort
-        let connection = ClientConnection(port: port, key: container.config.localAPIKey)
+        let keys = container.config.accessKeys.filter(\.enabled)
+        let selected = keys.enabledKeyOrFirst(overviewKeyID)
+        let connection = ClientConnection(port: port, key: selected?.value ?? "")
         return SurfaceCard {
             HStack(spacing: 10) {
                 Button {
@@ -354,33 +370,37 @@ struct DashboardView: View {
             }
 
             if container.config.allowLANAccess {
-                Divider()
-                let lanURL = server.lanAddress.map { "http://\($0):\(port)" }
-                HStack(spacing: 6) {
-                    Text("局域网地址").font(.subheadline.weight(.medium))
-                    Spacer(minLength: 4)
-                    Text(lanURL ?? "暂无可用局域网地址")
-                        .font(lanURL == nil ? .caption : .system(.caption, design: .monospaced))
-                        .foregroundStyle(lanURL == nil ? AppTheme.textMuted : AppTheme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let lanURL {
-                        Button("复制局域网地址", systemImage: "doc.on.doc") { copy(lanURL, message: "已复制局域网地址") }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
+                if container.config.mdnsEnabled {
+                    Divider()
+                    let state = server.mdnsState
+                    if state.needsAttention {
+                        Button { openSettings(.access) } label: {
+                            HStack {
+                                Text("局域网域名").font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                                Spacer(minLength: 4)
+                                Text(state.message ?? "").font(.caption).multilineTextAlignment(.trailing)
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(AppTheme.warning)
+                    } else {
+                        lanRow("局域网域名", url: state.hostname.map { "http://\($0):\(port)" }, hint: state.message)
                     }
                 }
+                Divider()
+                lanRow(container.config.mdnsEnabled ? "局域网 IP" : "局域网地址",
+                       url: server.lanAddress.map { "http://\($0):\(port)" }, hint: "暂无可用局域网地址")
             }
 
             if container.config.cloudflareTunnelEnabled {
                 Divider()
-                let publicHost = tunnel.status.phase == .connected ? tunnel.status.hostnames.first : nil
-                let publicURL = publicHost.map { "https://\($0)" }
+                let publicURL = tunnel.status.publicURL(running: running && !starting)
                 let fallbackText: String = {
                     if !running { return "服务启动后自动连接" }
                     switch tunnel.status.phase {
                     case .connected:
-                        return "已连接（未配置域名）"
+                        return tunnel.status.wildcardHint ?? "已连接（未配置域名）"
                     case .failed:
                         return "连接失败"
                     default:
@@ -397,7 +417,7 @@ struct DashboardView: View {
                                 ? AppTheme.danger
                                 : (publicURL == nil ? AppTheme.textMuted : AppTheme.textSecondary)
                         )
-                        .lineLimit(1)
+                        .lineLimit(publicURL == nil ? 2 : 1)
                         .truncationMode(.middle)
                     if let publicURL {
                         Button("复制公网地址", systemImage: "doc.on.doc") { copy(publicURL, message: "已复制公网地址") }
@@ -408,16 +428,9 @@ struct DashboardView: View {
             }
 
             Divider()
-            HStack(spacing: 6) {
-                Text("API Key").font(.subheadline.weight(.medium))
-                Spacer(minLength: 0)
-                Text(connection.maskedKey)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(AppTheme.textSecondary)
-                Button("复制 API Key", systemImage: "doc.on.doc") { copy(connection.key, message: "已复制 API Key") }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .disabled(connection.key.isEmpty)
+            DashboardKeyRow(keys: keys, selected: selected, selection: $overviewKeyID) {
+                guard let selected else { return }
+                copy(connection.key, message: keys.count > 1 ? "已复制「\(selected.name)」的 API Key" : "已复制 API Key")
             }
             Divider()
             TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -572,6 +585,129 @@ struct DashboardView: View {
         guard !value.isEmpty else { return }
         UIPasteboard.general.string = value
         message = TransientMessage(text: text)
+    }
+}
+
+private struct DashboardKeyRow: View {
+    let keys: [LocalAccessKey]
+    let selected: LocalAccessKey?
+    @Binding var selection: String
+    let copy: () -> Void
+    @State private var choosing = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let stacked = typeSize >= .xxxLarge
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 8))
+        layout {
+            if keys.count > 1, let selected {
+                Button { choosing.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key")
+                        Text(selected.name).lineLimit(1).truncationMode(.tail)
+                        Image(systemName: choosing ? "chevron.up" : "chevron.down").font(.caption2.weight(.bold))
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.accent)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .background(AppTheme.accent.opacity(choosing ? 0.17 : 0.11), in: RoundedRectangle(cornerRadius: 10))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换 API Key")
+                .accessibilityValue(selected.name)
+                .popover(isPresented: $choosing) {
+                    keyMenu
+                        .presentationCompactAdaptation(.popover)
+                        .appPresentationTheme()
+                }
+            } else {
+                Text("API Key").font(.subheadline.weight(.medium))
+            }
+            if !stacked { Spacer(minLength: 0) }
+            Button(action: copy) {
+                HStack(spacing: 6) {
+                    Text(ClientConnection.masked(selected?.value ?? ""))
+                        .font(.caption.monospaced())
+                        .lineLimit(1).minimumScaleFactor(0.8).truncationMode(.middle)
+                        .foregroundStyle(AppTheme.textSecondary)
+                    Image(systemName: "doc.on.doc")
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .layoutPriority(1)
+            .buttonStyle(.borderless)
+            .disabled(selected == nil)
+            .accessibilityLabel("复制 API Key")
+            .accessibilityValue(selected?.name ?? "未设置")
+        }
+        // The card already supplies 12 points on either side of each divider.
+        .padding(.vertical, stacked ? 0 : -10)
+        .onChange(of: keys) { _, _ in choosing = false }
+    }
+
+    private var keyMenu: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("API Key")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(AppTheme.textSecondary)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+            ViewThatFits(in: .vertical) {
+                choices.fixedSize(horizontal: false, vertical: true)
+                ScrollViewReader { reader in
+                    ScrollView { choices }
+                        .onAppear { reader.scrollTo(selection, anchor: .center) }
+                }
+            }
+        }
+        .padding(6)
+        .frame(idealWidth: 328, maxWidth: 338, maxHeight: 344)
+    }
+
+    private var choices: some View {
+        VStack(spacing: 0) {
+            ForEach(keys) { item in
+                let active = item.id == selected?.id
+                Button {
+                    selection = item.id
+                    choosing = false
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: active ? "circle.inset.filled" : "circle")
+                            .foregroundStyle(active ? AppTheme.accent : AppTheme.textMuted)
+                            .accessibilityHidden(true)
+                        ViewThatFits(in: .horizontal) {
+                            HStack {
+                                Text(item.name).fixedSize()
+                                Spacer(minLength: 0)
+                                menuMask(item, active: active).fixedSize()
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.name).fixedSize(horizontal: false, vertical: true)
+                                menuMask(item, active: active)
+                            }
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(active ? AppTheme.accent : AppTheme.textPrimary)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .background(AppTheme.accent.opacity(active ? 0.11 : 0), in: RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+    }
+
+    private func menuMask(_ key: LocalAccessKey, active: Bool) -> some View {
+        Text(ClientConnection.masked(key.value))
+            .font(.caption.monospaced())
+            .foregroundStyle(active ? AppTheme.accent : AppTheme.textSecondary)
     }
 }
 

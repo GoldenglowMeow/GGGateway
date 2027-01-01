@@ -1,6 +1,8 @@
 package com.gggateway.gateway
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -19,6 +21,55 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WaaProtocolTest {
+    @Test fun metadataVisitsSurviveTransientFailuresAndRecoverOnDemand() {
+        val cases = checkNotNull(javaClass.getResourceAsStream("/waa-metadata.json")).bufferedReader().use { parseJson(it.readText()).items }
+        for (row in cases) {
+            val name = row["name"].text
+            val page = WaaPageMetadata("key", row["email"].text.orEmpty(), row["index"].integer ?: 0, "")
+            val changed = WaaVisit.identityChanged(0, "first@example.invalid", page)
+            val previous = if (row["cold"].boolean == true || changed) null else WaaVisit.refreshed(null, "old", "CAE=", false)
+            val context = row["reply"].text?.let {
+                runCatching { Base64.getEncoder().encodeToString(WaaProtocol.serializeLoggingContextExtension(it)) }.getOrNull()
+            }
+            val next = WaaVisit.refreshed(previous, "new", context, row["pageMissing"].boolean == true, 1_000)
+            val pair = row["pair"].text
+            assertEquals(if (pair == "previous") "old" else "new", next.headers["x-aistudio-visit-id"], name)
+            assertEquals(when (pair) {
+                "previous" -> "CAE="
+                "new" -> "CAI="
+                else -> null
+            }, next.headers["x-goog-ext-519733851-bin"], name)
+            assertFalse(next.retryDue(60_999), name)
+            assertEquals(row["retry"].boolean, next.retryDue(61_000), name)
+            val recovered = WaaVisit.refreshed(next, "ok", "CAI=", false, 61_000)
+            assertEquals("ok", recovered.id, name)
+            assertNull(recovered.retryAt, name)
+        }
+    }
+
+    @Test fun ordinaryShellServesOnlyTheExactChildDocument() {
+        fun matches(
+            path: String = "/app/_/bscframe", host: String = "aistudio.google.com", port: Int = -1,
+            scheme: String = "https", userInfo: String? = null, method: String = "GET",
+            main: Boolean = false, dest: String? = null,
+        ) = WaaShellBridge.isSandboxFrame(scheme, host, port, userInfo, path, method, main, dest)
+        assertTrue(matches())
+        assertTrue(matches("/u/3/app/_/bscframe/", port = 443, dest = "iframe"))
+        for (path in listOf("/app/_/bscframe.js", "/other/bscframe", "/u/x/app/_/bscframe", "/prompts/new_chat", "/app/%5F/bscframe")) {
+            assertFalse(matches(path), path)
+        }
+        assertFalse(matches(main = true))
+        assertFalse(matches(method = "POST"))
+        assertFalse(matches(dest = "image"))
+        assertFalse(matches(host = "aistudio.google.com.example.invalid"))
+        assertFalse(matches(userInfo = "user"))
+        assertFalse(matches(scheme = "http"))
+        assertFalse(matches(port = 8443))
+        val csp = WaaShellBridge.PROFILE_FRAME_HEADERS.getValue("Content-Security-Policy")
+        assertTrue("default-src 'none'" in csp && "require-trusted-types-for 'script'" in csp)
+        assertFalse("unsafe-inline" in csp)
+    }
+
     @Test fun parsePackedChallengeDecodesByteShiftAndSignals() {
         val fields = JsonArray(listOf(
             JsonPrimitive("msg1"),
@@ -425,6 +476,62 @@ class WaaProtocolTest {
         assertFalse("secret" in WaaShellBridge.classifyInvalidProof("secret-payload-should-not-log"))
         assertEquals("tilde-error, len=10", WaaShellBridge.classifyInvalidProof("~bad-state"))
         assertEquals("hex-fallback, len=8", WaaShellBridge.classifyInvalidProof("deadbeef"))
+    }
+
+    @Test fun interpreterDiskPrunesLegacyVersionsAndKeepsLastSixteenWrites() = runBlocking {
+        val dir = Files.createTempDirectory("waa-disk-test").toFile()
+        try {
+            val scripts = List(20) { "script-$it" }
+            val hashes = scripts.map { WaaProtocol.sha256Base64Url(it.toByteArray()) }
+            fun file(i: Int) = dir.resolve("${hashes[i]}.js")
+            repeat(18) { i ->
+                file(i).writeText(scripts[i])
+                assertTrue(file(i).setLastModified(1_700_000_000_000L + i * 2_000L))
+            }
+            val unrelated = dir.resolve("unrelated.js").apply { writeText("keep") }
+            val cache = WaaInterpreterCache(dir)
+            cache.pruneDisk()
+            assertEquals((2..17).toList(), scripts.indices.filter { file(it).exists() })
+
+            assertEquals(scripts[2], cache.load(hashes[2]))
+            cache.store(scripts[3], hashes[3])
+            cache.store("invalid", hashes[18])
+            assertTrue(file(2).exists())
+            cache.store(scripts[18], hashes[18])
+            cache.store(scripts[19], hashes[19])
+            assertEquals(scripts[2], cache.load(hashes[2])) // Still in memory, even though its file was evicted.
+            assertEquals("keep", unrelated.readText())
+            val reopened = WaaInterpreterCache(dir)
+            for (i in scripts.indices) {
+                val expected = if (i == 3 || i >= 5) scripts[i] else null
+                assertEquals(expected, reopened.load(hashes[i]), "version $i")
+            }
+            file(19).writeText("corrupt")
+            assertNull(WaaInterpreterCache(dir).load(hashes[19]))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun concurrentInterpreterWritesStayBounded() = runBlocking {
+        val dir = Files.createTempDirectory("waa-parallel-test").toFile()
+        try {
+            val cache = WaaInterpreterCache(dir)
+            coroutineScope {
+                repeat(32) { i ->
+                    launch {
+                        val source = "script-$i"
+                        cache.store(source, WaaProtocol.sha256Base64Url(source.toByteArray()))
+                    }
+                }
+            }
+            val files = dir.listFiles().orEmpty()
+            assertEquals(16, files.size)
+            val reopened = WaaInterpreterCache(dir)
+            for (file in files) assertEquals(file.readText(), reopened.load(file.nameWithoutExtension))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun incrementalRefreshChallengeWithoutInterpreterFieldsLoadsFromCache() = runBlocking {

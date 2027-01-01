@@ -214,7 +214,7 @@ internal data class CloudflareIngressConfig(
         matchCanonicalEncodedPath(hostHeader, canonicalEncodedPath(rawPath))
 
     fun matchRuleCanonicalEncodedPath(hostHeader: String, encodedPath: String): CloudflareIngressRule {
-        val normalizedHost = stripHostPort(hostHeader).lowercase(Locale.ROOT)
+        val normalizedHost = normalizedHost(stripHostPort(hostHeader))
         val normalizedPath = percentDecodePath(encodedPath)
         for (rule in rules) {
             if (rule.matches(normalizedHost, normalizedPath)) {
@@ -236,15 +236,14 @@ internal data class CloudflareIngressConfig(
             val version = root["version"].integer ?: 0
             val configObj = (root["config"] as? JsonObject) ?: root
 
-            val warpRouting = configObj["warp-routing"] as? JsonObject
-            if (warpRouting?.get("enabled").boolean == true) {
-                throw IllegalArgumentException("warp-routing is not supported")
-            }
+            val warpRouting = configObj["warp-routing"].objectOption("warp-routing")
+            require(warpRouting?.get("enabled").isOffOrMissing()) { "warp-routing is not supported" }
 
-            val topConnectTimeoutMs = validateOriginRequest(configObj["originRequest"] as? JsonObject, "Top-level originRequest")
+            val topConnectTimeoutMs = validateOriginRequest(configObj["originRequest"].objectOption("originRequest"), "Top-level originRequest")
 
             val ingressArray = configObj["ingress"] as? JsonArray
                 ?: throw IllegalArgumentException("Configuration is missing ingress rules")
+            require(ingressArray.size <= 512) { "路由数量过多" }
             if (ingressArray.isEmpty()) {
                 throw IllegalArgumentException("Configuration ingress list is empty")
             }
@@ -253,14 +252,21 @@ internal data class CloudflareIngressConfig(
             val parsedRules = ingressArray.mapIndexed { idx, elem ->
                 val obj = elem as? JsonObject
                     ?: throw IllegalArgumentException("Ingress rule #$idx must be a JSON object")
-                val rawHost = obj["hostname"].text?.trim().orEmpty().lowercase(Locale.ROOT)
-                val rawPath = obj["path"].text?.trim().orEmpty()
+                require(obj["hostname"].present == null || obj["hostname"].text != null) { "路由域名格式无效" }
+                require(obj["path"].present == null || obj["path"].text != null) { "路由路径格式无效" }
+                val name = obj["hostname"].text?.trim().orEmpty()
+                val rawHost = normalizedHost(name)
+                require(name.isEmpty() || rawHost.isNotEmpty()) { "域名无效" }
+                val rawPath = obj["path"].text.orEmpty()
+                require(rawPath.toByteArray().size <= 4096) { "路由路径表达式过长" }
+                // RE2 does not support lookaround or backreferences.
+                require(!unsupportedRegex.containsMatchIn(rawPath)) { "路由路径不支持环视或反向引用" }
                 val rawService = obj["service"].text?.trim().orEmpty()
                 if (rawService.isEmpty()) {
                     throw IllegalArgumentException("Ingress rule #$idx is missing service")
                 }
 
-                val ruleConnectTimeoutMs = validateOriginRequest(obj["originRequest"] as? JsonObject, "Ingress rule #$idx originRequest")
+                val ruleConnectTimeoutMs = validateOriginRequest(obj["originRequest"].objectOption("originRequest"), "Ingress rule #$idx originRequest")
 
                 validateHostname(rawHost, idx)
                 val isCatchAll = (rawHost.isEmpty() || rawHost == "*") && rawPath.isEmpty()
@@ -292,30 +298,37 @@ internal data class CloudflareIngressConfig(
 
         private val GO_DURATION_PART_REGEX = Regex("""([0-9]+(?:\.[0-9]+)?)(ns|us|µs|μs|ms|s|m|h)""")
 
+        private val unsupportedRegex = Regex("""(?:^|[^\\])(?:\\\\)*(?:\(\?(?:[=!]|<[=!])|\\(?:[1-9](?![0-7]{2})|k[<']))""")
+
+        private fun JsonElement?.objectOption(name: String): JsonObject? =
+            present?.let { it as? JsonObject ?: throw IllegalArgumentException("$name 格式无效") }
+
+        private fun JsonElement?.isOffOrMissing() = present == null || (text == null && boolean == false)
+
         private fun validateOriginRequest(originRequest: JsonObject?, scope: String): Long? {
             if (originRequest == null) return null
-            val access = originRequest["access"] as? JsonObject
-            if (access?.get("required").boolean == true) {
+            val access = originRequest["access"].objectOption("access")
+            if (!access?.get("required").isOffOrMissing()) {
                 throw IllegalArgumentException("$scope requires Cloudflare Access origin verification, which is not supported")
             }
             for (key in listOf("httpHostHeader", "originServerName", "caPool", "proxyType")) {
-                if (!originRequest[key].text?.trim().isNullOrEmpty()) {
+                if (originRequest[key].present != null && originRequest[key].text != "") {
                     throw IllegalArgumentException("$scope.$key is not supported by GG Gateway")
                 }
             }
             // Note: disableChunkedEncoding=true is already satisfied because GG Gateway forwards
             // fixed Content-Length bodies to loopback.
             for (key in listOf("noTLSVerify", "http2Origin", "bastionMode", "matchSNItoHost")) {
-                if (originRequest[key].boolean == true) {
+                if (!originRequest[key].isOffOrMissing()) {
                     throw IllegalArgumentException("$scope.$key is not supported by GG Gateway")
                 }
             }
-            val proxyPort = originRequest["proxyPort"].integer
-            if (proxyPort != null && proxyPort > 0) {
+            val proxyPort = originRequest["proxyPort"].present
+            if (proxyPort != null && (proxyPort.text != null || proxyPort.integer != 0)) {
                 throw IllegalArgumentException("$scope.proxyPort is not supported by GG Gateway")
             }
-            val ipRules = originRequest["ipRules"] as? JsonArray
-            if (ipRules != null && ipRules.isNotEmpty()) {
+            val ipRules = originRequest["ipRules"].present
+            if (ipRules != null && (ipRules !is JsonArray || ipRules.isNotEmpty())) {
                 throw IllegalArgumentException("$scope.ipRules is not supported by GG Gateway")
             }
             return parseDurationMilliseconds(originRequest["connectTimeout"], "$scope.connectTimeout")
@@ -388,9 +401,16 @@ internal data class CloudflareIngressConfig(
             return rounded
         }
 
+        private fun normalizedHost(host: String): String {
+            val value = host.removeSuffix(".").lowercase(Locale.ROOT)
+            if (value.all { it.code < 128 }) return value
+            val prefix = if (value.startsWith("*.")) "*." else ""
+            return runCatching { prefix + java.net.IDN.toASCII(value.removePrefix(prefix)) }.getOrDefault("")
+        }
+
         private fun validateHostname(hostname: String, index: Int) {
             if (hostname.isEmpty() || hostname == "*") return
-            if (':' in hostname) {
+            if (hostname.endsWith(".") || ".." in hostname || ':' in hostname) {
                 throw IllegalArgumentException("Ingress rule #$index hostname cannot contain a port: $hostname")
             }
             val stars = hostname.count { it == '*' }
@@ -406,7 +426,7 @@ internal data class CloudflareIngressConfig(
             HTTP_STATUS_REGEX.matchEntire(service)?.let { match ->
                 val code = match.groupValues[1].toIntOrNull()
                     ?: throw IllegalArgumentException("Ingress rule #$index has invalid http_status code: $service")
-                if (code !in 100..599) {
+                if (code !in 200..599) {
                     throw IllegalArgumentException("Ingress rule #$index http_status out of range: $code")
                 }
                 return CloudflareIngressAction.HttpStatus(code)

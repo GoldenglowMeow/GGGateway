@@ -12,7 +12,10 @@ import java.net.UnknownHostException
 import java.util.Locale
 import javax.net.ssl.SSLException
 
-open class GatewayFailure(val status: Int, message: String, val rpcStatus: String? = null, val retryAfter: Long? = null) : Exception(message)
+open class GatewayFailure(val status: Int, message: String, val rpcStatus: String? = null, retryAfter: Long? = null) : Exception(message) {
+    var retryAfter: Long? = retryAfter
+        internal set
+}
 
 internal fun accountCooldownFailure(retryAfterSeconds: Long): GatewayFailure {
     val seconds = retryAfterSeconds.coerceAtLeast(1)
@@ -38,9 +41,23 @@ class VerificationRequiredFailure(message: String) : GatewayFailure(403, message
 
 class AuthRequiredFailure(message: String) : GatewayFailure(401, message, "UNAUTHENTICATED")
 
-internal enum class UpstreamFailureKind { AUTH, VERIFICATION, REGION, HIGH_DEMAND, TEMPORARY_LIMIT, DAILY_LIMIT, INVALID_REQUEST, OTHER }
+class NonRetryableFailure(status: Int, message: String) : GatewayFailure(status, message)
 
-internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(status, message(body, status), rpcName(body)) {
+internal class UnexpectedUpstreamResponse(message: String) : GatewayFailure(502, message)
+
+internal enum class UpstreamFailureKind {
+    AUTH, VERIFICATION, REGION, HIGH_DEMAND, ROUTING, TEMPORARY_LIMIT, DAILY_LIMIT, INVALID_REQUEST, UNMAPPED, OTHER
+}
+
+internal class UpstreamFailure(status: Int, body: String, retryAfter: Long? = null, val rpcCode: Int? = null) : GatewayFailure(
+    if (status == 499 || status in 300..399) 502 else status,
+    when {
+        status in 300..399 -> "上游返回了不支持的重定向"
+        status == 499 && body.isNotBlank() -> "上游 HTTP 499 · " + message(body, status)
+        else -> message(body, status)
+    },
+    rpcName(body), retryAfter,
+) {
     private val metadata = parse(body)
     private val details = metadata.second?.get(2)?.items ?: metadata.first?.get("details").items
     private val normalized = message.orEmpty().trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
@@ -48,12 +65,13 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
     private val quotas = if (status == 429) parseQuotas() else emptyList()
 
     val kind = when {
+        status == 499 || status in 300..399 || (rpcCode != null && rpcCode !in 1..16) -> UpstreamFailureKind.UNMAPPED
         status in setOf(400, 403) && sentence in setOf("region not supported", "user location is not supported for the api use") -> UpstreamFailureKind.REGION
         status == 403 && normalized.startsWith("your account must be verified before it can continue using the gemini api") -> UpstreamFailureKind.VERIFICATION
         status == 401 && "unauthorized_client" in normalized -> UpstreamFailureKind.INVALID_REQUEST
         status == 401 || status == 403 && sentence == "the caller does not have permission" -> UpstreamFailureKind.AUTH
-        (status == 503 && normalized.startsWith("this model is currently experiencing high demand")) ||
-            (status == 404 && normalized.startsWith("ambiguous request for service")) -> UpstreamFailureKind.HIGH_DEMAND
+        status == 503 && normalized.startsWith("this model is currently experiencing high demand") -> UpstreamFailureKind.HIGH_DEMAND
+        status == 404 && normalized.startsWith("ambiguous request for service") -> UpstreamFailureKind.ROUTING
         quotas.isNotEmpty() -> UpstreamFailureKind.DAILY_LIMIT
         status == 429 && (listOf("per minute", "reached your usage limit for this model", "resets in ").any { it in normalized } ||
             hasRateLimitDetail()) -> UpstreamFailureKind.TEMPORARY_LIMIT
@@ -83,7 +101,7 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
                 Cooldown(now + 60_000, "配额或速率受限 (HTTP 429)")
             }
         }
-        status in 500..599 && kind != UpstreamFailureKind.HIGH_DEMAND -> Cooldown(now + 15_000, "上游服务异常 (HTTP $status)")
+        status in 500..599 && retryCause(model, signing = false) == RetryCause.SERVICE -> Cooldown(now + 15_000, "上游服务异常 (HTTP $status)")
         else -> null
     }
 
@@ -109,9 +127,6 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
 
     private fun parseQuotas(): List<Quota> {
         val detailType = "type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"
-        val slots = details.firstOrNull { it[0].text == detailType }?.get(1)?.items.orEmpty()
-        if (slots.isEmpty()) return emptyList()
-
         fun violationTitle(violation: JsonElement): String? {
             val quotaId = violation[4].text?.trim().orEmpty()
             if (quotaId.isNotEmpty()) {
@@ -137,24 +152,27 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
             }
         }
 
-        // Protobuf field 29 is at [28] (0-based JSPB) or [29] (1-based JSPB with message_id slot).
-        val candidates = listOf(28, 29) + slots.indices.filter { it != 28 && it != 29 }
-        val violationSlot = candidates.firstOrNull { idx ->
-            slots.getOrNull(idx)?.get(0)?.items?.any { violationTitle(it) != null } == true
-        } ?: return emptyList()
-
-        val resetSlot = violationSlot + 4
-        val rawSeconds = slots.getOrNull(resetSlot)?.get(0).long
-            ?: ((violationSlot + 1) until slots.size).firstNotNullOfOrNull { idx ->
-                slots[idx][0].long?.takeIf { it > 1_700_000_000L }
+        return buildList {
+            for (detail in details) {
+                if (detail[0].text != detailType) continue
+                val slots = detail[1].items
+                // A response can contain violations for several models in separate groups.
+                val groups = slots.indices.filter { idx -> slots[idx][0].items.any { violationTitle(it) != null } }
+                for (idx in groups) {
+                    val violations = slots[idx][0].items
+                    val rawSeconds = slots.getOrNull(idx + 4)?.get(0).long
+                        ?: if (groups.size == 1) ((idx + 1) until slots.size).firstNotNullOfOrNull { i ->
+                            slots[i][0].long?.takeIf { it > 1_700_000_000L }
+                        } else null
+                    val seconds = rawSeconds?.takeIf { it in 0..Long.MAX_VALUE / 1000 } ?: 0L
+                    for (violation in violations) {
+                        val title = violationTitle(violation) ?: continue
+                        val model = violation[5].items.firstOrNull { it[0].text == "model" }?.get(1).text
+                        val limit = violation[6].long
+                        add(Quota(model, seconds * 1000, if (limit == null) title else "$title（$limit）"))
+                    }
+                }
             }
-        val seconds = rawSeconds?.takeIf { it in 0..Long.MAX_VALUE / 1000 } ?: 0L
-
-        return slots[violationSlot][0].items.mapNotNull { violation ->
-            val title = violationTitle(violation) ?: return@mapNotNull null
-            val model = violation[5].items.firstOrNull { it[0].text == "model" }?.get(1).text
-            val limit = violation[6].long
-            Quota(model, seconds * 1000, if (limit == null) title else "$title（$limit）")
         }
     }
 
@@ -192,8 +210,8 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
             else -> 502
         }
 
-        internal fun fromRpcStatus(code: Int, rawStatusJson: String): UpstreamFailure =
-            UpstreamFailure(httpStatusForRpcCode(code), rawStatusJson)
+        internal fun fromRpcStatus(code: Int, rawStatusJson: String, retryAfter: Long? = null): UpstreamFailure =
+            UpstreamFailure(httpStatusForRpcCode(code), rawStatusJson, retryAfter, code)
 
         private fun rpcName(raw: String): String? {
             val (error, rpc) = parse(raw)
@@ -277,6 +295,30 @@ internal fun classifyUpstreamTransportFailure(error: Throwable, hadOutput: Boole
     return GatewayFailure(502, "上游连接失败：$detail")
 }
 
+internal class InteractionGenerationFailure(status: Int, val code: String, message: String) : GatewayFailure(status, message)
+internal class UnsupportedRoute(message: String) : GatewayFailure(404, message)
+
+internal fun interactionError(failure: GatewayFailure) = objectOf(
+    "code" to value((failure as? InteractionGenerationFailure)?.code ?: when (failure.status) {
+        400 -> "invalid_request"
+        401 -> "authentication"
+        403 -> "permission_denied"
+        404 -> if (failure.message?.startsWith("Unknown model:") == true) "model_not_found" else "not_found"
+        408 -> "request_timeout"
+        413 -> "request_entity_too_large"
+        417 -> "expectation_failed"
+        429 -> "rate_limit_exceeded"
+        431 -> "request_header_fields_too_large"
+        499 -> "cancelled"
+        501 -> "unimplemented"
+        502 -> "bad_gateway"
+        503 -> "service_unavailable"
+        504 -> "deadline_exceeded"
+        else -> "api_error"
+    }),
+    "message" to value(failure.message.orEmpty()),
+)
+
 internal fun clientError(protocol: ApiProtocol, failure: GatewayFailure): JsonElement {
     val type = when (failure.status) {
         400, 404 -> "invalid_request_error"
@@ -286,6 +328,7 @@ internal fun clientError(protocol: ApiProtocol, failure: GatewayFailure): JsonEl
     }
     val message = failure.message.orEmpty()
     return when (protocol) {
+        ApiProtocol.INTERACTIONS -> objectOf("error" to interactionError(failure))
         ApiProtocol.GEMINI -> {
             val status = failure.rpcStatus ?: when (failure.status) {
                 400 -> "INVALID_ARGUMENT"
@@ -301,6 +344,9 @@ internal fun clientError(protocol: ApiProtocol, failure: GatewayFailure): JsonEl
             objectOf("error" to objectOf("code" to value(failure.status), "message" to value(message), "status" to value(status)))
         }
         else -> objectOf("error" to objectOf("message" to value(message), "type" to value(type), "param" to JsonNull,
-            "code" to (value("model_not_found".takeIf { protocol == ApiProtocol.OPENAI && failure.status == 404 }) ?: JsonNull)))
+            "code" to (value("model_not_found".takeIf {
+                (protocol == ApiProtocol.OPENAI || protocol == ApiProtocol.RESPONSES) && failure.status == 404 &&
+                    failure !is UnsupportedRoute && (failure as? UpstreamFailure)?.kind != UpstreamFailureKind.ROUTING
+            }) ?: JsonNull)))
     }
 }

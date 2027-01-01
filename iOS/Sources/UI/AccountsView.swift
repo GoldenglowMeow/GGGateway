@@ -397,7 +397,9 @@ struct AccountsView: View {
 
             emailRow(account)
 
-            HStack(spacing: 6) {
+            let stackLinks = textSize >= .xxLarge
+            let links = stackLinks ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
+            links {
                 Button { openToday(account.id) } label: {
                     HStack(spacing: 5) {
                         Text("本周期调用")
@@ -430,9 +432,9 @@ struct AccountsView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(accent)
                     .padding(.horizontal, 11)
-                    .frame(minHeight: 34)
+                    .frame(maxWidth: stackLinks ? .infinity : nil, minHeight: 34)
                     .background(AppTheme.accentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: !stackLinks, vertical: false)
                 }
                 .buttonStyle(.plain)
             }
@@ -545,6 +547,8 @@ struct AccountsView: View {
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 42, height: 38)
                     .background(AppTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 9))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                     .accessibilityLabel("账号操作")
             }
         }
@@ -554,7 +558,8 @@ struct AccountsView: View {
         Button(action: perform) {
             Label(title, systemImage: icon)
                 .font(.footnote.weight(.semibold))
-                .lineLimit(1)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
                 .minimumScaleFactor(0.75)
                 .frame(maxWidth: .infinity, minHeight: 28)
         }

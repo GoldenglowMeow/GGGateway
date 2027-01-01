@@ -264,7 +264,7 @@ struct CloudflareIngressConfig: Sendable {
     }
 
     func matchRuleDecodedPath(hostHeader: String, decodedPath: String) -> CloudflareIngressRule? {
-        let normalizedHost = Self.stripHostPort(hostHeader).lowercased()
+        let normalizedHost = Self.normalizedHost(Self.stripHostPort(hostHeader))
         for rule in rules where rule.matches(normalizedHost: normalizedHost, decodedPath: decodedPath) {
             return rule
         }
@@ -314,16 +314,17 @@ struct CloudflareIngressConfig: Sendable {
         let version = rootObj["version"]?.intValue ?? 0
         let configObj = rootObj["config"]?.objectValue ?? rootObj
 
-        if configObj["warp-routing"]?["enabled"]?.boolValue == true {
+        let warp = try objectOption(configObj["warp-routing"], name: "warp-routing")
+        if !isOffOrMissing(warp?["enabled"]) {
             throw CloudflareTunnelProtocolError.invalidConfig("warp-routing is not supported")
         }
-        let topConnectTimeoutMs = try validateOriginRequest(configObj["originRequest"]?.objectValue, scope: "Top-level originRequest")
+        let topConnectTimeoutMs = try validateOriginRequest(objectOption(configObj["originRequest"], name: "originRequest"), scope: "Top-level originRequest")
 
         guard let ingressArray = configObj["ingress"]?.arrayValue else {
             throw CloudflareTunnelProtocolError.invalidConfig("Configuration is missing ingress rules")
         }
-        guard !ingressArray.isEmpty else {
-            throw CloudflareTunnelProtocolError.invalidConfig("Configuration ingress list is empty")
+        guard !ingressArray.isEmpty, ingressArray.count <= 512 else {
+            throw CloudflareTunnelProtocolError.invalidConfig("缺少路由或路由数量过多")
         }
 
         var parsedRules: [CloudflareIngressRule] = []
@@ -334,13 +335,22 @@ struct CloudflareIngressConfig: Sendable {
             guard let obj = item.objectValue else {
                 throw CloudflareTunnelProtocolError.invalidConfig("Ingress rule #\(idx) must be a JSON object")
             }
-            let rawHost = (obj["hostname"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let rawPath = (obj["path"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            for key in ["hostname", "path"] {
+                if let field = obj[key], !field.isNull, field.stringValue == nil {
+                    throw CloudflareTunnelProtocolError.invalidConfig("路由域名或路径格式无效")
+                }
+            }
+            let host = (obj["hostname"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawHost = Self.normalizedHost(host)
+            guard host.isEmpty || !rawHost.isEmpty else { throw CloudflareTunnelProtocolError.invalidConfig("域名无效") }
+
+            let rawPath = obj["path"]?.stringValue ?? ""
+            guard rawPath.utf8.count <= 4096 else { throw CloudflareTunnelProtocolError.invalidConfig("路由路径表达式过长") }
             let rawService = (obj["service"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawService.isEmpty else {
                 throw CloudflareTunnelProtocolError.invalidConfig("Ingress rule #\(idx) is missing service")
             }
-            let ruleConnectTimeoutMs = try validateOriginRequest(obj["originRequest"]?.objectValue, scope: "Ingress rule #\(idx) originRequest")
+            let ruleConnectTimeoutMs = try validateOriginRequest(objectOption(obj["originRequest"], name: "originRequest"), scope: "Ingress rule #\(idx) originRequest")
             try validateHostname(rawHost, index: idx)
 
             let isCatchAll = (rawHost.isEmpty || rawHost == "*") && rawPath.isEmpty
@@ -353,6 +363,9 @@ struct CloudflareIngressConfig: Sendable {
 
             let regex: NSRegularExpression?
             if !rawPath.isEmpty {
+                guard unsupportedRegex.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)) == nil else {
+                    throw CloudflareTunnelProtocolError.invalidConfig("路由路径不支持环视或反向引用")
+                }
                 do {
                     regex = try NSRegularExpression(pattern: rawPath)
                 } catch {
@@ -374,16 +387,32 @@ struct CloudflareIngressConfig: Sendable {
         return CloudflareIngressConfig(version: version, rules: parsedRules)
     }
 
+    // Reject lookaround and backreferences unsupported by RE2.
+    private static let unsupportedRegex = try! NSRegularExpression(
+        pattern: #"(?:^|[^\\])(?:\\\\)*(?:\(\?(?:[=!]|<[=!])|\\(?:[1-9](?![0-7]{2})|k[<']))"#
+    )
+
+    private static func objectOption(_ field: JSONValue?, name: String) throws -> [String: JSONValue]? {
+        guard let field, !field.isNull else { return nil }
+        guard let object = field.objectValue else { throw CloudflareTunnelProtocolError.invalidConfig("\(name) 格式无效") }
+        return object
+    }
+
+    private static func isOffOrMissing(_ field: JSONValue?) -> Bool {
+        field?.isNull != false || field?.boolValue == false
+    }
+
     private static func validateOriginRequest(_ originRequest: [String: JSONValue]?, scope: String) throws -> Int? {
         guard let originRequest else { return nil }
-        if originRequest["access"]?["required"]?.boolValue == true {
+        let access = try objectOption(originRequest["access"], name: "access")
+        if !isOffOrMissing(access?["required"]) {
             throw CloudflareTunnelProtocolError.invalidConfig(
                 "\(scope) requires Cloudflare Access origin verification, which is not supported"
             )
         }
         let nonEmptyStringKeys = ["httpHostHeader", "originServerName", "caPool", "proxyType"]
         for key in nonEmptyStringKeys {
-            if let value = originRequest[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+            if let value = originRequest[key], !value.isNull, value.stringValue != "" {
                 throw CloudflareTunnelProtocolError.invalidConfig("\(scope).\(key) is not supported by GG Gateway")
             }
         }
@@ -391,14 +420,14 @@ struct CloudflareIngressConfig: Sendable {
         // fixed Content-Length bodies to loopback.
         let trueBoolKeys = ["noTLSVerify", "http2Origin", "bastionMode", "matchSNItoHost"]
         for key in trueBoolKeys {
-            if originRequest[key]?.boolValue == true {
+            if !isOffOrMissing(originRequest[key]) {
                 throw CloudflareTunnelProtocolError.invalidConfig("\(scope).\(key) is not supported by GG Gateway")
             }
         }
-        if let proxyPort = originRequest["proxyPort"]?.intValue, proxyPort > 0 {
+        if let port = originRequest["proxyPort"], !port.isNull, port.intValue != 0 {
             throw CloudflareTunnelProtocolError.invalidConfig("\(scope).proxyPort is not supported by GG Gateway")
         }
-        if let ipRules = originRequest["ipRules"]?.arrayValue, !ipRules.isEmpty {
+        if let rules = originRequest["ipRules"], !rules.isNull, rules.arrayValue?.isEmpty != true {
             throw CloudflareTunnelProtocolError.invalidConfig("\(scope).ipRules is not supported by GG Gateway")
         }
         return try parseDurationMilliseconds(originRequest["connectTimeout"], field: "\(scope).connectTimeout")
@@ -487,9 +516,20 @@ struct CloudflareIngressConfig: Sendable {
         return Int64(rounded)
     }
 
+    private static func normalizedHost(_ host: String) -> String {
+        let value = (host.hasSuffix(".") ? String(host.dropLast()) : host).lowercased()
+        if value.utf8.allSatisfy({ $0 < 128 }) { return value }
+        let prefix = value.hasPrefix("*.") ? "*." : ""
+        var parts = URLComponents()
+        parts.scheme = "http"
+        parts.host = String(value.dropFirst(prefix.count))
+        guard let ascii = parts.url?.host else { return "" }
+        return prefix + ascii
+    }
+
     private static func validateHostname(_ hostname: String, index: Int) throws {
         guard !hostname.isEmpty, hostname != "*" else { return }
-        if hostname.contains(":") {
+        if hostname.hasSuffix(".") || hostname.contains("..") || hostname.contains(":") {
             throw CloudflareTunnelProtocolError.invalidConfig("Ingress rule #\(index) hostname cannot contain a port: \(hostname)")
         }
         let starCount = hostname.filter { $0 == "*" }.count
@@ -505,7 +545,7 @@ struct CloudflareIngressConfig: Sendable {
         }
         if lower.hasPrefix("http_status:") {
             let suffix = String(service.dropFirst("http_status:".count))
-            guard suffix.count == 3, let code = Int(suffix), (100...599).contains(code) else {
+            guard suffix.count == 3, let code = Int(suffix), (200...599).contains(code) else {
                 throw CloudflareTunnelProtocolError.invalidConfig("Ingress rule #\(index) has invalid http_status: \(service)")
             }
             return .httpStatus(code)

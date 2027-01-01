@@ -7,7 +7,10 @@ struct ModelCatalogView: View {
     @State private var searchText = ""
     @FocusState private var isSearchFocused: Bool
     @State private var filter: PlaygroundCatalogFilter = .all
-    @State private var selected: PlaygroundCatalogEntry?
+    private struct Selection: Identifiable {
+        let id: String
+    }
+    @State private var selected: Selection?
     @State private var toast: TransientMessage?
 
     var body: some View {
@@ -88,7 +91,7 @@ struct ModelCatalogView: View {
                 }
             }
         }
-        .sheet(item: $selected) { ModelCatalogDetail(entry: $0).appPresentationTheme() }
+        .sheet(item: $selected) { ModelCatalogDetail(modelID: $0.id).appPresentationTheme() }
         .gatewayToast($toast)
     }
 
@@ -150,7 +153,7 @@ struct ModelCatalogView: View {
         HStack(alignment: .center, spacing: 9) {
             Button {
                 isSearchFocused = false
-                selected = entry
+                selected = Selection(id: entry.id)
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline) {
@@ -191,10 +194,31 @@ struct ModelCatalogView: View {
 }
 
 private struct ModelCatalogDetail: View {
+    @EnvironmentObject private var server: LocalHTTPServer
+    @Environment(\.dismiss) private var dismiss
+    let modelID: String
+
+    var body: some View {
+        if let entry = server.modelCatalog.entries.first(where: { $0.id == modelID }) {
+            ModelCatalogContent(entry: entry)
+        } else {
+            ContentUnavailableView {
+                Label("模型已不可用", systemImage: "cpu")
+            } actions: {
+                Button("完成") { dismiss() }
+            }
+        }
+    }
+}
+
+private struct ModelCatalogContent: View {
     @EnvironmentObject private var pool: WebViewSignerPool
     @Environment(\.dismiss) private var dismiss
     let entry: PlaygroundCatalogEntry
     @State private var toast: TransientMessage?
+    @State private var includeSearch = false
+
+    private var copyID: String { entry.id + (includeSearch ? "-search" : "") }
 
     var body: some View {
         let thinkingChoices = entry.model.supportedThinkingSuffixes
@@ -232,13 +256,14 @@ private struct ModelCatalogDetail: View {
                     GatewayTag(title: label, color: AppTheme.tierColor(for: tier))
                 }
             }
-            copyRow(entry.id, description: "模型 ID")
+            copyRow(copyID, description: "模型 ID")
+            Toggle("附加 Google 搜索后缀", isOn: $includeSearch)
+                .font(.subheadline)
+                .tint(AppTheme.accent)
             if let description = entry.model.description, !description.isEmpty, description != entry.model.displayName {
                 Text(description).font(.footnote).foregroundStyle(AppTheme.textSecondary)
             }
-            let eligible = pool.accounts.filter {
-                entry.accountIDs.contains($0.id) && $0.isAccountAvailable() && $0.activeCooldown(for: entry.model.upstreamModel) == nil
-            }
+            let eligible = entry.schedulableAccounts(in: pool.accounts, paused: pool.regionPauseMessage != nil)
             if !entry.accountIDs.isEmpty {
                 LabeledContent("可调度账号") {
                     Text(eligible.isEmpty ? "暂无" : eligible.map(\.label).joined(separator: " · "))
@@ -274,7 +299,7 @@ private struct ModelCatalogDetail: View {
             SurfaceCard {
                 ForEach(choices, id: \.suffix) { item in
                     if item.suffix != choices.first?.suffix { Divider() }
-                    copyRow(entry.id + item.suffix, description: item.description)
+                    copyRow(copyID + item.suffix, description: item.description)
                 }
             }
         }

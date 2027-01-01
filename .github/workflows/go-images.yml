@@ -1,0 +1,81 @@
+name: Go Docker Images
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      gateway: ${{ steps.gateway.outputs.digest }}
+      renderer: ${{ steps.renderer.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify public tag and refuse to replace a published version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          [[ "$PRIVATE" == false && "$GITHUB_REF" == refs/tags/go-v* ]]
+          version=$(python3 Go/tools/release.py --version --tag "$GITHUB_REF_NAME")
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<<"$published"; then
+            echo "::error::This release is already published."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish isolated renderer
+        id: renderer
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Go/Dockerfile
+          target: renderer
+          platforms: linux/amd64,linux/arm64
+          build-args: GG_RELEASE_REPOSITORY=${{ github.repository }}
+          push: true
+          tags: ${{ steps.release.outputs.image }}-renderer:${{ steps.release.outputs.version }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Publish gateway
+        id: gateway
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Go/Dockerfile
+          target: gateway
+          platforms: linux/amd64,linux/arm64
+          build-args: GG_RELEASE_REPOSITORY=${{ github.repository }}
+          push: true
+          tags: ${{ steps.release.outputs.image }}:${{ steps.release.outputs.version }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+  verify:
+    name: Verify anonymous pull, architectures, startup and restart
+    needs: publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test release Compose without registry credentials
+        env:
+          GATEWAY_DIGEST: ${{ needs.publish.outputs.gateway }}
+          RENDERER_DIGEST: ${{ needs.publish.outputs.renderer }}
+        run: bash Go/tools/compose-smoke.sh --published

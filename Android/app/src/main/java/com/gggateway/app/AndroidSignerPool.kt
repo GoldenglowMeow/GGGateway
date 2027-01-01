@@ -44,8 +44,10 @@ import com.gggateway.gateway.CookieImport
 import com.gggateway.gateway.CookieSeed
 import com.gggateway.gateway.DiagnosticRedaction
 import com.gggateway.gateway.GatewayFailure
+import com.gggateway.gateway.NonRetryableFailure
 import com.gggateway.gateway.GatewayState
 import com.gggateway.gateway.LogLevel
+import com.gggateway.gateway.LoginCookies
 import com.gggateway.gateway.Playground
 import com.gggateway.gateway.RawTrafficStore
 import com.gggateway.gateway.RegionPaused
@@ -64,6 +66,7 @@ import com.gggateway.gateway.WaaNetworkClient
 import com.gggateway.gateway.WaaPendingTermsAcceptance
 import com.gggateway.gateway.WaaProtocol
 import com.gggateway.gateway.WaaShellBridge
+import com.gggateway.gateway.WaaVisit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -129,6 +132,7 @@ class AndroidSignerPool(
     private var cachedUserAgent = ""
 
     init {
+        scope.launch { waaCache.pruneDisk() }
         scope.launch(Dispatchers.Main.immediate) {
             state.state.map { it.config.activeWebViews }.distinctUntilChanged().collect { daemonSignal() }
         }
@@ -208,7 +212,7 @@ class AndroidSignerPool(
 
     suspend fun start() = onMain {
         if (detectedSupport.value == null) throw GatewayFailure(503, "正在检查系统 WebView。")
-        supportIssue()?.let { throw GatewayFailure(503, it) }
+        supportIssue()?.let { throw NonRetryableFailure(503, it) }
         online = true
         daemonSignal()
     }
@@ -267,6 +271,10 @@ class AndroidSignerPool(
         if (account.cookieSource == AccountCookieSource.JAR) AccountCookieJar.header(account.storedCookies, url)
         else browserCookies(account)?.getCookie(url).orEmpty()
 
+    private fun logLogin(account: Account, stage: String, presence: LoginCookies) {
+        logs.log("Session", "[${account.id.take(6)}] 认证诊断 $stage · ${account.cookieSource} user=${account.authUser} [${presence.summary}]", LogLevel.DEBUG)
+    }
+
     suspend fun cleanupProfiles() = onMain {
         if (detectedSupport.value?.available == true && defaultAccount() == null && defaultBrowser.tryLock()) {
             try {
@@ -303,7 +311,7 @@ class AndroidSignerPool(
             metadata?.authUser ?: account.authUser,
             agent,
             metadata?.apiKey?.takeIf { it.isNotBlank() } ?: fallbackApiKey,
-            metadata?.headers.orEmpty(),
+            metadata?.visit?.headers ?: metadata?.headers.orEmpty(),
         )
     }
 
@@ -363,10 +371,21 @@ class AndroidSignerPool(
         val requireOnline = !allowOffline
         if (!canAcceptCookies(account, requireOnline)) return@onMain
         when (account.cookieSource) {
-            AccountCookieSource.JAR -> state.updateAccount(account.id, account.revision) { current ->
-                if (canAcceptCookies(current, requireOnline)) current.copy(
-                    storedCookies = AccountCookieJar.accept(current.storedCookies, url, headers)
-                ) else current
+            AccountCookieSource.JAR -> {
+                var change: Pair<LoginCookies, LoginCookies>? = null
+                state.updateAccount(account.id, account.revision) { current ->
+                    if (!canAcceptCookies(current, requireOnline)) return@updateAccount current
+                    val next = AccountCookieJar.accept(current.storedCookies, url, headers)
+                    if (headers.any { LoginCookies.writeName(it) != null }) {
+                        fun snapshot(cookies: List<CookieSeed>) =
+                            LoginCookies.fromHeader(AccountCookieJar.header(cookies, generationUrl))
+                        change = snapshot(current.storedCookies) to snapshot(next)
+                    }
+                    current.copy(storedCookies = next)
+                }
+                change?.let { (before, after) ->
+                    logs.log("Session", "[${account.id.take(6)}] 认证诊断 JAR 回写 · 生成接口 [${before.summary}] → [${after.summary}]", LogLevel.DEBUG)
+                }
             }
             AccountCookieSource.DEFAULT_WEBVIEW -> defaultBrowser.withLock { writeBrowserCookies(account, url, headers, requireOnline) }
             AccountCookieSource.PROFILE -> writeBrowserCookies(account, url, headers, requireOnline)
@@ -381,7 +400,13 @@ class AndroidSignerPool(
         val manager = requireNotNull(browserCookies(account))
         for (header in headers) {
             if (!canAcceptCookies(account, requireOnline)) return
-            withTimeoutOrNull(3000) { setCookie(manager, url, header) }
+            val accepted = withTimeoutOrNull(3000) { setCookie(manager, url, header) }
+            LoginCookies.writeName(header)?.let { name ->
+                // CookieManager only acknowledges the write. Never issue an extra synchronous read.
+                val outcome = when (accepted) { true -> "已接受"; false -> "被拒绝"; null -> "超时" }
+                logs.log("Session", "[${account.id.take(6)}] 认证诊断 WebView 回写 $name · $outcome",
+                    if (accepted == true) LogLevel.DEBUG else LogLevel.WARN)
+            }
         }
         scheduleCookieFlush(manager)
     }
@@ -736,6 +761,10 @@ class AndroidSignerPool(
             }
             closeLogin(draft, GatewayFailure(502, "登录页面已关闭。"))
         }
+        val saved = if (account.cookieSource == AccountCookieSource.JAR) {
+            AccountCookieJar.header(account.storedCookies, generationUrl)
+        } else session.upstreamCookies
+        logLogin(account, "网页登录保存", LoginCookies.fromHeader(saved))
         account.id
     }
 
@@ -800,8 +829,10 @@ class AndroidSignerPool(
                     manager.flush()
                     if (!written) throw GatewayFailure(400, "导入 Cookie 超时，请重试。")
                 }
-                if (!buildMaterial(staged, null).hasLogin) throw GatewayFailure(400, "未能导入有效的 Google 登录 Cookie。")
+                val material = buildMaterial(staged, null)
+                if (!material.hasLogin) throw GatewayFailure(400, "未能导入有效的 Google 登录 Cookie。")
                 commit(previous, staged.copy(signedIn = true))
+                logLogin(staged, "手动导入", LoginCookies.fromHeader(material.upstreamCookies))
                 staged.id
             } catch (error: Exception) {
                 if (source == AccountCookieSource.PROFILE && state.account(staged.id)?.profileId != staged.profileId) {
@@ -1024,6 +1055,7 @@ class AndroidSignerPool(
         val apiKey: String = "",
         val headers: Map<String, String> = emptyMap(),
         val detectedTier: AccountTier = AccountTier.UNKNOWN,
+        val visit: WaaVisit? = null,
     )
     private class PageChanged(val from: Long) : Exception("网页已跳转")
     private class ScriptCallFailure(message: String) : GatewayFailure(502, message)
@@ -1068,7 +1100,6 @@ class AndroidSignerPool(
         var metadata = PageMetadata()
             private set
         private var waaShellLoaded = false
-        private var waaVisitId = ""
         private var waaScriptDigest: String? = null
         private var waaExpiresAt = 0L
         private val navigation = MutableStateFlow(Navigation())
@@ -1077,8 +1108,8 @@ class AndroidSignerPool(
         init {
             try {
                 if (!login && !standaloneDisplay) {
-                    supportIssue()?.let { throw GatewayFailure(503, it) }
-                    if (!waaShell && !pageHook) throw GatewayFailure(503, "当前 WebView 不支持完整网页签名。")
+                    supportIssue()?.let { throw NonRetryableFailure(503, it) }
+                    if (!waaShell && !pageHook) throw NonRetryableFailure(503, "当前 WebView 不支持完整网页签名。")
                 }
                 if (account.cookieSource == AccountCookieSource.PROFILE) {
                     profileStore()
@@ -1165,9 +1196,17 @@ class AndroidSignerPool(
             if (increase) view.zoomIn() else view.zoomOut()
         }
 
+        private var lastLoginCookies: LoginCookies? = null
+
         fun updateLoginStatus() {
             if (alive && login) {
-                detectedLogin.value = runCatching { buildMaterial(account, null).hasLogin }.getOrDefault(false)
+                val material = runCatching { buildMaterial(account, null) }.getOrNull()
+                detectedLogin.value = material?.hasLogin == true
+                if (material != null && (material.hasLogin || lastLoginCookies != null)) {
+                    val presence = LoginCookies.fromHeader(material.upstreamCookies)
+                    if (presence != lastLoginCookies) logLogin(account, "网页登录检测", presence)
+                    lastLoginCookies = presence
+                }
             }
         }
 
@@ -1205,7 +1244,7 @@ class AndroidSignerPool(
 
         // All operations on a page are serialized by operations.withLock.
         suspend fun <T : Any> withDeadline(timeoutMs: Long, name: String, work: suspend () -> T): T? {
-            val diagnostics = currentCoroutineContext()[UpstreamDiagnostics] ?: UpstreamDiagnostics(logs, account.id)
+            val diagnostics = currentCoroutineContext()[UpstreamDiagnostics] ?: UpstreamDiagnostics(logs, account.id, revision = account.revision)
             val initial = appState()
             val started = System.nanoTime()
             activeDiagnostics = diagnostics
@@ -1228,7 +1267,7 @@ class AndroidSignerPool(
                 prepareWaaBridge(reload = true)
             }
             return try {
-                if (!reload && (!signed || expired)) {
+                if (!reload && (!signed || expired || metadata.visit?.retryDue() != false)) {
                     prepareWaaBridge(reload = false)
                 }
                 snapshotWaa(digest, promptSample)
@@ -1251,11 +1290,14 @@ class AndroidSignerPool(
             if (!buildMaterial(currentAccount, metadata).hasLogin) {
                 throw AuthRequiredFailure("当前账号尚未登录 Google AI Studio，请先网页登录或导入 Cookie。")
             }
-            setStatus(account.id, "正在初始化 WAA")
+            var reuseVM = !reload && signed && waaShellLoaded && !navigation.value.failed &&
+                waaExpiresAt > System.currentTimeMillis()
+            if (reload) clearSignerReady()
+            if (!reuseVM) setStatus(account.id, "正在初始化 WAA")
 
             var refreshMaterial: Pair<String, String>? = null
             val currentDigest = waaScriptDigest
-            if (!reload && waaShellLoaded && signed && currentDigest != null) {
+            if (!reuseVM && !reload && waaShellLoaded && signed && currentDigest != null) {
                 val started = System.nanoTime()
                 val initial = appState()
                 val prev = try {
@@ -1270,17 +1312,6 @@ class AndroidSignerPool(
                 if (!prev.isNullOrEmpty()) {
                     refreshMaterial = currentDigest to prev
                 }
-            }
-
-            if (reload || !waaShellLoaded || navigation.value.failed) {
-                activeDiagnostics?.step("加载 WAA 空壳")
-                load()
-                val document = withTimeoutOrNull(12_000) { navigation.first { it.ready != null || !alive } }
-                    ?: throw GatewayFailure(502, "WAA 空壳加载超时。")
-                requireOpen()
-                failure.value?.let { throw GatewayFailure(502, it) }
-                if (document.ready.isNullOrEmpty()) throw GatewayFailure(502, "WAA 空壳加载失败。")
-                waaShellLoaded = true
             }
 
             val cookieBridge = object : WaaCookieBridge {
@@ -1298,22 +1329,28 @@ class AndroidSignerPool(
                 BrowserUserAgent.fromWebView(android.webkit.WebSettings.getDefaultUserAgent(app)).also { cachedUserAgent = it }
             }
             var currentAuthUser = metadata.authUser ?: currentAccount.authUser
-            val needsMetadata = reload || metadata.apiKey.isBlank() ||
-                "x-goog-ext-519733851-bin" !in metadata.headers || "x-aistudio-visit-id" !in metadata.headers
+            val needsMetadata = reload || metadata.visit?.retryDue() != false
 
             var pendingTerms: WaaPendingTermsAcceptance? = null
             var pendingTermsApiKey = metadata.apiKey.ifBlank { fallbackApiKey }
-            var pendingHeadersToCommit: Map<String, String>? = null
+            var pendingVisit: WaaVisit? = null
 
             if (needsMetadata) {
-                if (reload || waaVisitId.isEmpty()) {
-                    waaVisitId = WaaProtocol.makeVisitToken()
-                }
+                val visitId = WaaProtocol.makeVisitToken()
+                var pageMissing = true
                 try {
                     val pageMeta = waaClient.fetchPageMetadata(currentAuthUser, userAgent, cookieBridge)
                     checkUsable(account)
-                    val resolvedAuthUser = pageMeta.authUser ?: currentAuthUser
-                    currentAuthUser = resolvedAuthUser
+                    requireOpen()
+                    pageMissing = pageMeta.apiKey.isBlank() && metadata.apiKey.isBlank()
+                    if (WaaVisit.identityChanged(currentAuthUser, metadata.email.ifBlank { currentAccount.email }, pageMeta)) {
+                        metadata = metadata.copy(visit = null)
+                        refreshMaterial = null
+                        reuseVM = false
+                        waaShellLoaded = false
+                        clearSignerReady()
+                    }
+                    currentAuthUser = pageMeta.authUser ?: currentAuthUser
                     metadata = metadata.copy(
                         authUser = pageMeta.authUser ?: metadata.authUser,
                         email = pageMeta.email.ifBlank { metadata.email },
@@ -1331,50 +1368,62 @@ class AndroidSignerPool(
                     when (error) {
                         is WaaFailure.RegionUnsupported, is WaaFailure.VerificationRequired, is WaaFailure.AuthRequired, is WaaFailure.NotSignedIn ->
                             throw mapWaaFailure(error)
-                        else -> logs.log("Session", "[${account.label}] 读取 AI Studio 页面元数据失败，将沿用默认参数：${error.message}", LogLevel.WARN)
+                        else -> activeDiagnostics?.warn("读取 AI Studio 页面元数据失败（${metadataError(error)}），60 秒后下次调用再获取")
                     }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
                     checkUsable(account)
-                    logs.log("Session", "[${account.label}] 读取 AI Studio 页面元数据异常：${error.message}", LogLevel.WARN)
+                    requireOpen()
+                    activeDiagnostics?.warn("读取 AI Studio 页面元数据异常（${error.javaClass.simpleName}），60 秒后下次调用再获取")
                 }
 
                 val effectiveApiKey = metadata.apiKey.ifBlank { fallbackApiKey }
                 pendingTermsApiKey = effectiveApiKey
-                val nextHeaders = metadata.headers.toMutableMap()
-                nextHeaders["x-aistudio-visit-id"] = waaVisitId
-
-                try {
-                    val logCtx = waaClient.fetchLoggingContext(currentAuthUser, effectiveApiKey, waaVisitId, userAgent, cookieBridge)
-                    checkUsable(account)
-                    if (logCtx.extensionHeader.isNotEmpty()) {
-                        nextHeaders["x-goog-ext-519733851-bin"] = logCtx.extensionHeader
-                    }
-                    pendingTerms = logCtx.pendingTerms
+                var reason = "上下文为空"
+                val result = try {
+                    waaClient.fetchLoggingContext(currentAuthUser, effectiveApiKey, visitId, userAgent, cookieBridge)
                 } catch (error: WaaFailure) {
                     when (error) {
                         is WaaFailure.RegionUnsupported, is WaaFailure.VerificationRequired, is WaaFailure.AuthRequired, is WaaFailure.NotSignedIn ->
                             throw mapWaaFailure(error)
-                        else -> logs.log("Session", "[${account.label}] GetLoggingContext 失败：${error.message}", LogLevel.WARN)
+                        else -> {
+                            reason = metadataError(error)
+                            null
+                        }
                     }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    checkUsable(account)
-                    logs.log("Session", "[${account.label}] GetLoggingContext 异常：${error.message}", LogLevel.WARN)
+                    reason = error.javaClass.simpleName
+                    null
                 }
-
+                checkUsable(account)
+                requireOpen()
+                val next = WaaVisit.refreshed(metadata.visit, visitId, result?.extensionHeader, pageMissing)
+                if (result?.extensionHeader.isNullOrBlank()) {
+                    val fallback = if (next.context == null) "暂不附带上下文" else "沿用上一组访问上下文"
+                    activeDiagnostics?.warn("GetLoggingContext 失败（$reason），$fallback，条款状态未知，60 秒后下次调用再获取")
+                }
+                pendingTerms = result?.pendingTerms
                 if (pendingTerms != null) {
-                    ready = false
-                    signerReady.value = false
-                    metadata = metadata.copy(
-                        headers = metadata.headers - setOf("x-aistudio-visit-id", "x-goog-ext-519733851-bin"),
-                    )
-                    pendingHeadersToCommit = nextHeaders.toMap()
+                    clearSignerReady()
+                    metadata = metadata.copy(visit = null)
+                    pendingVisit = next
                 } else {
-                    metadata = metadata.copy(headers = nextHeaders.toMap())
+                    metadata = metadata.copy(visit = next)
                 }
+            }
+
+            if (reload || !waaShellLoaded || navigation.value.failed) {
+                activeDiagnostics?.step("加载 WAA 空壳")
+                load()
+                val document = withTimeoutOrNull(12_000) { navigation.first { it.ready != null || !alive } }
+                    ?: throw GatewayFailure(502, "WAA 空壳加载超时。")
+                requireOpen()
+                failure.value?.let { throw GatewayFailure(502, it) }
+                if (document.ready.isNullOrEmpty()) throw GatewayFailure(502, "WAA 空壳加载失败。")
+                waaShellLoaded = true
             }
 
             suspend fun fetchChallengeAndInterpreter(refresh: Pair<String, String>?): Pair<WaaSessionChallenge, String> {
@@ -1423,51 +1472,60 @@ class AndroidSignerPool(
                 return challenge to interpreterSource
             }
 
-            val (challenge, interpreterSource) = if (refreshMaterial != null) {
-                try {
-                    fetchChallengeAndInterpreter(refreshMaterial)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    if (error is RegionPaused || error is VerificationRequiredFailure || error is AuthRequiredFailure || error is RendererGone) {
+            // A metadata-only retry can confirm pending terms with the existing
+            // VM. It must not extend the VM lifetime or repeat Waa/Create.
+            val challenge = if (reuseVM && waaExpiresAt > System.currentTimeMillis()) {
+                null
+            } else {
+                val renewal = refreshMaterial
+                val (challenge, interpreterSource) = if (renewal != null) {
+                    try {
+                        fetchChallengeAndInterpreter(renewal)
+                    } catch (error: CancellationException) {
                         throw error
+                    } catch (error: Exception) {
+                        if (error is RegionPaused || error is VerificationRequiredFailure || error is AuthRequiredFailure || error is RendererGone) {
+                            throw error
+                        }
+                        checkUsable(account)
+                        waaScriptDigest = null
+                        logs.log("Session", "[${account.label}] WAA 增量续签不可用，回退全量拉取 Challenge：${error.message}", LogLevel.WARN)
+                        fetchChallengeAndInterpreter(null)
                     }
-                    checkUsable(account)
-                    waaScriptDigest = null
-                    logs.log("Session", "[${account.label}] WAA 增量续签不可用，回退全量拉取 Challenge：${error.message}", LogLevel.WARN)
+                } else {
                     fetchChallengeAndInterpreter(null)
                 }
-            } else {
-                fetchChallengeAndInterpreter(null)
+
+                val flags = WaaProtocol.decodeBootstrapFlags(challenge.bootstrapPayload)
+                val initExpr = WaaShellBridge.initVmExpression(
+                    scriptDigest = challenge.scriptDigest,
+                    interpreterSource = interpreterSource,
+                    entryGlobal = challenge.entryGlobal,
+                    bytecode = challenge.bytecode,
+                    flags = flags,
+                )
+                call(initExpr, "WAA VM 初始化", 20_000)
+                checkUsable(account)
+                requireOpen()
+                challenge
             }
 
-            val flags = WaaProtocol.decodeBootstrapFlags(challenge.bootstrapPayload)
-            val initExpr = WaaShellBridge.initVmExpression(
-                scriptDigest = challenge.scriptDigest,
-                interpreterSource = interpreterSource,
-                entryGlobal = challenge.entryGlobal,
-                bytecode = challenge.bytecode,
-                flags = flags,
-            )
-            call(initExpr, "WAA VM 初始化", 20_000)
-            checkUsable(account)
-            requireOpen()
-
-            if (pendingTerms != null) {
+            if (pendingTerms != null && pendingVisit != null) {
                 try {
                     val termsProof = snapshotWaa(pendingTerms.signingDigest, "")
                     val acceptBody = pendingTerms.payloadJson(termsProof)
                     waaClient.submitAcceptTerms(
                         currentAuthUser,
                         pendingTermsApiKey,
-                        waaVisitId,
+                        pendingVisit.id,
                         acceptBody,
                         userAgent,
                         cookieBridge,
-                        loggingExtensionHeader = pendingHeadersToCommit?.get("x-goog-ext-519733851-bin"),
+                        loggingExtensionHeader = pendingVisit.context,
                     )
                     checkUsable(account)
-                    pendingHeadersToCommit?.let { metadata = metadata.copy(headers = it) }
+                    requireOpen()
+                    metadata = metadata.copy(visit = pendingVisit)
                     logs.log("Session", "[${account.label}] 已自动确认 AI Studio 使用条款")
                 } catch (error: WaaFailure) {
                     when (error) {
@@ -1495,12 +1553,14 @@ class AndroidSignerPool(
             checkUsable(account)
             requireOpen()
 
-            waaScriptDigest = challenge.scriptDigest
-            waaExpiresAt = System.currentTimeMillis() + WaaProtocol.VM_LIFETIME_MS
+            if (challenge != null) {
+                waaScriptDigest = challenge.scriptDigest
+                waaExpiresAt = System.currentTimeMillis() + WaaProtocol.VM_LIFETIME_MS
+                logs.log("Session", "[${account.label}] WAA 桥接已就绪（解释器 ${challenge.scriptDigest.take(8)}，progLen=${challenge.bytecode.length}）")
+            }
             signerReady.value = true
             ready = true
             setStatus(account.id, "WAA 已就绪")
-            logs.log("Session", "[${account.label}] WAA 桥接已就绪（解释器 ${challenge.scriptDigest.take(8)}，progLen=${challenge.bytecode.length}）")
             return metadata
         }
 
@@ -1522,6 +1582,9 @@ class AndroidSignerPool(
             }
             return proof
         }
+
+        private fun metadataError(error: WaaFailure): String =
+            if (error is WaaFailure.HttpFailure) "HTTP ${error.statusCode}" else error.javaClass.simpleName
 
         private suspend fun mapWaaFailure(error: WaaFailure): GatewayFailure = when (error) {
             is WaaFailure.RegionUnsupported -> {
@@ -1732,8 +1795,17 @@ class AndroidSignerPool(
         }
 
         private inner class PageClient : WebViewClient() {
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                if (compatibilityShell) interceptCompatibilityShellRequest(request) else null
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (!waaShell) return null
+                if (compatibilityShell) return interceptCompatibilityShellRequest(request)
+                val url = request.url
+                val destination = request.requestHeaders?.entries?.firstOrNull { it.key.equals("Sec-Fetch-Dest", true) }?.value
+                val local = WaaShellBridge.isSandboxFrame(
+                    url.scheme, url.host, url.port, url.userInfo, url.encodedPath,
+                    request.method, request.isForMainFrame, destination,
+                )
+                return if (local) sandboxFrameResponse(WaaShellBridge.PROFILE_FRAME_HEADERS) else null
+            }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 if (!request.isForMainFrame || allowsNavigation(request.url)) return false
@@ -1864,6 +1936,11 @@ class AndroidSignerPool(
 
     private fun studio(uri: Uri): Boolean = uri.scheme == "https" && uri.host == "aistudio.google.com" && uri.port in setOf(-1, 443) && uri.userInfo == null
 
+    private fun sandboxFrameResponse(headers: Map<String, String>) = WebResourceResponse(
+        "text/html", "utf-8", 200, "OK", headers,
+        ByteArrayInputStream(WaaShellBridge.SANDBOX_FRAME_HTML.toByteArray(Charsets.UTF_8)),
+    )
+
     private fun interceptCompatibilityShellRequest(request: WebResourceRequest): WebResourceResponse? {
         val url = request.url
         val accept = request.requestHeaders?.entries
@@ -1881,14 +1958,8 @@ class AndroidSignerPool(
             )
         ) {
             WaaShellBridge.CompatibilityShellDecision.PASS_LOCAL -> null
-            WaaShellBridge.CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML -> WebResourceResponse(
-                "text/html",
-                "utf-8",
-                200,
-                "OK",
-                WaaShellBridge.SANDBOX_FRAME_HEADERS,
-                ByteArrayInputStream(WaaShellBridge.SANDBOX_FRAME_HTML.toByteArray(Charsets.UTF_8)),
-            )
+            WaaShellBridge.CompatibilityShellDecision.SYNTHETIC_SANDBOX_HTML ->
+                sandboxFrameResponse(WaaShellBridge.SANDBOX_FRAME_HEADERS)
             WaaShellBridge.CompatibilityShellDecision.BLOCK_EMPTY -> WebResourceResponse(
                 "text/plain",
                 "utf-8",

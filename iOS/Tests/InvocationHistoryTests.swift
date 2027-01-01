@@ -3,6 +3,28 @@ import XCTest
 @testable import GGGateway
 
 final class InvocationHistoryTests: XCTestCase {
+    func testKeyFilterTracksIdentityAndGroupsOnlyRemovedKeys() throws {
+        var filter = InvocationHistoryFilter(range: .all)
+        var entry = record(id: "test")
+        func matches() -> Bool {
+            filter.scoped(to: ["a", "b"]).matches(entry, now: .now, day: "", previousDay: "")
+        }
+        filter.apiKeyIDs = [LocalAccessKey.unknownID]
+        XCTAssertTrue(matches())
+        entry.apiKeyID = "a"
+        entry.apiKeyName = "Old name"
+        filter.apiKeyIDs = ["b", "a"]
+        XCTAssertTrue(matches())
+        filter.apiKeyIDs = [LocalAccessKey.deletedID]
+        XCTAssertFalse(matches())
+        entry.apiKeyID = "gone"
+        XCTAssertTrue(matches())
+        entry.apiKeyID = LocalAccessKey.local.id
+        XCTAssertFalse(matches())
+        filter.resetFiltersKeepingSearch()
+        XCTAssertEqual(filter.activeFilterCount, 0)
+    }
+
     func testLegacyArchiveKeepsRecordsWithMissingFieldsAndUnknownEnums() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -237,6 +259,42 @@ final class InvocationHistoryTests: XCTestCase {
         await fulfillment(of: [publishedFirst, publishedSecond], timeout: 3, enforceOrder: true)
     }
 
+    func testMultipleSelectionsMatchTheSameAttemptAndCountRequestsOnlyOnce() async {
+        let now = Date()
+        let first = UUID(), second = UUID(), other = UUID()
+        let store = InvocationStore(directory: nil, retain: false, retentionDays: 30)
+        var row = completed(account: second, id: "switched", date: now)
+        row.quotaAttempts = [
+            QuotaAttemptRecord(accountID: first, upstreamModel: "gemini-4-neon", startedAt: now, countedCall: true),
+            QuotaAttemptRecord(accountID: first, upstreamModel: "gemini-4-neon", startedAt: now, countedCall: true),
+            QuotaAttemptRecord(accountID: second, upstreamModel: "gemini-4-carbon", startedAt: now, countedCall: true),
+        ]
+        let gemini = record(id: "gemini", date: now.addingTimeInterval(-1), protocolKind: .gemini)
+        var filter = InvocationHistoryFilter(range: .all)
+        filter.accountIDs = [first, other]
+        filter.models = ["gemini-4-carbon", "gemini-4-hydrogen"]
+        filter.protocolKinds = [.openAI, .gemini]
+        XCTAssertEqual(filter.activeFilterCount, 4)
+        let crossed = await store.query(filter, live: [row, gemini])
+        XCTAssertTrue(crossed.records.isEmpty)
+        let options = await store.modelCounts(filter, live: [row, row])
+        XCTAssertEqual(options, ["gemini-4-neon": 1])
+        filter.accountIDs.insert(second)
+        filter.models.insert("gemini-4-neon")
+        let matched = await store.query(filter, live: [row, row, gemini])
+        XCTAssertEqual(matched.records.map(\.id), ["switched"])
+        XCTAssertEqual(matched.counts.total, 1)
+        filter.accountIDs = []
+        let both = await store.query(filter, live: [row, gemini])
+        XCTAssertEqual(both.counts.total, 2)
+        filter.protocolKinds = [.gemini]
+        XCTAssertEqual(both.records.filter { filter.matches($0, now: now, day: "", previousDay: "") }.map(\.id), ["gemini"])
+        filter.text = "保留搜索"
+        filter.resetFiltersKeepingSearch()
+        XCTAssertEqual(filter.activeFilterCount, 0)
+        XCTAssertEqual(filter.text, "保留搜索")
+    }
+
     func testRollingFilterGroupsVariantsAndReturnsTheNextExpiry() async {
         let now = Date()
         let active = record(id: "new", date: now.addingTimeInterval(-30), model: "pg-gemini-4-neon-xhigh")
@@ -435,6 +493,20 @@ final class InvocationHistoryTests: XCTestCase {
         trace.observe(GeminiDecodedChunk(groundingMetadata: first))
         trace.observe(GeminiDecodedChunk(groundingMetadata: cumulative))
         XCTAssertEqual(trace.snapshot.groundingSources, 256)
+    }
+
+    func testTraceKeepsConfirmedBlockAndMergesSparseUsage() {
+        let blocked = GeminiPromptFeedback(blockReason: "SAFETY", blockReasonMessage: "blocked")
+        for feedback in [blocked, nil] {
+            let trace = InvocationTrace(record(id: "blocked", protocolKind: .gemini))
+            trace.observe(.init(finishReason: "SAFETY", promptFeedback: feedback,
+                                usageMetadata: .init(promptTokenCount: 100, candidatesTokenCount: 2, totalTokenCount: 102)))
+            trace.observe(.init(finishReason: "STOP", promptFeedback: .init(blockReason: "BLOCK_REASON_UNSPECIFIED", blockReasonMessage: ""),
+                                usageMetadata: .init(candidatesTokenCount: 5)))
+            XCTAssertTrue(trace.snapshot.matchesSafetyBlock)
+            XCTAssertEqual(trace.snapshot.finishReason, "SAFETY")
+            XCTAssertEqual(trace.snapshot.totalTokens, 105)
+        }
     }
 
     func testNativeFinishReasonsMarkSafetyBlocks() {

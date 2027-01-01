@@ -113,20 +113,34 @@ struct InvocationDetailView: View {
                 Text(error).font(.footnote).foregroundStyle(record.status == .cancelled ? AppTheme.textSecondary : AppTheme.danger)
                     .textSelection(.enabled)
             }
-            if linksToCapture {
-                if let capture = captures.summaries.first(where: { $0.invocationID == record.id }) {
-                    NavigationLink {
-                        RawCaptureDetailView(summary: capture, linksToInvocation: false)
-                    } label: {
-                        Label("查看请求与响应", systemImage: "tray")
-                            .font(.footnote.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                } else if container.config.rawCaptureEnabled {
-                    Text(record.status == .active ? "请求完成后可查看保存的请求与响应。" : "此请求暂无请求与响应记录。")
-                        .font(.caption).foregroundStyle(AppTheme.textSecondary)
+            if server.receiving[record.id] != nil {
+                Button("停止接收", role: .destructive) { server.stopReceiving(record.id) }.buttonStyle(.bordered)
+            } else if let original = record.replayOf {
+                Text("原请求 ID  " + original).font(.caption.monospaced()).textSelection(.enabled)
+                if let source = captures.summaries.first(where: { $0.id == record.replayCapture }) {
+                    NavigationLink("查看原记录") { RawCaptureDetailView(summary: source) }.buttonStyle(.bordered)
+                } else { Text("原记录已过期或不存在").font(.caption).foregroundStyle(AppTheme.textSecondary) }
+            } else if let capture = captures.summaries.first(where: { $0.invocationID == record.id }) {
+                if capture.httpStatus == 499 && capture.replay?.complete == true {
+                    GatewayTag(title: "响应已保存", color: AppTheme.success)
                 }
+                HStack(spacing: 12) {
+                    if linksToCapture {
+                        NavigationLink {
+                            RawCaptureDetailView(summary: capture, linksToInvocation: false)
+                        } label: {
+                            Label("查看请求与响应", systemImage: "tray")
+                                .font(.footnote.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    ReplayButton(replay: server.replay, source: capture)
+                }
+                ReplayUnavailable(source: capture)
+            } else if linksToCapture && container.config.rawCaptureEnabled {
+                Text(record.status == .active ? "请求完成后可查看保存的请求与响应。" : "此请求暂无请求与响应记录。")
+                    .font(.caption).foregroundStyle(AppTheme.textSecondary)
             }
         }
     }
@@ -148,33 +162,47 @@ struct InvocationDetailView: View {
                 Text("相对收到请求").font(.caption2).foregroundStyle(AppTheme.textMuted)
             }
             SurfaceCard(padding: 12) {
-                ForEach(Array(events.enumerated()), id: \.offset) { index, event in
-                    let tone = event.kind.tone
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(spacing: 4) {
-                            Image(systemName: event.kind.icon)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(tone)
-                                .frame(width: 27, height: 27)
-                                .background(tone.opacity(0.11), in: Circle())
-                                .accessibilityHidden(true)
-                            if index + 1 < events.count {
-                                Rectangle().fill(AppTheme.strongBorder).frame(width: 1, height: 13)
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(event.kind.title).font(.footnote.weight(.semibold))
-                            Text(event.detail)
-                                .font(.caption)
-                                .foregroundStyle(AppTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 2)
-                        Text("+\(GatewayTime.latency(event.offsetMs))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(AppTheme.textSecondary)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(events.enumerated()), id: \.offset) { index, event in
+                        timelineRow(event, hasNext: index + 1 < events.count)
                     }
                 }
+            }
+        }
+    }
+
+    private func timelineRow(_ event: InvocationEvent, hasNext: Bool) -> some View {
+        let tone = event.kind.tone
+        let iconSize: CGFloat = 27
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: event.kind.icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tone)
+                .frame(width: iconSize, height: iconSize)
+                .background(tone.opacity(0.11), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(event.kind.title).font(.footnote.weight(.semibold))
+                Text(event.detail)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 2)
+            Text("+\(GatewayTime.latency(event.offsetMs))")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(AppTheme.textSecondary)
+        }
+        .frame(minHeight: hasNext ? 44 : nil, alignment: .top)
+        .padding(.bottom, hasNext ? 12 : 0)
+        .background(alignment: .leading) {
+            if hasNext {
+                Rectangle()
+                    .fill(AppTheme.strongBorder)
+                    .frame(width: 1)
+                    .frame(width: iconSize)
+                    .padding(.top, iconSize)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -271,6 +299,7 @@ struct InvocationDetailView: View {
             SectionEyebrow(text: "请求信息")
             SurfaceCard {
                 metadataRow("请求 ID", record.id)
+                if let name = record.apiKeyName { metadataRow("API Key 名称", name) }
                 metadataRow("路径", record.path)
                 if !record.model.isEmpty { metadataRow("客户端模型", record.model) }
                 if !record.upstreamModel.isEmpty { metadataRow("上游模型", record.upstreamModel) }
@@ -280,6 +309,7 @@ struct InvocationDetailView: View {
                     let attempts = record.switchCount > 0 ? " · 尝试 \(record.switchCount + 1) 个" : ""
                     metadataRow(record.status == .success ? "命中账号" : "最后尝试账号", record.accountLabel + tier + attempts)
                 }
+                if record.refreshCount > 0 { metadataRow("刷新会话", "\(record.refreshCount) 次") }
                 metadataRow("重试 / 续写", "\(record.retryCount) 次 / \(record.continuationCount) 轮")
                 if let finish = record.finishReason { metadataRow("上游结束原因", finish) }
                 if let client = record.clientFinishReason, client != record.finishReason { metadataRow("客户端结束原因", client) }
@@ -318,6 +348,7 @@ private extension InvocationEvent.Kind {
         case .signed: return "签名完成"
         case .failed: return "上游尝试失败"
         case .retry: return "重试"
+        case .refreshed: return "刷新会话"
         case .cooledDown: return "模型冷却"
         case .firstContent: return "首段响应"
         case .continued: return "自动续写"
@@ -337,7 +368,7 @@ private extension InvocationEvent.Kind {
         case .skipped: return "forward.end"
         case .signed: return "signature"
         case .failed: return "exclamationmark.circle"
-        case .retry: return "arrow.clockwise"
+        case .retry, .refreshed: return "arrow.clockwise"
         case .cooledDown: return "clock"
         case .firstContent: return "bolt"
         case .continued: return "text.append"
@@ -351,7 +382,7 @@ private extension InvocationEvent.Kind {
     var tone: Color {
         switch self {
         case .failed: return AppTheme.danger
-        case .cooledDown, .retry, .skipped: return AppTheme.warning
+        case .cooledDown, .retry, .refreshed, .skipped: return AppTheme.warning
         case .finished: return AppTheme.success
         case .received, .resolved, .other: return AppTheme.textSecondary
         default: return AppTheme.accent

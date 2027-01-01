@@ -2,6 +2,63 @@ import XCTest
 @testable import GGGateway
 
 final class ResponseCaptureBufferTests: XCTestCase {
+    func testStatelessPreviewPreservesPrettyPrintedPrefixAndTruncation() {
+        let text = JSONValue.string(String(repeating: "中🙂\n\\\"/", count: 500))
+        let message = JSONValue.object(["type": .string("message"), "content": .array([.object(["text": text])])])
+        let calls = (0..<90).map { JSONValue.object(["id": .int(Int64($0)), "arguments": .string("🙂工具")]) }
+        let values: [JSONValue] = [
+            .object(["object": .string("response"), "output": .array([message])]),
+            .object(["object": .string("response"), "output": .array(calls + [message])]),
+            .object(["object": .string("response"), "instructions": text, "output": .array([message])]),
+            .object(["object": .string("interaction"), "steps": .array([message]), "status": .string("completed")])
+        ]
+        for value in values {
+            let full = value.encodedString(pretty: true)
+            for limit in [0, 7, 32, 175, 512, 513, 514, 515, full.utf8.count - 1, full.utf8.count, full.utf8.count + 1] {
+                var capture = ResponseCaptureBuffer(maxBytes: 4 * limit)
+                let expected = capture.describe(value, preencoded: full)
+                XCTAssertEqual(capture.describe(value), expected)
+                XCTAssertEqual(capture.describe(value, truncated: true), capture.describe(value, truncated: true, preencoded: full))
+                XCTAssertEqual(capture.captureClientResponse(value), expected)
+                XCTAssertEqual(capture.clientRawResponse, CaptureText.limited(full, to: limit))
+            }
+        }
+    }
+
+    func testNonStreamingMergeBudgetIncludesNestedDataAndKeepsLongFields() {
+        XCTAssertEqual(MakerSuiteChunkMerger.responseByteLimit, 64 << 20)
+        var merged = MakerSuiteChunkMerger.response(coalesceSignedTail: false, limit: 40)
+        merged.append(.init(parts: [.init(text: "1234")], hasCandidate: true))
+        merged.append(.init(parts: [.init(text: "5678")], hasCandidate: true))
+        XCTAssertFalse(merged.wasTruncated)
+        XCTAssertEqual(merged.buildJSONValue()["candidates"]?[0]?["content"]?["parts"]?[0]?["text"], .string("12345678"))
+        merged.append(.init(parts: [.init(text: "x")], hasCandidate: true))
+        XCTAssertTrue(merged.wasTruncated)
+
+        var tool = MakerSuiteChunkMerger.response(coalesceSignedTail: true, limit: 2 << 20)
+        let payload = JSONValue.object(["data": .string(String(repeating: "A", count: 3 << 20))])
+        tool.append(.init(parts: [.init(functionCall: (nil, "f", payload))], hasCandidate: true))
+        XCTAssertTrue(tool.wasTruncated)
+
+        var response = MakerSuiteChunkMerger.response(coalesceSignedTail: true)
+        let message = String(repeating: "m", count: 2048)
+        response.append(.init(finishReason: "SAFETY", finishMessage: message, hasCandidate: true))
+        XCTAssertFalse(response.wasTruncated)
+        XCTAssertEqual(response.buildJSONValue()["candidates"]?[0]?["finishMessage"], .string(message))
+    }
+
+    func testCitationBudgetIgnoresHeavyNonTextFields() {
+        var index = MakerSuiteChunkMerger(coalesceSignedTail: true, maxBytes: 120, maxParts: 3)
+        let payload = String(repeating: "A", count: 1024)
+        index.appendCitationContext(.init(parts: [
+            .init(text: payload, thought: true, thoughtSignature: payload),
+            .init(inlineData: ("image/png", payload)), .init(text: "visible")
+        ], hasCandidate: true))
+        XCTAssertFalse(index.wasTruncated)
+        index.appendCitationContext(.init(parts: [.init(text: payload)], hasCandidate: true))
+        XCTAssertTrue(index.wasTruncated)
+    }
+
     func testLongStreamsStopRetainingAndFormattingChunksAtTheBudget() {
         let budget = 2_048
         let fieldLimit = budget / 4

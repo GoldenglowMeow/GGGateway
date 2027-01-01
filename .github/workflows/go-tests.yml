@@ -1,0 +1,89 @@
+name: Go Tests
+run-name: "[Go Tests] ${{ github.ref_name }}"
+
+on:
+  pull_request:
+    paths:
+      - "Go/**"
+      - "shared/**"
+      - ".github/workflows/go-*.yml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Test ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-amd64
+          - os: windows-2025
+            target: windows-amd64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: Go
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: Go/go.mod
+          cache-dependency-path: Go/go.sum
+      - name: Test gateway and platform integration
+        run: |
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -timeout=3m ./...
+      - name: Start a standalone build with a clean data directory
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          binary=$(python tools/release.py --target "${{ matrix.target }}" | tr -d '\r')
+          version=$(python tools/release.py --version | tr -d '\r')
+          python tools/smoke.py --binary "$binary" --version "$version"
+
+  console:
+    name: Web console
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - working-directory: Go
+        run: |
+          for file in web/*.js; do node --check "$file"; done
+          node --test --test-isolation=none web/tests/*.test.cjs
+          python3 -m py_compile cmd/gggateway/login_gtk.py
+          python3 tools/test_ggg.py
+
+  containers:
+    name: Docker Compose
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate deployment and isolated Chromium before and after restart
+        run: |
+          python3 Go/tools/test_release.py
+          docker compose -f Go/compose.yaml -f Go/compose.dual.yaml config --quiet
+          bash Go/tools/compose-smoke.sh
+
+  arm-images:
+    name: Build ARM64 Docker images
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - name: Verify both ARM64 targets without publishing
+        run: |
+          for target in gateway renderer; do
+            docker buildx build --platform linux/arm64 --target "$target" --output type=cacheonly -f Go/Dockerfile .
+          done

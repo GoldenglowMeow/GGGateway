@@ -18,6 +18,38 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ProtocolTest {
+    @Test fun searchSuffixComposesWithThinkingAndPreservesTools() {
+        val catalog = Catalog.merge(emptyList())
+        val base = "pg-gemini-4-neon"
+        val openAI = parseJson("""{"messages":[{"role":"user","content":"test"}],"tools":[{"type":"function","function":{"name":"lookup"}}]}""") as JsonObject
+        val native = parseJson("""{"contents":[{"parts":[{"text":"test"}]}],"tools":[{"google_search":{}},{"functionDeclarations":[{"name":"lookup"}]}]}""") as JsonObject
+        val plain = RequestConversion.gemini(ApiProtocol.OPENAI, openAI, assertNotNull(catalog.resolve(base)), ThoughtSignatures())
+        assertFalse(plain["tools"].items.any { it["googleSearch"].present != null })
+        for (suffix in listOf("-search", "-search-low", "-low-search")) {
+            val spec = assertNotNull(catalog.resolve("models/$base$suffix"))
+            assertTrue(spec.googleSearch)
+            assertEquals(if (suffix == "-search") "$base-search" else "$base-search-low", spec.requestId)
+            assertEquals("gemini-4-neon", Catalog.canonicalUpstreamModel(spec.requestId))
+            assertEquals(base, Catalog.canonicalDisplayModel("$base$suffix"))
+            for ((protocol, request) in listOf(ApiProtocol.GEMINI to native, ApiProtocol.OPENAI to openAI)) {
+                val body = RequestConversion.gemini(protocol, request, spec, ThoughtSignatures())
+                assertEquals(1, body["tools"].items.count { it["googleSearch"].present != null })
+                val wire = WireEncoder.encode(body, spec.model.name)
+                assertEquals("models/gemini-4-neon", wire.at(0).text)
+                assertEquals(if (suffix == "-search") 3 else 1, wire.at(3)[16][3].integer)
+                assertEquals(1, wire.at(6).items.count { it.at(3).present != null })
+                assertTrue(wire.at(6).items.any { it.at(1)[0][0].text == "lookup" })
+            }
+        }
+        val only = assertNotNull(catalog.resolve("$base-search"))
+        val injected = RequestConversion.gemini(ApiProtocol.GEMINI, JsonObject(native - "tools"), only, ThoughtSignatures())
+        assertEquals(1, injected["tools"].items.size)
+        assertNotNull(injected["tools"][0]["googleSearch"].present)
+        for (bad in listOf("-search-search", "-high-search-low", "-search-high-search", "-minimal-search")) {
+            assertNull(catalog.resolve("$base$bad"))
+        }
+    }
+
     @Test fun nativeAliasesDoNotRewriteToolBusinessFields() {
         val body = parseJson("""
           {
@@ -264,7 +296,7 @@ class ProtocolTest {
     @Test fun mediaResolutionAndSchemaOrderingAreEncodedOnTheWire() {
         val body = parseJson("""
           {"contents":[{"parts":[{"text":"test"}]}],"generationConfig":{
-            "mediaResolution":"MEDIA_RESOLUTION_HIGH",
+            "mediaResolution":"MEDIA_RESOLUTION_HIGH","responseMimeType":"application/json",
             "responseSchema":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},
               "propertyOrdering":["b","unknown","b",null,1]}
           }}
@@ -463,7 +495,7 @@ class ProtocolTest {
         assertTrue(fallback.usesDefaults)
         assertEquals(setOf(account.id), fallback.entries.first { it.model.name == "gemini-4-neon" }.accountIds)
         val models = listOf(model("gemini-4-neon"), model("gemini-4-carbon"), model("gemini-3-flash-preview"))
-        assertEquals(models.map { it.name }.sorted(), Catalog.merge(listOf(account.copy(models = models))).models.map { it.name })
+        assertEquals(models.map { it.name }, Catalog.merge(listOf(account.copy(models = models))).models.map { it.name })
         val zeroLimit = CatalogModel("gemini-4-neon", outputLimit = 0, continuationLimit = 65_536)
         val continuation = assertNotNull(OutputContinuation.create(zeroLimit, JsonArray(emptyList())))
         assertEquals(32_768L, continuation.roundLimit)
@@ -501,6 +533,38 @@ class ProtocolTest {
         assertEquals(7L, seen.last().usage?.input)
     }
 
+    @Test fun retryIntervalHeadersAndDailyCooldownAreIndependent() = runBlocking {
+        val daily = Cooldown(Long.MAX_VALUE, "日请求额度已用尽")
+        val service = Cooldown(Long.MAX_VALUE, "上游服务异常 (HTTP 503)")
+        val account = Account(label = "test", signedIn = true, cooldowns = mapOf("a" to daily, "b" to service))
+        val state = GatewayState(GatewayPreferences(GatewayConfig(), listOf(account))) {}
+        val policy = RetryPolicy(dailyCooldown = false, interval = RetryInterval.EXPONENTIAL)
+        state.update { it.copy(config = it.config.copy(retryPolicy = policy)) }
+        assertEquals(mapOf("b" to service), state.snapshot.accounts.single().cooldowns)
+        assertEquals(60_000L, policy.waitMs(5_000, 5))
+        assertEquals(9_000L, policy.waitMs(5_000, 1, retryAfter = 9))
+        assertNull(policy.waitMs(0, 1, retryAfter = 61))
+        assertEquals(9L, retryAfterSeconds("Sun, 06 Nov 1994 08:49:37 GMT", 784111768250L))
+        assertEquals(RetryAction.RETRY_SWITCH, policy.action(RetryCause.SERVICE))
+        assertEquals(RetryAction.RETRY, policy.action(RetryCause.DISCONNECT))
+        assertEquals(RetryAction.SWITCH, policy.action(RetryCause.DAILY))
+    }
+
+    @Test fun mergedBufferKeepsUtf8TextAndDropsAllPartsOnOverflow() {
+        val buffer = PartBuffer(false, limit = 40)
+        buffer.append(objectOf("text" to value("1234")))
+        buffer.append(objectOf("text" to value("5678")))
+        assertFalse(buffer.overflow)
+        buffer.append(objectOf("text" to value("x")))
+        assertTrue(buffer.overflow)
+        assertTrue(buffer.result().isEmpty())
+        val refs = PartBuffer(true, limit = 120, visibleTextOnly = true)
+        refs.append(objectOf("inlineData" to objectOf("data" to value("A".repeat(1024)))))
+        refs.append(objectOf("text" to value("visible")))
+        assertFalse(refs.overflow)
+        assertEquals(2, refs.result().size)
+    }
+
     @Test fun temporaryLimitAndRegionRemainDistinct() {
         val temporary = UpstreamFailure(429, "You've reached your usage limit for this model (resets in 10 hours, 48 minutes).")
         assertEquals(UpstreamFailureKind.TEMPORARY_LIMIT, temporary.kind)
@@ -531,6 +595,33 @@ class ProtocolTest {
 
         val withCapturedTier0 = withCapturedUltra.copy(templateHeaders = mapOf("X-AIStudio-G1-Tier" to "TIER0"))
         assertNull(withCapturedTier0.headers(accountTier = AccountTier.UNKNOWN)["x-aistudio-g1-tier"])
+    }
+
+    @Test fun listingOptionsExpandSupportedVariantsBeforeGeminiPagination() {
+        val base = "pg-gemini-4-neon"
+        val live = CatalogModel("gemini-4-neon", thinkingLevels = listOf("LOW", "HIGH"))
+        val second = CatalogModel("plain-model", thinkingLevels = emptyList())
+        val hidden = CatalogModel("unavailable", minimumTier = AccountTier.ULTRA)
+        val catalog = Catalog(listOf(live, second, hidden).map { CatalogEntry(it, emptySet()) }, false)
+        fun ids(o: ModelListing) = catalog.list(ApiProtocol.OPENAI, emptyMap(), o)["data"].items.map { it["id"].text }
+        assertEquals(listOf(base, second.id), ids(ModelListing()))
+        assertEquals(listOf(base, "$base-search", second.id, "${second.id}-search"), ids(ModelListing(search = true, combined = true)))
+        assertEquals(listOf(base, "$base-low", "$base-high", second.id), ids(ModelListing(thinking = true, combined = true)))
+        val options = ModelListing(thinking = true, search = true)
+        val common = listOf(base, "$base-low", "$base-high", "$base-search")
+        assertEquals(common + listOf(second.id, "${second.id}-search"), ids(options))
+        val all = options.copy(combined = true)
+        val expected = common + listOf("$base-search-low", "$base-search-high", second.id, "${second.id}-search")
+        assertEquals(expected, ids(all))
+        val first = catalog.list(ApiProtocol.GEMINI, mapOf("pageSize" to "5"), all)
+        assertEquals("$base-search-low", first["nextPageToken"].text)
+        val next = catalog.list(ApiProtocol.GEMINI, mapOf("pageToken" to "$base-search-low"), all)
+        val rows = first["models"].items + next["models"].items
+        assertEquals(expected.map { "models/$it" }, rows.map { it["name"].text })
+        assertEquals(live.name, rows[5]["baseModelId"].text)
+        assertEquals("${live.displayName} · Google 搜索 · HIGH", rows[5]["displayName"].text)
+        assertNull(next["nextPageToken"].text)
+        for (id in expected) assertEquals(id, catalog.resolve(id)?.requestId)
     }
 
     @Test fun modelListsUseSameCatalogAndRejectUnsupportedSuffixes() {
@@ -795,7 +886,8 @@ class ProtocolTest {
             404,
             """{"error":{"code":404,"message":"Ambiguous request for service '' and method '/GenerativeService.StreamGenerateContentPerUserQuota'.  Please use fully qualified (unique) service and method names to call this method.","status":"NOT_FOUND"}}""",
         )
-        assertEquals(UpstreamFailureKind.HIGH_DEMAND, transientRouting404.kind)
+        assertEquals(UpstreamFailureKind.ROUTING, transientRouting404.kind)
+        assertEquals(RetryCause.SERVICE, transientRouting404.retryCause("gemma-4-26b-a4b-it", false))
         assertEquals(null, transientRouting404.cooldown("gemma-4-26b-a4b-it", now = nowMs))
         val realModel404 = UpstreamFailure(404, """{"error":{"code":404,"message":"models/gemini-2.5-flash is not found.","status":"NOT_FOUND"}}""")
         assertEquals(UpstreamFailureKind.OTHER, realModel404.kind)
@@ -827,7 +919,7 @@ class ProtocolTest {
             """{"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"custom_future"},"reasoning_effort":"low"}""",
         ) as JsonObject
         val unknownConverted = RequestConversion.gemini(ApiProtocol.OPENAI, unknownType, baseSpec, ThoughtSignatures())
-        assertNull(unknownConverted["generationConfig"]["thinkingConfig"]["thinkingLevel"].present)
+        assertEquals("HIGH", unknownConverted["generationConfig"]["thinkingConfig"]["thinkingLevel"].text)
     }
 
     @Test fun traceTracksStreamTtftAndDeduplicatedToolCountsAndEvents() = runBlocking {
@@ -992,7 +1084,7 @@ class ProtocolTest {
                 {"role":"user","parts":[
                     {"text":"hello"},
                     {"inlineData":{"mimeType":"image/png","data":"AQID"}},
-                    {"fileData":{"mimeType":"drive-doc-id","fileUri":"https://example.invalid/doc"}}
+                    {"fileData":{"mimeType":"video/*","fileUri":"https://www.youtube.com/watch?v=abcdefghijk"}}
                 ]},
                 {"role":"model","parts":[
                     {"executableCode":{"language":"PYTHON","code":"print(1)"}},
@@ -1003,7 +1095,7 @@ class ProtocolTest {
             ]}""",
         ) as JsonObject
         val wire = WireEncoder.encode(body, "gemini-4-neon")
-        assertEquals(shaHex("SHA-256", "hello AQID drive-doc-id    done"), WireEncoder.contentDigest(wire))
+        assertEquals(shaHex("SHA-256", "hello AQID     done"), WireEncoder.contentDigest(wire))
     }
 
     @Test fun emptyAndShortUsageArraysDecodeWithoutIndexOutOfBounds() = runBlocking {

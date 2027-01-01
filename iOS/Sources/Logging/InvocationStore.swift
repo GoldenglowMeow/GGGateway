@@ -1,6 +1,24 @@
 import Combine
 import Foundation
 
+private extension RequestRecord {
+    // Use the same attempt, date and legacy final-account fallback for
+    // account cards and for the history opened by tapping a card.
+    func anyParticipant(_ match: (UUID?, String, Date, String) -> Bool) -> Bool {
+        guard let attempts = quotaAttempts, !attempts.isEmpty else {
+            return match(accountID, filterModel, startedAt, quotaDay)
+        }
+        for attempt in attempts {
+            if match(attempt.accountID, attempt.upstreamModel.isEmpty ? filterModel : attempt.upstreamModel,
+                     attempt.startedAt ?? startedAt, attempt.quotaDay ?? quotaDay) {
+                return true
+            }
+        }
+        guard let accountID, !attempts.contains(where: { $0.accountID == accountID }) else { return false }
+        return match(accountID, filterModel, attempts.compactMap(\.startedAt).max() ?? startedAt, latestQuotaDay)
+    }
+}
+
 struct InvocationHistoryFilter: Equatable, Hashable, Sendable {
     enum Range: String, CaseIterable, Identifiable, Sendable {
         case currentCycle = "本额度周期"
@@ -22,112 +40,151 @@ struct InvocationHistoryFilter: Equatable, Hashable, Sendable {
     var range: Range = .currentCycle
     var customStart: Date?
     var customEnd: Date?
-    var accountID: UUID?
-    var protocolKind: APIProtocolKind?
-    var model: String?
+    var accountIDs: Set<UUID> = []
+    var protocolKinds: Set<APIProtocolKind> = []
+    var apiKeyIDs: Set<String> = []
+    private var currentKeyIDs: Set<String> = []
+
+    func scoped(to keys: Set<String>) -> Self {
+        var scope = self
+        if apiKeyIDs.contains(LocalAccessKey.deletedID) { scope.currentKeyIDs = keys }
+        return scope
+    }
+    var models: Set<String> = []
     var status: RequestStatus?
     var text = ""
 
+    init(range: Range = .currentCycle, customStart: Date? = nil, customEnd: Date? = nil,
+         accountID: UUID? = nil, model: String? = nil, status: RequestStatus? = nil, text: String = "") {
+        self.range = range
+        self.customStart = customStart
+        self.customEnd = customEnd
+        if let accountID { accountIDs.insert(accountID) }
+        if let model {
+            let name = PlaygroundModelCatalog.canonicalUpstreamModel(model)
+            if !name.isEmpty { models.insert(name) }
+        }
+        self.status = status
+        self.text = text
+    }
+
     var activeFilterCount: Int {
         (range != .currentCycle ? 1 : 0)
-            + (accountID != nil ? 1 : 0)
-            + (model != nil ? 1 : 0)
-            + (protocolKind != nil ? 1 : 0)
+            + (accountIDs.isEmpty ? 0 : 1)
+            + (models.isEmpty ? 0 : 1)
+            + (protocolKinds.isEmpty ? 0 : 1)
+            + (apiKeyIDs.isEmpty ? 0 : 1)
     }
 
     mutating func resetFiltersKeepingSearch() {
-        let savedText = text
-        self = InvocationHistoryFilter(text: savedText)
+        // The status selector and search field are outside the filter sheet.
+        self = InvocationHistoryFilter(status: status, text: text)
+    }
+
+    // A match must come from one attempt. A switch may cross quota boundaries.
+    private func anyCandidate(_ record: RequestRecord, where matches: (String, Date, String) -> Bool) -> Bool {
+        if !protocolKinds.isEmpty && !protocolKinds.contains(record.protocolKind) { return false }
+        if !apiKeyIDs.isEmpty {
+            let id = record.apiKeyID ?? LocalAccessKey.unknownID
+            let deleted = !id.hasPrefix("@") && !currentKeyIDs.contains(id) && apiKeyIDs.contains(LocalAccessKey.deletedID)
+            if !apiKeyIDs.contains(id) && !deleted { return false }
+        }
+        return record.anyParticipant { id, model, date, day in
+            (accountIDs.isEmpty || id.map(accountIDs.contains) == true) && matches(model, date, day)
+        }
+    }
+
+    private func matchesModel(_ raw: String) -> Bool {
+        models.isEmpty || models.contains(raw) || models.contains(PlaygroundModelCatalog.canonicalUpstreamModel(raw))
+    }
+
+    private func matchesRange(_ date: Date, _ dayKey: String, now: Date, day: String, previousDay: String) -> Bool {
+        switch range {
+        case .currentCycle: return dayKey == day
+        case .previousCycle: return dayKey == previousDay
+        case .last24Hours: return date.addingTimeInterval(24 * 60 * 60) > now
+        case .custom:
+            let start = customStart ?? InvocationDay.interval(at: now).start
+            let end = customEnd ?? now
+            return date >= min(start, end) && date <= max(start, end)
+        case .all: return true
+        }
     }
 
     func matches(_ record: RequestRecord, now: Date, day: String, previousDay: String) -> Bool {
-        if let protocolKind, record.protocolKind != protocolKind { return false }
-        if !includes(status: record.status) { return false }
-
-        let targetCanonicalModel = model.map(PlaygroundModelCatalog.canonicalUpstreamModel)
-        func matchesModel(_ raw: String) -> Bool {
-            guard let model, let targetCanonicalModel else { return true }
-            return raw == model || PlaygroundModelCatalog.canonicalUpstreamModel(raw) == targetCanonicalModel
-        }
-        func matchesRange(dayKey: String, date: Date) -> Bool {
-            switch range {
-            case .currentCycle:
-                return dayKey == day
-            case .previousCycle:
-                return dayKey == previousDay
-            case .last24Hours:
-                return date.addingTimeInterval(24 * 60 * 60) > now
-            case .custom:
-                let start = customStart ?? InvocationDay.interval(at: now).start
-                let end = customEnd ?? now
-                let lower = min(start, end)
-                let upper = max(start, end)
-                return date >= lower && date <= upper
-            case .all:
-                return true
-            }
-        }
-
-        let hasAttempts = record.quotaAttempts?.isEmpty == false
-        let scopeMatched: Bool
-        if hasAttempts, let attempts = record.quotaAttempts {
-            let directMatch = attempts.contains { attempt in
-                (accountID == nil || attempt.accountID == accountID)
-                    && matchesModel(attempt.upstreamModel.isEmpty ? record.filterModel : attempt.upstreamModel)
-                    && matchesRange(dayKey: attempt.quotaDay ?? record.quotaDay, date: attempt.startedAt ?? record.startedAt)
-            }
-            if directMatch {
-                scopeMatched = true
-            } else if let finalAcc = record.accountID, !attempts.contains(where: { $0.accountID == finalAcc }) {
-                let tailDate = attempts.compactMap(\.startedAt).max() ?? record.startedAt
-                scopeMatched = (accountID == nil || finalAcc == accountID)
-                    && matchesModel(record.filterModel)
-                    && matchesRange(dayKey: record.latestQuotaDay, date: tailDate)
-            } else {
-                scopeMatched = false
-            }
-        } else {
-            scopeMatched = (accountID == nil || record.accountID == accountID)
-                && matchesModel(record.filterModel)
-                && matchesRange(dayKey: record.quotaDay, date: record.startedAt)
-        }
-        guard scopeMatched else { return false }
-
+        guard includes(status: record.status), anyCandidate(record, where: { raw, date, key in
+            matchesModel(raw) && matchesRange(date, key, now: now, day: day, previousDay: previousDay)
+        }) else { return false }
         let statusLabel = record.status == .cancelled || record.httpStatus == 499 ? "取消" : ""
-        return text.isEmpty || [record.model, record.upstreamModel, record.accountLabel, record.id, record.errorMessage ?? "",
+        return text.isEmpty || [record.model, record.upstreamModel, record.accountLabel, record.apiKeyName ?? "", record.id, record.errorMessage ?? "",
                                record.errorStatus ?? "", record.httpStatus.map(String.init) ?? "", statusLabel]
             .contains { $0.localizedCaseInsensitiveContains(text) }
+            || record.quotaAttempts?.contains { $0.accountLabel?.localizedCaseInsensitiveContains(text) == true } == true
+    }
+
+    func modelsInScope(
+        _ record: RequestRecord, now: Date, day: String, previousDay: String, onMatch: (Date) -> Void = { _ in }
+    ) -> Set<String> {
+        var result: Set<String> = []
+        _ = anyCandidate(record) { raw, date, key in
+            if matchesRange(date, key, now: now, day: day, previousDay: previousDay) {
+                let name = PlaygroundModelCatalog.canonicalUpstreamModel(raw)
+                if !name.isEmpty {
+                    result.insert(name)
+                    onMatch(date)
+                }
+            }
+            return false
+        }
+        return result
     }
 
     func matchingCandidateDates(for record: RequestRecord) -> [Date] {
-        let targetCanonicalModel = model.map(PlaygroundModelCatalog.canonicalUpstreamModel)
-        func matchesModel(_ raw: String) -> Bool {
-            guard let model, let targetCanonicalModel else { return true }
-            return raw == model || PlaygroundModelCatalog.canonicalUpstreamModel(raw) == targetCanonicalModel
+        var dates: [Date] = []
+        _ = anyCandidate(record) { raw, date, _ in
+            if matchesModel(raw) { dates.append(date) }
+            return false
         }
-        if let attempts = record.quotaAttempts, !attempts.isEmpty {
-            var dates = attempts.compactMap { attempt -> Date? in
-                guard (accountID == nil || attempt.accountID == accountID),
-                      matchesModel(attempt.upstreamModel.isEmpty ? record.filterModel : attempt.upstreamModel) else { return nil }
-                return attempt.startedAt ?? record.startedAt
-            }
-            if let finalAcc = record.accountID,
-               !attempts.contains(where: { $0.accountID == finalAcc }),
-               (accountID == nil || finalAcc == accountID),
-               matchesModel(record.filterModel) {
-                dates.append(attempts.compactMap(\.startedAt).max() ?? record.startedAt)
-            }
-            return dates
-        }
-        guard (accountID == nil || record.accountID == accountID),
-              matchesModel(record.filterModel) else { return [] }
-        return [record.startedAt]
+        return dates
     }
 
     func includes(status actual: RequestStatus) -> Bool {
         guard let status else { return true }
         return actual == status || (status == .error && actual == .cancelled)
     }
+}
+
+// Only changes that affect model membership should refresh the filter sheet.
+// Token counts, latency and stream progress are deliberately absent.
+struct InvocationModelScope: Equatable, Sendable {
+    private struct Candidate: Equatable, Sendable {
+        let accountID: UUID?
+        let model: String
+        let date: Date
+        let day: String
+    }
+
+    private let id: String
+    private let protocolKind: APIProtocolKind
+    private let apiKeyID: String?
+    private let current: Candidate
+    private let attempts: [Candidate]
+
+    init(_ record: RequestRecord) {
+        id = record.id
+        protocolKind = record.protocolKind
+        apiKeyID = record.apiKeyID
+        current = Candidate(accountID: record.accountID, model: record.filterModel, date: record.startedAt, day: record.quotaDay)
+        attempts = (record.quotaAttempts ?? []).map {
+            Candidate(accountID: $0.accountID, model: $0.upstreamModel, date: $0.startedAt ?? record.startedAt,
+                      day: $0.quotaDay ?? record.quotaDay)
+        }
+    }
+}
+
+struct InvocationModelSummary: Sendable {
+    var counts: [String: Int] = [:]
+    var nextExpiration: Date?
 }
 
 struct InvocationCounts: Equatable, Sendable {
@@ -193,8 +250,15 @@ struct InvocationQueryResult: Sendable {
     var nextExpiration: Date?
     var matchedBaseIDs: Set<String> = []
 
-    func merging(live: [RequestRecord], filter: InvocationHistoryFilter, now: Date = .now) -> InvocationQueryResult {
-        guard !live.isEmpty else { return self }
+    func merging(
+        live: [RequestRecord], filter: InvocationHistoryFilter, now: Date = .now, limit: Int? = nil
+    ) -> InvocationQueryResult {
+        var out = self
+        // The list needs the full counts but only a sorted prefix. Keep the
+        // archived ID set shared instead of copying it for every live update.
+        let visible = max(0, limit ?? Int.max)
+        if records.count > visible { out.records = Array(records.prefix(visible)) }
+        guard !live.isEmpty else { return out }
         let localCalendar = Calendar.current
         var normalized = filter
         normalized.text = normalized.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -202,11 +266,11 @@ struct InvocationQueryResult: Sendable {
         base.status = nil
         let day = InvocationDay.key(at: now)
         let previousDay = InvocationDay.previousKey(at: now)
-        var out = self
+        var additions: Set<String> = []
         var appendedRecords = false
         for record in live {
             guard base.matches(record, now: now, day: day, previousDay: previousDay),
-                  out.matchedBaseIDs.insert(record.id).inserted else { continue }
+                  !matchedBaseIDs.contains(record.id), additions.insert(record.id).inserted else { continue }
             out.counts.add(record.status)
             if let duration = normalized.range.duration {
                 for candidateDate in base.matchingCandidateDates(for: record) {
@@ -224,10 +288,12 @@ struct InvocationQueryResult: Sendable {
                 appendedRecords = true
             }
         }
+        if limit == nil { out.matchedBaseIDs.formUnion(additions) }
         if appendedRecords {
             out.records.sort { lhs, rhs in
                 lhs.startedAt == rhs.startedAt ? lhs.id > rhs.id : lhs.startedAt > rhs.startedAt
             }
+            if out.records.count > visible { out.records.removeLast(out.records.count - visible) }
         }
         return out
     }
@@ -326,9 +392,10 @@ struct ModelCycleUsage: Equatable, Sendable {
                 if attempt.countedCall {
                     usage.calls = RequestRecord.add(usage.calls, 1)
                     usage.tokens = RequestRecord.add(usage.tokens, max(0, attempt.tokens))
-                    if usage.lastSuccessAt.map({ attemptDate > $0 }) ?? true {
-                        usage.lastSuccessAt = attemptDate
-                    }
+                }
+                if (attempt.countedCall || attempt.recovered == true),
+                   usage.lastSuccessAt.map({ attemptDate > $0 }) ?? true {
+                    usage.lastSuccessAt = attemptDate
                 }
                 map[attempt.accountID, default: [:]][upstream] = usage
             }
@@ -385,6 +452,7 @@ struct InvocationHistory: Equatable, Sendable {
     var currentCycleUsage: [UUID: [String: ModelCycleUsage]] = [:]
     var previousCycleUsage: [UUID: [String: ModelCycleUsage]] = [:]
     var accountLabels: [UUID: String] = [:]
+    var apiKeyIDs: Set<String> = []
     var accountTiers: [UUID: AccountTier] = [:]
     var models: Set<String> = []
     var modelCountsByDay: [String: [String: Int]] = [:]
@@ -408,10 +476,26 @@ struct InvocationHistory: Equatable, Sendable {
         return recentFlushed.compactMap { $0.revision > baseRevision ? $0.record : nil }
     }
 
+    mutating func countParticipants(_ record: RequestRecord) {
+        var seen = Set<UUID>()
+        _ = record.anyParticipant { id, _, _, key in
+            if key == day, let id, seen.insert(id).inserted {
+                accountsToday[id, default: InvocationCounts()].add(record.status)
+            }
+            return false
+        }
+    }
+
     func todayCounts(accountID: UUID? = nil, live: [RequestRecord], at date: Date = .now) -> InvocationCounts {
         let current = InvocationDay.key(at: date)
         var counts = day == current ? (accountID.map { accountsToday[$0] ?? InvocationCounts() } ?? today) : InvocationCounts()
-        for record in live where record.quotaDay == current && (accountID == nil || record.accountID == accountID) {
+        var seen = Set<String>()
+        for record in live where seen.insert(record.id).inserted {
+            if let accountID {
+                guard record.anyParticipant({ id, _, _, key in id == accountID && key == current }) else { continue }
+            } else if record.quotaDay != current {
+                continue
+            }
             counts.add(record.status)
         }
         return counts
@@ -584,6 +668,44 @@ final class InvocationStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    // Count each request at most once per model. The visible model choices are
+    // scoped by account, protocol and time, independently of the models selected.
+    func modelCounts(_ filter: InvocationHistoryFilter, live: [RequestRecord]) async -> [String: Int] {
+        await modelSummary(filter, live: live).counts
+    }
+
+    func modelSummary(_ filter: InvocationHistoryFilter, live: [RequestRecord]) async -> InvocationModelSummary {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let now = Date()
+                let day = InvocationDay.key(at: now)
+                let previousDay = InvocationDay.previousKey(at: now)
+                var result = InvocationModelSummary()
+                var seen = Set<String>()
+                func include(_ record: RequestRecord) {
+                    guard seen.insert(record.id).inserted else { return }
+                    let models = filter.modelsInScope(record, now: now, day: day, previousDay: previousDay) { date in
+                        guard let duration = filter.range.duration else { return }
+                        let deadline = date.addingTimeInterval(duration)
+                        result.nextExpiration = min(result.nextExpiration ?? deadline, deadline)
+                    }
+                    for model in models { result.counts[model, default: 0] += 1 }
+                }
+                forEachSummary(include)
+                live.forEach(include)
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    func contains(id: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: accumulatedIDs.contains(id) || pending.contains { $0.id == id })
+            }
+        }
+    }
+
     func detail(id: String) async -> RequestRecord? {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
@@ -605,16 +727,16 @@ final class InvocationStore: ObservableObject, @unchecked Sendable {
     private var historyDay = ""
 
     private static func accumulate(_ record: RequestRecord, day: String, prevDay: String, into snapshot: inout InvocationHistory) {
+        snapshot.apiKeyIDs.insert(record.apiKeyID ?? LocalAccessKey.unknownID)
         if !record.filterModel.isEmpty { snapshot.models.insert(record.filterModel) }
         if let accountID = record.accountID {
             if !record.accountLabel.isEmpty { snapshot.accountLabels[accountID] = record.accountLabel }
             if let tier = record.accountTier, tier != .unknown { snapshot.accountTiers[accountID] = tier }
-            if record.quotaDay == day {
-                snapshot.accountsToday[accountID, default: InvocationCounts()].add(record.status)
-            }
         }
+        snapshot.countParticipants(record)
         if let attempts = record.quotaAttempts {
             for att in attempts {
+                if !att.upstreamModel.isEmpty { snapshot.models.insert(att.upstreamModel) }
                 if let label = att.accountLabel, !label.isEmpty { snapshot.accountLabels[att.accountID] = label }
                 if let tier = att.accountTier, tier != .unknown { snapshot.accountTiers[att.accountID] = tier }
             }

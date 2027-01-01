@@ -3,6 +3,42 @@ import XCTest
 @testable import GGGateway
 
 final class RequestSchedulingTests: XCTestCase {
+    func testOverviewFollowsEnabledKeyIdentityAndFallsBackInListOrder() throws {
+        let first = LocalAccessKey(name: "First", value: "first")
+        let other = LocalAccessKey(name: "Other", value: "other")
+        var edited = other
+        edited.name = "Renamed"
+        edited.value = "replacement"
+        XCTAssertEqual([first, edited].enabledKeyOrFirst(""), first)
+        XCTAssertEqual([first, edited].enabledKeyOrFirst(other.id), edited)
+        edited.enabled = false
+        let fallback = try XCTUnwrap([edited, first].enabledKeyOrFirst(other.id))
+        XCTAssertEqual(fallback, first)
+        edited.enabled = true
+        XCTAssertEqual([edited, first].enabledKeyOrFirst(fallback.id), first)
+        XCTAssertEqual([first].enabledKeyOrFirst(other.id), first)
+        XCTAssertNil([LocalAccessKey]().enabledKeyOrFirst(first.id))
+    }
+
+    func testMultipleKeysRetainIdentityAndRejectDuplicates() throws {
+        var config = try JSONDecoder().decode(ProxyConfig.self, from: Data(#"{"localAPIKey":"original"}"#.utf8))
+        var first = try XCTUnwrap(config.accessKeys.first)
+        let second = LocalAccessKey(name: "Phone", value: "my-custom-key")
+        first.name = "Renamed"
+        first.enabled = false
+        config.setAccessKeys([first, second])
+        let loaded = try JSONDecoder().decode(ProxyConfig.self, from: JSONEncoder().encode(config))
+        XCTAssertEqual(loaded, config)
+        XCTAssertEqual(loaded.localAPIKey, second.value)
+        XCTAssertNil(loaded.accessKeys.matchingKey(first.value))
+        XCTAssertEqual(loaded.accessKeys.matchingKey(second.value), second)
+        XCTAssertNotNil(LocalAccessKey.problem([first], required: false))
+        XCTAssertNotNil(LocalAccessKey.problem([first, LocalAccessKey(name: "Renamed")], required: false))
+        XCTAssertNotNil(LocalAccessKey.problem([first, LocalAccessKey(name: "Test", value: first.value)], required: false))
+        XCTAssertNotNil(LocalAccessKey.problem([], required: true))
+        XCTAssertNil(LocalAccessKey.problem([], required: false))
+    }
+
     func testUnknownConfigOptionsPreserveTheSavedKeyAndSettings() throws {
         let data = Data(#"""
         {

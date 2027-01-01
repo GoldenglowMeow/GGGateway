@@ -90,7 +90,7 @@ final class GeminiToolSchemaCleanerTests: XCTestCase {
         let encoded = try XCTUnwrap(wire[MakerSuiteWireEncoder.RequestSlot.tools]?[0]?[1]?[0]?[2])
         let fields = try XCTUnwrap(encoded[MakerSuiteWireEncoder.SchemaSlot.properties]?.arrayValue)
         let values = fields.first { $0[0] == .string("values") }?[1]
-        XCTAssertEqual(values?[MakerSuiteWireEncoder.SchemaSlot.items]?[0], .int(0))
+        XCTAssertEqual(values?[MakerSuiteWireEncoder.SchemaSlot.items]?[0], .int(1))
         let mode = fields.first { $0[0] == .string("mode") }?[1]
         XCTAssertEqual(mode?[0], .int(1))
         XCTAssertEqual(fields.first { $0[0] == .string("first") }?[1]?[MakerSuiteWireEncoder.SchemaSlot.nullable], .bool(true))

@@ -182,7 +182,14 @@
             if (name === "host" || name === "content-length" || name === "authorization" || name === "cookie") return;
             cleaned[name] = value;
         });
-        state.templateHeaders = { ...state.templateHeaders, ...cleaned };
+        // The context belongs to one visit. A partial observation must not
+        // inherit either member from a different request.
+        const visit = "x-aistudio-visit-id", context = "x-goog-ext-519733851-bin";
+        const previous = { ...state.templateHeaders };
+        delete previous[visit];
+        delete previous[context];
+        if (!cleaned[visit]) delete cleaned[context];
+        state.templateHeaders = { ...previous, ...cleaned };
         if (cleaned["x-goog-api-key"]) state.apiKey = cleaned["x-goog-api-key"];
         state.observedGenerate += 1;
         const suppress = state.suppressNextGenerate;

@@ -31,6 +31,20 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CloudflareTunnelTest {
+    @Test fun publicUrlRequiresLiveConcreteRoute() {
+        val wildcard = "*.sub.example.com"
+        val status = CloudflareTunnelStatus(phase = CloudflareTunnelPhase.CONNECTED,
+            hostnames = listOf(wildcard, "api.example.com"))
+        assertEquals("https://api.example.com", status.publicUrl(running = true))
+        assertEquals(wildcard, status.hostnames.first())
+        assertNull(status.publicUrl(running = false))
+        assertNull(status.copy(phase = CloudflareTunnelPhase.RECONNECTING).publicUrl(true))
+        assertNull(status.copy(routingError = "invalid").publicUrl(true))
+        val pattern = status.copy(hostnames = listOf(wildcard))
+        assertNull(pattern.publicUrl(true))
+        assertContains(assertNotNull(pattern.wildcardHint), wildcard)
+    }
+
     @Test fun parsesRawTokenAndServiceInstallCommand() {
         val secretBytes = ByteArray(32) { (it + 1).toByte() }
         val tunnelId = UUID.fromString("11111111-2222-3333-4444-555555555555")
@@ -170,16 +184,21 @@ class CloudflareTunnelTest {
         assertEquals(CloudflareIngressAction.HttpStatus(404), parsed.match("other.example.com", "/v1/models"))
 
         val client = CloudflareTunnelClient(localPortProvider = { 18080 })
+        assertContains(client.applyRemoteConfig("""{"config":{"ingress":[{"service":"http_status:404"}]}}"""), "\"err\"")
         val ack1 = client.applyRemoteConfig(validV1)
         assertEquals("""{"lastAppliedVersion":1}""", ack1)
         assertEquals(listOf("api.example.com", "*.sub.example.com"), client.status.value.hostnames)
 
-        // Unsupported service (non-loopback / https / ssh / warp-routing / access) MUST NOT advance version or clear hostnames
+        // Unsupported service (non-loopback / https / ssh / warp-routing / access) must suspend forwarding without acknowledging the failed version
         val unsupportedV2 = """{"version":2,"config":{"ingress":[{"hostname":"bad.example.com","service":"https://10.0.0.5:8443"},{"service":"http_status:404"}]}}"""
         val ack2 = client.applyRemoteConfig(unsupportedV2)
         assertContains(ack2, """"lastAppliedVersion":1""")
         assertContains(ack2, """"err":""")
-        assertEquals(listOf("api.example.com", "*.sub.example.com"), client.status.value.hostnames)
+        assertTrue(client.status.value.hostnames.isEmpty())
+        assertNotNull(client.status.value.routingError)
+        assertNull(client.currentIngressConfig())
+        client.applyRemoteConfig(validV1)
+        assertNull(client.currentIngressConfig())
 
         val unsupportedWarp = """{"version":3,"config":{"ingress":[{"service":"http_status:404"}],"warp-routing":{"enabled":true}}}"""
         val ackWarp = client.applyRemoteConfig(unsupportedWarp)
@@ -198,7 +217,13 @@ class CloudflareTunnelTest {
 
         // Deleting the last hostname produces a valid catch-all-only config and MUST clear stale hostnames in status
         val deletedAllV6 = """{"version":6,"config":{"ingress":[{"service":"http_status:404"}],"warp-routing":{"enabled":false}}}"""
+        val invalidPort = validV1.replace("18080", "18081").replace("\"version\": 1", "\"version\": 6")
+        assertContains(client.applyRemoteConfig(invalidPort), "\"err\"")
+        client.applyRemoteConfig(validV1.replace("\"version\": 1", "\"version\": 5"))
+        assertNull(client.currentIngressConfig())
         val ack6 = client.applyRemoteConfig(deletedAllV6)
+        assertNull(client.status.value.routingError)
+        assertNotNull(client.currentIngressConfig())
         assertEquals("""{"lastAppliedVersion":6}""", ack6)
         assertEquals(emptyList(), client.status.value.hostnames)
     }
@@ -275,16 +300,24 @@ class CloudflareTunnelTest {
         assertEquals(1, inFlightReleases.get())
     }
 
+    @Test fun tunnelErrorsUseWildcardCors() {
+        val headers = CloudflareHeaderCodec.deserializeHeaders(CloudflareTunnelClient.gatewayErrorHeaders).toMap()
+        assertEquals("*", headers["access-control-allow-origin"])
+        assertNull(headers["access-control-allow-credentials"])
+    }
+
     @Test fun earlyTunnelAuthAcceptsValidKeysAndRejectsUnauthorized() {
         val key = "gemini-SecretKey12345"
-        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("OPTIONS", "/v1/chat/completions", emptyList(), key))
-        assertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", emptyList(), key))
-        assertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", listOf("Authorization" to "Bearer wrong"), key))
-        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", listOf("Authorization" to "Bearer $key"), key))
-        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", listOf("x-api-key" to key), key))
-        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1beta/models/x:streamGenerateContent", listOf("x-goog-api-key" to key), key))
-        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("GET", "/v1beta/models?alt=sse&key=$key", emptyList(), key))
-        assertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest("GET", "/v1beta/models?key=nope", emptyList(), key))
+        val keys = listOf(LocalAccessKey("a", "One", "off", false), LocalAccessKey("b", "Two", key, true))
+        assertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest("GET", "/v1/models?key=off", emptyList(), keys))
+        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("OPTIONS", "/v1/chat/completions", emptyList(), keys))
+        assertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", emptyList(), keys))
+        assertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", listOf("Authorization" to "Bearer wrong"), keys))
+        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", listOf("Authorization" to "Bearer $key"), keys))
+        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1/chat/completions", listOf("x-api-key" to key), keys))
+        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("POST", "/v1beta/models/x:streamGenerateContent", listOf("x-goog-api-key" to key), keys))
+        assertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest("GET", "/v1beta/models?alt=sse&key=$key", emptyList(), keys))
+        assertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest("GET", "/v1beta/models?key=nope", emptyList(), keys))
     }
 
     @Test fun localGatewayEmitsSseKeepaliveCommentWhileStreamIsIdle() = runBlocking {
@@ -523,7 +556,7 @@ class CloudflareTunnelTest {
                 assertEquals(200, resp.code)
                 val body = resp.body?.string().orEmpty()
                 assertContains(body, ": keepalive\n\n")
-                assertContains(body, "上游在返回完整生成结果前结束了响应")
+                assertContains(body, "上游未返回有效的生成结果")
                 assertContains(body, "data: [DONE]")
             }
             val lastSlowEmpty = withTimeout(2_000) {
@@ -533,6 +566,26 @@ class CloudflareTunnelTest {
             }.values.maxByOrNull { it.startedAt }
             assertEquals(InvocationStatus.ERROR, lastSlowEmpty?.status)
             assertEquals(502, lastSlowEmpty?.httpStatus)
+
+            // JSON keepalives are real array elements, including when a late error closes the array.
+            val native = sseRequest(gateway.tunnelOriginToken).newBuilder()
+                .url("http://127.0.0.1:$actualPort/v1beta/models/pg-gemini-4-neon:streamGenerateContent")
+                .post("""{"contents":[{"parts":[{"text":"hi"}]}]}""".toRequestBody("application/json".toMediaType()))
+                .build()
+            mode.set("slow_error")
+            http.newCall(native).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val frames = parseJson(resp.body!!.string()).items
+                assertEquals("", frames.first()["candidates"][0]["content"]["parts"][0]["text"].text)
+                assertContains(frames.last()["error"]["message"].text.orEmpty(), "slow boom")
+            }
+            mode.set("slow_split_off")
+            http.newCall(native).execute().use { resp ->
+                val texts = parseJson(resp.body!!.string()).items.mapNotNull { it["candidates"][0]["content"]["parts"][0]["text"].text }
+                assertEquals("", texts.first())
+                assertEquals(listOf("off-part1", "off-part2"), texts.filter { it.isNotEmpty() })
+                assertTrue(texts.subList(texts.indexOf("off-part1"), texts.indexOf("off-part2")).contains(""))
+            }
 
             // 5. Disabling tunnelPreHeaderKeepalive disables early 200 for tunnel while keeping mid-stream sseKeepalive ON
             state.update { it.copy(config = it.config.copy(tunnelPreHeaderKeepalive = false, sseKeepalive = true)) }
@@ -667,7 +720,7 @@ class CloudflareTunnelTest {
 
         val client = CloudflareTunnelClient(
             localPortProvider = { localPort },
-            apiKeyProvider = { testApiKey },
+            apiKeysProvider = { listOf(LocalAccessKey("one", "Test", testApiKey, true)) },
             tunnelOriginToken = trustedMarker,
             enforceIngressPort = false,
             onDebug = { println("TUNNEL_DEBUG: $it") },
@@ -706,7 +759,7 @@ class CloudflareTunnelTest {
                 val text = resp.body?.string().orEmpty()
                 println("LIVE_UNAUTH_REJECT: status=${resp.code} acao=${resp.header("Access-Control-Allow-Origin")} body=$text")
                 assertEquals(401, resp.code)
-                assertEquals("https://example.github.io", resp.header("Access-Control-Allow-Origin"))
+                assertEquals("*", resp.header("Access-Control-Allow-Origin"))
                 assertEquals(0, unauthOriginHits.get(), "Unauthenticated request must not reach local origin")
                 assertEquals(0L, client.currentBufferedBytes, "Rejected request must leave 0 buffered bytes")
             }
@@ -816,12 +869,12 @@ class CloudflareTunnelTest {
         val group = io.netty.channel.nio.NioEventLoopGroup(1)
         val client = CloudflareTunnelClient(
             localPortProvider = { 18080 },
-            apiKeyProvider = { "gemini-expected-key" },
+            apiKeysProvider = { listOf(LocalAccessKey("one", "Test", "gemini-expected-key", true)) },
             tunnelOriginToken = "trusted-origin-token",
             logs = null,
             enforceIngressPort = false,
         )
-        client.applyRemoteConfig("""{"config":{"ingress":[{"hostname":"tunnel.example.com","service":"http://127.0.0.1:18080"},{"service":"http_status:404"}]}}""")
+        client.applyRemoteConfig("""{"version":0,"config":{"ingress":[{"hostname":"tunnel.example.com","service":"http://127.0.0.1:18080"},{"service":"http_status:404"}]}}""")
         val channel = io.netty.channel.embedded.EmbeddedChannel(client.createFrameRouterForTest(scope, group))
         try {
             fun stubStream(id: Int) = object : io.netty.handler.codec.http2.Http2FrameStream {
@@ -1106,12 +1159,12 @@ class CloudflareTunnelTest {
         val group = io.netty.channel.nio.NioEventLoopGroup(1)
         val client = CloudflareTunnelClient(
             localPortProvider = { localPort },
-            apiKeyProvider = { "gemini-expected-key" },
+            apiKeysProvider = { listOf(LocalAccessKey("one", "Test", "gemini-expected-key", true)) },
             tunnelOriginToken = "trusted-origin-token",
             logs = null,
             enforceIngressPort = false,
         )
-        client.applyRemoteConfig("""{"config":{"ingress":[{"hostname":"tunnel.example.com","service":"http://127.0.0.1:$localPort"},{"service":"http_status:404"}]}}""")
+        client.applyRemoteConfig("""{"version":0,"config":{"ingress":[{"hostname":"tunnel.example.com","service":"http://127.0.0.1:$localPort"},{"service":"http_status:404"}]}}""")
         val channel = io.netty.channel.embedded.EmbeddedChannel(client.createFrameRouterForTest(scope, group))
         try {
             fun stubStream(id: Int) = object : io.netty.handler.codec.http2.Http2FrameStream {

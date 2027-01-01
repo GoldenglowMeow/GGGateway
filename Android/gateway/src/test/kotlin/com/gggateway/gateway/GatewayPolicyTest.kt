@@ -9,6 +9,39 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class GatewayPolicyTest {
+    @Test fun overviewFollowsEnabledKeyIdentityAndFallsBackInListOrder() {
+        val first = LocalAccessKey.create("First", "first")
+        val other = LocalAccessKey.create("Other", "other")
+        val edited = other.copy(name = "Renamed", value = "replacement")
+        val keys = listOf(first, edited)
+        assertEquals(first, keys.enabledKeyOrFirst(null))
+        assertEquals(edited, keys.enabledKeyOrFirst(other.id))
+        val fallback = listOf(edited.copy(enabled = false), first).enabledKeyOrFirst(other.id)
+        assertEquals(first, fallback)
+        assertEquals(first, listOf(edited, first).enabledKeyOrFirst(fallback?.id))
+        assertEquals(first, listOf(first).enabledKeyOrFirst(other.id))
+        assertNull(emptyList<LocalAccessKey>().enabledKeyOrFirst(first.id))
+    }
+
+    @Test fun multipleKeysKeepTheirIdentityAndCannotSilentlyDisableAuthentication() {
+        val json = kotlinx.serialization.json.Json { encodeDefaults = true }
+        val old = json.decodeFromString(GatewayConfig.serializer(), """{"apiKey":"original"}""")
+        val first = old.accessKeys.single()
+        val second = LocalAccessKey.create("Second", "custom-key")
+        val updated = old.withAccessKeys(listOf(first.copy(name = "Renamed", enabled = false), second))
+        val saved = json.encodeToString(GatewayConfig.serializer(), updated)
+        val loaded = json.decodeFromString(GatewayConfig.serializer(), saved).normalized()
+        assertEquals(first.id, loaded.accessKeys.first().id)
+        assertEquals("custom-key", loaded.apiKey)
+        assertNull(loaded.accessKeys.matchingKey("original"))
+        assertEquals(second, loaded.accessKeys.matchingKey("custom-key"))
+        assertTrue(LocalAccessKey.problem(listOf(first, second.copy(name = first.name)), false) != null)
+        assertTrue(LocalAccessKey.problem(listOf(first, second.copy(value = first.value)), false) != null)
+        assertTrue(LocalAccessKey.problem(listOf(first.copy(enabled = false)), false) != null)
+        assertTrue(LocalAccessKey.problem(emptyList(), true) != null)
+        assertEquals("", loaded.withAccessKeys(emptyList()).apiKey)
+    }
+
     @Test fun cooldownTextRoundsOnlyTheDisplayedMinutes() {
         for ((seconds, duration) in listOf(
             1L to "1 秒", 59L to "59 秒", 60L to "1 分钟", 90L to "1 分钟 30 秒",

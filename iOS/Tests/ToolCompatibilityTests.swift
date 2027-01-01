@@ -54,6 +54,42 @@ final class ToolCompatibilityTests: XCTestCase {
         XCTAssertEqual(both["tools"], .array([searchTool]))
     }
 
+    func testSearchSuffixInEitherOrderAndWithExistingTools() throws {
+        let base = "pg-gemini-4-neon"
+        let messages = try JSONValue.parse(Data(#"{"messages":[{"role":"user","content":"test"}],"tools":[{"type":"function","function":{"name":"lookup"}}]}"#.utf8))
+        let native = try JSONValue.parse(Data(#"{"contents":[{"parts":[{"text":"test"}]}],"tools":[{"google_search":{}},{"functionDeclarations":[{"name":"lookup"}]}]}"#.utf8))
+        for suffix in ["-search", "-low-search", "-search-low"] {
+            let name = "models/" + base + suffix
+            let spec = try XCTUnwrap(PlaygroundModelCatalog.resolve(name))
+            XCTAssertTrue(spec.googleSearch)
+            XCTAssertEqual(spec.displayModel, base + (suffix == "-search" ? "-search" : "-search-low"))
+            XCTAssertEqual(PlaygroundModelCatalog.canonicalDisplayModel(name), base)
+            let requests = try [
+                APIConverters.openAIToGeminiRequest(messages, spec: spec),
+                APIConverters.prepareNativeGeminiRequest(native, spec: spec)
+            ]
+            for request in requests {
+                let tools = try XCTUnwrap(request["tools"]?.arrayValue)
+                XCTAssertEqual(tools.filter { $0["googleSearch"] != nil }.count, 1)
+                let wire = try MakerSuiteWireEncoder.encodeRequest(request, upstreamModel: spec.upstreamModel)
+                XCTAssertEqual(wire[0], .string("models/gemini-4-neon"))
+                XCTAssertEqual(wire[3][16]?[3], .int(suffix == "-search" ? 3 : 1))
+                let encoded = try XCTUnwrap(wire[6].arrayValue)
+                XCTAssertEqual(encoded.filter { $0[3]?.isNull == false }.count, 1)
+                XCTAssertTrue(encoded.contains { $0[1]?[0]?[0] == .string("lookup") })
+            }
+        }
+        let live = PlaygroundCatalogModel(upstreamModel: "gemini-4-neon", displayName: "Neon")
+        let spec = try XCTUnwrap(PlaygroundModelCatalog.resolve(base + "-search", catalogModels: [live]))
+        let injected = try APIConverters.prepareNativeGeminiRequest(
+            .object(["contents": try XCTUnwrap(native["contents"])]), spec: spec
+        )
+        XCTAssertEqual(injected["tools"], .array([.object(["googleSearch": .object([:])])]))
+        for suffix in ["-search-search", "-low-search-high", "-search-high-search", "-minimal-search"] {
+            XCTAssertNil(PlaygroundModelCatalog.resolve(base + suffix))
+        }
+    }
+
     func testURLContextUsesTheEighthToolField() throws {
         let wire = try MakerSuiteWireEncoder.encodeRequest(.object([
             "contents": .array([.object([
@@ -116,6 +152,46 @@ final class ToolCompatibilityTests: XCTestCase {
         let tail = converter.finish()
         XCTAssertEqual(tail?["choices"]?[0]?["delta"]?["annotations"], expected)
         XCTAssertEqual(tail?["choices"]?[0]?["finish_reason"], .string("stop"))
+    }
+
+    func testGroundingResolvesDelayedSourcesInReferenceOrderOnlyOnce() throws {
+        let detached = try XCTUnwrap(GeminiGroundingMetadata(wire: JSONValue.parse(
+            #"[null,null,[[[0,0,1,"x"],[1,0],[0.8,0.6]]]]"#
+        )))
+        let sources = try XCTUnwrap(GeminiGroundingMetadata(wire: JSONValue.parse(
+            #"[null,[[["https://example.invalid/a"]],[["https://example.invalid/b"]]]]"#
+        )))
+        var stream = GeminiGroundingMetadata()
+        XCTAssertNil(stream.streamDelta(merging: detached))
+        XCTAssertNil(stream.streamDelta(merging: detached))
+        let delta = try XCTUnwrap(stream.streamDelta(merging: sources))
+        let support = try XCTUnwrap(delta["groundingSupports"]?[0])
+        XCTAssertEqual(support["groundingChunkIndices"], .array([.int(1), .int(0)]))
+        XCTAssertEqual(support["confidenceScores"], .array([.double(0.8), .double(0.6)]))
+        XCTAssertNil(stream.streamDelta(merging: detached))
+        XCTAssertNil(stream.streamDelta(merging: sources))
+        var buffered = GeminiGroundingMetadata()
+        buffered.merge(detached)
+        buffered.merge(sources)
+        XCTAssertEqual(buffered.toJSONValue(), delta)
+
+        var partial = GeminiGroundingMetadata()
+        XCTAssertNil(partial.streamDelta(merging: detached))
+        for (index, confidence) in [0.6, 0.8].enumerated() {
+            let path = index == 0 ? "a" : "b"
+            let single = try XCTUnwrap(GeminiGroundingMetadata(wire: JSONValue.parse(
+                #"[null,[[["https://example.invalid/\#(path)"]]]]"#
+            )))
+            let step = try XCTUnwrap(partial.streamDelta(merging: single)?["groundingSupports"]?[0])
+            XCTAssertEqual(step["groundingChunkIndices"], .array([.int(Int64(index))]))
+            XCTAssertEqual(step["confidenceScores"], .array([.double(confidence)]))
+        }
+        let revised = try XCTUnwrap(GeminiGroundingMetadata(wire: JSONValue.parse(
+            #"[null,null,[[[0,0,1,"x"],[1,0],[0.9,0.7]]]]"#
+        )))
+        XCTAssertEqual(stream.streamDelta(merging: revised)?["groundingSupports"]?[0]?["confidenceScores"],
+                       .array([.double(0.9), .double(0.7)]))
+        XCTAssertNil(stream.streamDelta(merging: revised))
     }
 
     func testGroundingSupportsCanReferToAnEarlierFrameSourceSlot() throws {

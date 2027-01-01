@@ -3,11 +3,26 @@ import Foundation
 struct ResponseCaptureBuffer {
     static let byteLimit = 4 * 1024 * 1024
     private static let maxChunks = 500
-    private static let maxMergedParts = 4_096
+    static let maxMergedParts = 4_096
 
-    private let fieldLimit: Int
+    struct ClientBody: Sendable {
+        let data: Data
+        let truncated: Bool
+
+        init(_ raw: Data, limit: Int) {
+            truncated = raw.count > limit
+            // A slice can retain the complete response until after the
+            // pretty preview is built. Copy only an over-limit prefix.
+            data = truncated ? raw.subdata(in: raw.startIndex..<(raw.startIndex + limit)) : raw
+        }
+    }
+
+    let fieldLimit: Int
     private var clientData = Data()
-    private var clientDataTruncated = false
+    private(set) var clientDataTruncated = false
+    var clientByteCount: Int { clientData.count }
+    var retainedChunkBytes: Int { 2 * fieldLimit - upstream.remainingBytes - client.remainingBytes }
+    private var bufferedContentBytes = 0
     private var upstream: ChunkList
     private var client: ChunkList
     private var merger: MakerSuiteChunkMerger
@@ -43,10 +58,39 @@ struct ResponseCaptureBuffer {
         if let chunk { client.append(frame.utf8.count > fieldLimit ? CaptureText.truncationNotice : chunk()) }
     }
 
+    // A non-streaming response is encoded only after EOF. Count a lower
+    // bound on content known to survive conversion, never wire bytes or
+    // pretty previews, which can include data omitted by the client API.
+    mutating func countBufferedContent(_ chunk: GeminiDecodedChunk, kind: APIProtocolKind) -> Int {
+        guard chunk.hasCandidate, bufferedContentBytes <= fieldLimit else { return bufferedContentBytes }
+        for part in chunk.parts {
+            if part.isTextOnly, let text = part.text {
+                if kind == .openAI, !part.thought,
+                   text.unicodeScalars.allSatisfy({ CharacterSet.whitespacesAndNewlines.contains($0) }) { continue }
+                bufferedContentBytes += text.utf8.count
+            } else if let inline = part.inlineData,
+                      kind == .gemini || kind == .interactions || (!part.thought && inline.mimeType.lowercased().hasPrefix("image/")) {
+                bufferedContentBytes += inline.data.utf8.count
+            }
+        }
+        return bufferedContentBytes
+    }
+
     mutating func replaceClientResponse(_ text: String) {
         clientData = Data()
         clientDataTruncated = false
         appendClientFrame(text)
+    }
+
+    mutating func captureClientResponse(_ value: JSONValue, raw: ClientBody? = nil) -> String {
+        if let raw {
+            clientData = raw.data
+            clientDataTruncated = raw.truncated
+            return describe(value)
+        }
+        let encoded = encodedForCapture(value)
+        replaceClientResponse(encoded)
+        return describe(value, preencoded: encoded)
     }
 
     mutating func appendUpstreamChunk(
@@ -66,6 +110,13 @@ struct ResponseCaptureBuffer {
         upstream.append(chunk.toGeminiJSONValue().encodedString(pretty: true))
     }
 
+    // Already coalesced by appendUpstreamChunk. The Interactions preview
+    // borrows the text here instead of buffering a second copy of the stream.
+    func mergedPart(at slot: Int) -> GeminiPartDecoded? {
+        guard !merger.wasTruncated, merger.parts.indices.contains(slot) else { return nil }
+        return merger.parts[slot]
+    }
+
     func mergedUpstream() -> JSONValue? {
         guard merger.hasAnyChunk else { return nil }
         return merger.buildJSONValue()
@@ -75,7 +126,7 @@ struct ResponseCaptureBuffer {
         guard let value else {
             return CaptureText.limited("", to: fieldLimit, truncated: truncated)
         }
-        let encoded = preencoded ?? value.encodedString(pretty: true)
+        let encoded = preencoded ?? encodedForCapture(value)
         let notice = fieldLimit >= CaptureText.truncationNotice.utf8.count ? CaptureText.truncationNotice : ""
         let targetWithNotice = max(0, fieldLimit - notice.utf8.count)
         if !truncated && encoded.utf8.count <= fieldLimit {
@@ -84,12 +135,65 @@ struct ResponseCaptureBuffer {
         if encoded.utf8.count <= targetWithNotice {
             return encoded + notice
         }
+        if value["steps"] != nil, value["object"] == .string("interaction") {
+            var metadata = value
+            metadata["steps"] = nil
+            return describe(metadata, truncated: true)
+        }
         // Trim body text inside the JSON structure first so terminal metadata
         // (finishReason/finish_reason, usageMetadata/usage, responseId) stays intact when persisted.
         if let fitted = Self.fitResponseJSON(value, within: targetWithNotice) {
             return fitted + notice
         }
         return CaptureText.limited(encoded, to: fieldLimit, truncated: true)
+    }
+
+    private func encodedForCapture(_ value: JSONValue) -> String {
+        Self.boundedEncoding(value, maxBytes: fieldLimit)
+    }
+
+    private static func boundedEncoding(_ value: JSONValue, maxBytes: Int) -> String {
+        // Keep one byte beyond the limit so the existing truncation and
+        // Interactions metadata rules still see an over-budget response.
+        let limit = maxBytes + 1
+        guard MakerSuiteChunkMerger.estimatedJSONBytes(value, limit: limit) >= limit else {
+            return value.encodedString(pretty: true)
+        }
+        return Self.previewPrefix(value, limit: limit).value.encodedString(pretty: true)
+    }
+
+    // Drop only data provably past the visible prefix. Count a lower bound
+    // on encoded bytes, leaving escaping and pretty printing to JSONEncoder.
+    private static func previewPrefix(_ value: JSONValue, limit: Int, depth: Int = 0) -> (value: JSONValue, bytes: Int) {
+        guard depth < 64 else { return (value, 1) }
+        switch value {
+        case .string(let text):
+            // Up to three trailing bytes can belong to an incomplete scalar.
+            guard text.utf8.count > limit + 3 else { return (value, text.utf8.count + 2) }
+            return (.string(CaptureText.decodePrefix(text.utf8.prefix(limit + 3))), limit)
+        case .array(let items):
+            var prefix: [JSONValue] = []
+            var bytes = 0
+            for item in items {
+                let part = previewPrefix(item, limit: limit - bytes, depth: depth + 1)
+                prefix.append(part.value)
+                bytes += part.bytes
+                if bytes >= limit { break }
+            }
+            return (.array(prefix), bytes + 2)
+        case .object(let fields):
+            // Dictionary iteration order can differ from JSONEncoder's key
+            // order. Each field must be safe even if it is encoded first.
+            var bytes = 2
+            let prefix = fields.mapValues { field in
+                let part = previewPrefix(field, limit: limit, depth: depth + 1)
+                bytes += part.bytes
+                return part.value
+            }
+            return (.object(prefix), bytes)
+        default:
+            return (value, 1)
+        }
     }
 
     private static func fitResponseJSON(_ value: JSONValue, within maxBytes: Int) -> String? {
@@ -114,7 +218,7 @@ struct ResponseCaptureBuffer {
             var nextCandidates = candidates
             nextCandidates[0] = .object(currentCand)
             nextRoot["candidates"] = .array(nextCandidates)
-            return JSONValue.object(nextRoot).encodedString(pretty: true)
+            return boundedEncoding(.object(nextRoot), maxBytes: maxBytes)
         }
 
         var workingRoot = root
@@ -179,7 +283,7 @@ struct ResponseCaptureBuffer {
                case .string(let text) = boundaryObj["text"],
                !text.isEmpty {
                 let prefixParts = Array(parts.prefix(loParts))
-                let utf8 = Array(text.utf8)
+                let utf8 = Array(text.utf8.prefix(maxBytes))
                 func encodeWithBoundaryPrefix(_ prefixLen: Int) -> String {
                     var p = boundaryObj
                     p["text"] = .string(CaptureText.decodePrefix(utf8.prefix(prefixLen)))
@@ -230,12 +334,12 @@ struct ResponseCaptureBuffer {
             nextChoices[0] = .object(nextChoice)
             var nextRoot = root
             nextRoot["choices"] = .array(nextChoices)
-            return JSONValue.object(nextRoot).encodedString(pretty: true)
+            return boundedEncoding(.object(nextRoot), maxBytes: maxBytes)
         }
 
         func shrinkStringField(_ key: String) -> String? {
             guard case .string(let text) = message[key], !text.isEmpty else { return nil }
-            let utf8 = Array(text.utf8)
+            let utf8 = Array(text.utf8.prefix(maxBytes))
             func encodeWithPrefix(_ prefixLen: Int) -> String {
                 var nextMsg = message
                 nextMsg[key] = .string(CaptureText.decodePrefix(utf8.prefix(prefixLen)))

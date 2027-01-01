@@ -1,0 +1,441 @@
+/* 调用详情。桌面复用记录侧栏，手机按原生页面分组。 */
+:root {
+  --usage-cache: #1d8a4b;
+  --usage-tool: #7c3aed;
+  --usage-thought: #ea7300;
+  --usage-text: #2563eb;
+  --step-line: #11131824;
+}
+:root.dark {
+  --usage-cache: #47c27e;
+  --usage-tool: #a78bfa;
+  --usage-thought: #ff9f38;
+  --usage-text: #60a5fa;
+  --step-line: #ffffff20;
+}
+.callDetail {
+  font-variant-numeric: tabular-nums;
+}
+.callDetail .content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  overflow-wrap: anywhere;
+}
+.callDetail .callSummary {
+  display: grid;
+  gap: 10px;
+}
+.callIdentity {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.callIdentity > .pill {
+  min-width: 39px;
+}
+.callIdentity strong.mono {
+  display: block;
+  line-height: 1.48;
+  font-size: 14px;
+}
+.callDate,
+.callMeta,
+.callDetail .captureNote {
+  font-size: 12px;
+  color: var(--sub);
+}
+.callDate {
+  margin-block: 4px;
+}
+.callMeta,
+.callDetail .callTags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+}
+.callDetail .callTags,
+.callDetail .detailLinks,
+.callDetail .aStats {
+  margin: 0;
+}
+.callDetail .callTags {
+  gap: 5px;
+}
+.callError {
+  font-size: 13px;
+  user-select: text;
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+.callDetail .aStats {
+  gap: 7px;
+}
+.callDetail .aStats section {
+  display: grid;
+  align-content: start;
+  text-align: left;
+  padding: 10px;
+}
+.callDetail .aStats small,
+.tokenTotals span,
+.requestInfo .kv > span:first-child {
+  color: var(--sub);
+}
+.callDetail .aStats small {
+  font-size: 12px;
+}
+.callDetail .aStats strong {
+  font-size: 15px;
+  line-height: 1.4;
+  text-wrap: balance;
+}
+.callDetail .callBlock h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 630;
+  letter-spacing: -0.2px;
+}
+.callBlock > .detailSurface {
+  margin-top: 13px;
+}
+body:not(.phone) .callBlock + .callBlock {
+  border-top: 1px solid var(--line);
+  padding-top: 17px;
+}
+body:not(.phone) .callBlock > .requestInfo {
+  margin-top: 4px;
+}
+.tlCaption {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+}
+.tlCaption small {
+  font-size: 11.5px;
+}
+.timeline,
+.tokenParts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.timeline .step {
+  --event: var(--pink);
+  display: grid;
+  grid-template-columns: 27px minmax(0, 1fr) max-content;
+  gap: 10px;
+  align-items: start;
+  position: relative;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.timeline .step-neutral { --event: var(--sub); }
+.timeline .step-warning { --event: var(--usage-thought); }
+.timeline .step-failure { --event: var(--red); }
+.timeline .step-success { --event: var(--usage-cache); }
+.stepIcon {
+  width: 27px;
+  height: 27px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--event);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.timeline .step:not(:last-child) {
+  padding-bottom: 13px;
+  min-height: 51px;
+}
+.timeline .step:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  width: 1px;
+  left: 13px;
+  top: 31px;
+  bottom: 4px;
+  background: var(--step-line);
+}
+.stepText {
+  padding-block: 3px 1px;
+  overflow-wrap: anywhere;
+}
+.stepText strong {
+  font-weight: 595;
+}
+.stepText small {
+  display: block;
+  font-size: 12px;
+  line-height: 1.55;
+  margin-top: 2px;
+  color: var(--sub);
+  white-space: pre-wrap;
+}
+.stepTime {
+  color: var(--sub);
+  white-space: nowrap;
+  font-size: 11.5px;
+  margin-top: 4px;
+}
+.composition,
+.tokenTotals,
+.callDetail .aStats {
+  container-type: inline-size;
+}
+.tokenTotals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.tokenTotals > div {
+  padding-right: 9px;
+}
+.tokenTotals > div + div {
+  border-left: 1px solid var(--line);
+  padding: 0 0 0 15px;
+}
+.tokenTotals span {
+  font-size: 12px;
+}
+.tokenTotals strong {
+  display: block;
+  margin-block: 2px 4px;
+  font-size: 20px;
+  font-size: clamp(16px, 6.3cqi, 21px);
+  letter-spacing: -0.45px;
+  line-height: 1.35;
+}
+.tokenTotals small {
+  font-size: 11.5px;
+  display: block;
+  color: var(--sub);
+}
+.tokenTotals .toolNote {
+  font-size: 11px;
+  white-space: nowrap;
+}
+.token-prompt { --part: var(--pink); }
+.token-cache { --part: var(--usage-cache); }
+.token-tool { --part: var(--usage-tool); }
+.token-thought { --part: var(--usage-thought); }
+.token-text { --part: var(--usage-text); }
+.tokenStrip {
+  display: flex;
+  height: 8px;
+  margin-top: 16px;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.tokenStrip i {
+  flex: 0 0 0;
+  background: var(--part);
+}
+.tokenParts {
+  margin-top: 14px;
+  display: grid;
+  gap: 10px;
+}
+.tokenParts li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+}
+.tokenParts.withShares li {
+  grid-template-columns: minmax(0, 1fr) auto 4.1em;
+}
+.tokenLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.tokenLabel::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--part);
+}
+.tokenCount {
+  text-align: right;
+  font-weight: 535;
+}
+.tokenShare {
+  font-size: 12px;
+  color: var(--sub);
+  text-align: right;
+}
+.callDetail .requestInfo .kv {
+  align-items: baseline;
+  padding-block: 9px;
+  gap: 12px;
+}
+.callDetail .requestInfo .mono {
+  font-size: 12px;
+  font-weight: 450;
+  text-align: right;
+  user-select: text;
+}
+.detailAccount {
+  text-align: right;
+  gap: 3px;
+  font-size: inherit;
+  color: var(--pink);
+  overflow-wrap: anywhere;
+}
+@container (max-width: 305px) {
+  .callDetail .aStats section {
+    padding: 9px 6px;
+  }
+  .callDetail .aStats strong {
+    font-size: 13px;
+  }
+}
+@container (max-width: 260px) {
+  .tokenTotals > div + div {
+    padding-left: 10px;
+  }
+  .tokenParts li {
+    font-size: 12px;
+  }
+  .tokenLabel {
+    gap: 5px;
+  }
+}
+.phone .child .callDetail {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: visible;
+}
+.phone .child .callDetail .content {
+  padding: 0;
+  gap: 16px;
+}
+.phone .callDetail .detailSurface,
+.phone .callDetail .aStats section {
+  background: var(--card);
+  border: 1px solid var(--edge);
+  box-shadow: var(--shadow);
+  border-radius: var(--radius);
+}
+.phone .callDetail .detailSurface {
+  padding: 15px;
+}
+.phone .callDetail .callIdentity strong.mono {
+  font-size: 15px;
+}
+.phone .callError,
+.phone .callDetail .tokenParts li {
+  font-size: 14px;
+}
+.phone .child .callDetail .aStats {
+  gap: 8px;
+  margin: 0;
+}
+.phone .callDetail .aStats section {
+  border-radius: 13px;
+  padding: 11px 9px;
+}
+.phone .child .callDetail .aStats strong {
+  font-size: clamp(13px, 4.4cqi, 17px);
+}
+.phone .callBlock > .detailSurface {
+  margin-top: 8px;
+}
+.phone .callDetail .callBlock h3 {
+  padding-left: 2px;
+  font-size: 14px;
+  font-weight: 570;
+  color: var(--sub);
+}
+.phone .callDetail .tlCaption small {
+  padding-right: 2px;
+}
+.phone .callDetail .timeline {
+  padding: 12px;
+}
+.phone .stepText small,
+.phone .callDetail .requestInfo .mono {
+  font-size: 13px;
+}
+.phone .callDetail .requestInfo {
+  padding-block: 3px;
+}
+.phone .callDetail .requestInfo .kv {
+  min-height: 43px;
+  padding-block: 11px;
+}
+
+
+.phone .mCall .callHeadline {
+  flex-wrap: nowrap;
+  align-items: baseline;
+}
+.phone .mCall .callHeadline .mono {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.phone .mCall .callTags {
+  margin: 0;
+}
+.rowTokens,
+.rowTiming {
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+.rowTokens {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.rowTokens b {
+  color: var(--fg);
+  font-weight: 580;
+}
+.rowTokens > div + div {
+  border-left: 1px solid var(--line);
+  padding-left: 12px;
+}
+.rowTokens small {
+  display: block;
+  line-height: 1.5;
+  margin-top: 2px;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.rowTokens .toolInput {
+  color: var(--usage-tool);
+}
+.phone .mCall.compact .rowTiming {
+  column-gap: 8px;
+  font-size: 11px;
+}
+.phone .mCall.compact .rowError {
+  -webkit-line-clamp: 1;
+}
+.rowTiming {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.rowTiming > span {
+  white-space: nowrap;
+}
+.rowError {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}

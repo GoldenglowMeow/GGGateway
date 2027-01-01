@@ -13,9 +13,17 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
     var accessModes: Set<Int> = []
     var thinkingLevels: [String]?
     var requiresPaidPlan: Bool = false
+    var defaultThinkingLevel: String?
+    var wireCapabilities: Set<Int>?
+    var defaultTemperature: Double?
+    var defaultTopP: Double?
+    var defaultTopK: Int?
 
     var id: String { "pg-\(upstreamModel)" }
-    var totalOutputTokenLimit: Int64? { continuedOutputTokenLimit ?? outputTokenLimit }
+    var resolvedOutputTokenLimit: Int64? {
+        outputTokenLimit.flatMap { $0 > 0 ? $0 : nil } ?? PlaygroundModelCatalog.fallbackOutputTokenLimit(for: upstreamModel)
+    }
+    var totalOutputTokenLimit: Int64? { continuedOutputTokenLimit ?? resolvedOutputTokenLimit }
 
     var effectiveThinkingLevels: [String] {
         let raw = thinkingLevels ?? PlaygroundModelCatalog.fallbackThinkingLevels(for: upstreamModel)
@@ -128,8 +136,9 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
             }
 
             // The Playground reads the continuation ceiling from Model field 86, not the context size.
-            let outputLimit = row[6]?.int64Value
-            let continuedLimit = [row[85]?.int64Value, outputLimit].compactMap { $0 }.first { $0 > 0 }
+            let outputLimit = row[6]?.int64Value.flatMap { $0 > 0 ? $0 : nil }
+            let continuedLimit = row[85]?.int64Value.flatMap { $0 > 0 ? $0 : nil }
+                ?? outputLimit ?? PlaygroundModelCatalog.fallbackOutputTokenLimit(for: id)
             let requiresPaidPlan = row[95]?.boolValue == true || row[95]?.intValue == 1
             return Self(
                 upstreamModel: id,
@@ -141,7 +150,12 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
                 continuedOutputTokenLimit: capabilities.contains(91) ? continuedLimit : nil,
                 accessModes: Set((row[82]?.arrayValue ?? []).compactMap(\.intValue)).intersection([3, 4]),
                 thinkingLevels: parsedThinkingLevels,
-                requiresPaidPlan: requiresPaidPlan
+                requiresPaidPlan: requiresPaidPlan,
+                defaultThinkingLevel: row[71]?[5]?.intValue.flatMap { listModelsThinkingLevelCodes[$0] },
+                wireCapabilities: Set(capabilities).intersection([1, 18, 35, 52, 108, 110]),
+                defaultTemperature: row[8]?.protoDoubleValue.flatMap { $0 >= 0 ? $0 : nil },
+                defaultTopP: row[9]?.protoDoubleValue.flatMap { (0...1).contains($0) ? $0 : nil },
+                defaultTopK: row[10]?.protoIntValue.flatMap { $0 >= 0 && Int32(exactly: $0) != nil ? $0 : nil }
             )
         }
     }
@@ -158,28 +172,61 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
         }
     }
 
-    static func listResponse(_ models: [Self], kind: APIProtocolKind, query: [String: String]) throws -> JSONValue {
+    private struct ListedModel {
+        let model: PlaygroundCatalogModel
+        let id: String
+        let display: String
+    }
+
+    private static func listedModels(_ models: [Self], options: ModelListing) -> [ListedModel] {
+        var listed: [ListedModel] = []
+        var seen = Set<String>()
+        for model in models {
+            func append(_ suffix: String, _ label: String) {
+                let id = model.id + suffix
+                if seen.insert(id).inserted {
+                    listed.append(ListedModel(model: model, id: id, display: model.displayName + label))
+                }
+            }
+            append("", "")
+            let choices = options.thinking ? model.supportedThinkingSuffixes : []
+            for item in choices { append(item.suffix, " · " + item.description) }
+            if options.search {
+                append("-search", " · Google 搜索")
+                if options.combined {
+                    for item in choices { append("-search" + item.suffix, " · Google 搜索 · " + item.description) }
+                }
+            }
+        }
+        return listed
+    }
+
+    static func listResponse(
+        _ models: [Self], kind: APIProtocolKind, query: [String: String], options: ModelListing = ModelListing()
+    ) throws -> JSONValue {
+        let listed = listedModels(models, options: options)
         switch kind {
-        case .openAI, .debug:
+        case .openAI, .responses, .debug:
             return .object([
                 "object": .string("list"),
-                "data": .array(models.map {
+                "data": .array(listed.map {
                     .object(["id": .string($0.id), "object": .string("model"),
                              "created": .int(1700000000), "owned_by": .string("google-aistudio-playground")])
                 })
             ])
-        case .gemini:
-            var candidates = models[...]
+        case .gemini, .interactions:
+            var candidates = listed[...]
             if let cursor = query["pageToken"] {
-                guard let index = models.firstIndex(where: { $0.id == cursor }) else { throw CatalogError.invalidPage }
-                candidates = models[(index + 1)...]
+                guard let index = listed.firstIndex(where: { $0.id == cursor }) else { throw CatalogError.invalidPage }
+                candidates = listed[(index + 1)...]
             }
             let page = candidates.prefix(try pageSize(query["pageSize"], defaultValue: 50))
             var response: [String: JSONValue] = [
-                "models": .array(page.map { model in
+                "models": .array(page.map { item in
+                    let model = item.model
                     var fields: [String: JSONValue] = [
-                        "name": .string("models/\(model.id)"), "baseModelId": .string(model.upstreamModel),
-                        "displayName": .string(model.displayName),
+                        "name": .string("models/\(item.id)"), "baseModelId": .string(model.upstreamModel),
+                        "displayName": .string(item.display),
                         "supportedGenerationMethods": .array([.string("generateContent"), .string("streamGenerateContent")])
                     ]
                     fields["version"] = model.version.map(JSONValue.string)
@@ -207,7 +254,8 @@ extension PlaygroundCatalogModel {
     private enum CodingKeys: String, CodingKey {
         case upstreamModel, displayName, version, description
         case inputTokenLimit, outputTokenLimit, continuedOutputTokenLimit
-        case accessModes, thinkingLevels, requiresPaidPlan
+        case accessModes, thinkingLevels, requiresPaidPlan, defaultThinkingLevel, wireCapabilities
+        case defaultTemperature, defaultTopP, defaultTopK
     }
 
     init(from decoder: Decoder) throws {
@@ -221,6 +269,11 @@ extension PlaygroundCatalogModel {
         continuedOutputTokenLimit = try c.decodeIfPresent(Int64.self, forKey: .continuedOutputTokenLimit)
         accessModes = try c.decodeIfPresent(Set<Int>.self, forKey: .accessModes) ?? []
         thinkingLevels = try c.decodeIfPresent([String].self, forKey: .thinkingLevels)
+        defaultThinkingLevel = try c.decodeIfPresent(String.self, forKey: .defaultThinkingLevel)
+        wireCapabilities = try c.decodeIfPresent(Set<Int>.self, forKey: .wireCapabilities)
+        defaultTemperature = try c.decodeIfPresent(Double.self, forKey: .defaultTemperature)
+        defaultTopP = try c.decodeIfPresent(Double.self, forKey: .defaultTopP)
+        defaultTopK = try c.decodeIfPresent(Int.self, forKey: .defaultTopK)
         requiresPaidPlan = try c.decodeIfPresent(Bool.self, forKey: .requiresPaidPlan)
             ?? PlaygroundModelCatalog.builtInRequiresPaidPlan(for: upstreamModel)
     }
@@ -266,7 +319,8 @@ struct PlaygroundCatalogEntry: Identifiable {
     mutating func add(_ candidate: PlaygroundCatalogModel, accountID: UUID, tier: AccountTier) {
         accountPolicies[accountID] = ModelTierPolicy(
             minimumTier: candidate.minimumTier,
-            requiresPaidPlan: candidate.requiresPaidPlan
+            requiresPaidPlan: candidate.requiresPaidPlan,
+            thinkingLevels: candidate.effectiveThinkingLevels
         )
         if candidate.minimumTier == .pro {
             minimumTier = .pro
@@ -277,12 +331,28 @@ struct PlaygroundCatalogEntry: Identifiable {
         if candidate.isAvailable(to: tier) {
             if accountIDs.isEmpty {
                 model = candidate
-            } else if model.thinkingLevels == nil {
-                model.thinkingLevels = candidate.thinkingLevels
+            } else {
+                // Advertise the union while retaining the account-specific
+                // levels in accountPolicies for selection and retries.
+                let supported = Set(model.effectiveThinkingLevels + candidate.effectiveThinkingLevels)
+                model.thinkingLevels = PlaygroundCatalogModel.canonicalThinkingLevels.filter(supported.contains)
             }
+            if model.defaultThinkingLevel == nil { model.defaultThinkingLevel = candidate.defaultThinkingLevel }
+            if model.wireCapabilities == nil { model.wireCapabilities = candidate.wireCapabilities }
+            if model.outputTokenLimit == nil { model.outputTokenLimit = candidate.outputTokenLimit }
+            if model.defaultTemperature == nil { model.defaultTemperature = candidate.defaultTemperature }
+            if model.defaultTopP == nil { model.defaultTopP = candidate.defaultTopP }
+            if model.defaultTopK == nil { model.defaultTopK = candidate.defaultTopK }
             accountIDs.insert(accountID)
         } else if accountIDs.isEmpty, model.thinkingLevels == nil {
             model.thinkingLevels = candidate.thinkingLevels
+        }
+    }
+
+    func schedulableAccounts(in accounts: [AccountProfile], paused: Bool) -> [AccountProfile] {
+        guard !paused else { return [] }
+        return accounts.filter {
+            accountIDs.contains($0.id) && $0.isAccountAvailable() && $0.activeCooldown(for: model.upstreamModel) == nil
         }
     }
 
@@ -306,5 +376,24 @@ struct PlaygroundCatalogEntry: Identifiable {
             }
         }
         return model.isAvailable(to: account.session.accountTier) && account.supportsTierPriority(for: model.upstreamModel)
+    }
+}
+
+extension PlaygroundCatalogEntry {
+    // The most complete directory determines order. Keep account policy and
+    // metadata precedence in pool order, including for additional models.
+    static func merged(_ directories: [(AccountProfile, [PlaygroundCatalogModel])]) -> [Self] {
+        guard let reference = directories.max(by: { $0.1.count < $1.1.count }) else { return [] }
+        var seen = Set<String>()
+        var order = reference.1.compactMap { seen.insert($0.id).inserted ? $0.id : nil }
+        var merged: [String: Self] = [:]
+        for (account, models) in directories {
+            for model in models {
+                if seen.insert(model.id).inserted { order.append(model.id) }
+                merged[model.id, default: Self(model: model)]
+                    .add(model, accountID: account.id, tier: account.session.accountTier)
+            }
+        }
+        return order.compactMap { merged[$0] }
     }
 }

@@ -52,6 +52,22 @@ struct RuntimeLogLaunch: Identifiable, Equatable, Sendable {
     let startedAt: Date
 }
 
+// Resolve the current batch before presenting a destructive action. A missing
+// previous batch must never fall back to the current launch.
+enum LogClearTarget: Equatable, Sendable {
+    case logs(UUID)
+    case captures
+
+    init(selectedLaunch: UUID?, currentLaunch: UUID) {
+        self = .logs(selectedLaunch ?? currentLaunch)
+    }
+
+    func isAvailable(current: UUID, history: RuntimeLogHistory) -> Bool {
+        guard case let .logs(id) = self else { return true }
+        return id == current || history.launches.contains { $0.id == id }
+    }
+}
+
 struct RuntimeLogHistory: Equatable, Sendable {
     var launches: [RuntimeLogLaunch] = []
     var totalCount: Int = 0
@@ -250,7 +266,7 @@ final class RuntimeLogStore: @unchecked Sendable {
                         && (afterID.flatMap { bound in segment.lastID.map { $0 > bound } } ?? true)
                 }.sorted { $0.firstID > $1.firstID }
                 return ArchiveSnapshot(
-                    segments: segments, cutoff: now.addingTimeInterval(-(store.policy?.retentionSeconds ?? 0)),
+                    segments: segments, cutoff: store.policy.map { now.addingTimeInterval(-$0.retentionSeconds) } ?? .distantPast,
                     revision: store.revision
                 )
             }
@@ -260,47 +276,79 @@ final class RuntimeLogStore: @unchecked Sendable {
         return RuntimeLogPage()
     }
 
-    func exportAll(launchID: UUID, filter: RuntimeLogFilter) async -> [LogEntry] {
-        for _ in 0..<2 {
-            if Task.isCancelled { break }
-            let snapshot = await onQueue { store in
-                store.flushPending()
-                let now = Date()
-                store.prune(now: now, checkExpiration: now >= store.nextExpirationCheck)
-                store.schedulePublish()
-                let segments = store.segments
-                    .filter { $0.launch.id == launchID }
-                    .sorted { $0.firstID < $1.firstID }
-                return ArchiveSnapshot(
-                    segments: segments,
-                    cutoff: now.addingTimeInterval(-(store.policy?.retentionSeconds ?? 0)),
-                    revision: store.revision
-                )
-            }
-            var entries: [LogEntry] = []
-            let decoder = JSONDecoder()
-            for segment in snapshot.segments {
-                guard !Task.isCancelled else { return entries }
-                let data = await onQueue { store -> Data? in
-                    guard store.revision == snapshot.revision,
-                          let handle = try? FileHandle(forReadingFrom: segment.url) else { return nil }
-                    defer { try? handle.close() }
-                    return try? handle.read(upToCount: Int(segment.bytes))
-                }
-                guard let data else { continue }
-                for line in data.split(separator: 0x0A) {
-                    guard !Task.isCancelled else { return entries }
-                    guard let entry = try? decoder.decode(LogEntry.self, from: line),
-                          entry.timestamp >= snapshot.cutoff,
-                          filter.matches(entry) else { continue }
-                    entries.append(entry)
-                }
-            }
-            if !Task.isCancelled, await onQueue({ $0.revision == snapshot.revision }) {
-                return entries
+    /// Segments are ordered by entry ID and capped at 512 KiB. Merge the
+    /// small live window as we go, including entries not written to disk.
+    func export(to url: URL, launchID: UUID, filter: RuntimeLogFilter, live: [LogEntry] = []) async throws -> Int {
+        try Task.checkCancellation()
+        let snapshot = await onQueue { store in
+            store.flushPending()
+            let now = Date()
+            store.prune(now: now, checkExpiration: now >= store.nextExpirationCheck)
+            store.schedulePublish()
+            return ArchiveSnapshot(
+                segments: store.segments.filter { $0.launch.id == launchID }.sorted { $0.firstID < $1.firstID },
+                cutoff: store.policy.map { now.addingTimeInterval(-$0.retentionSeconds) } ?? .distantPast,
+                revision: store.revision
+            )
+        }
+        let recent = launchID == currentLaunch.id ? live.filter {
+            $0.timestamp >= snapshot.cutoff && filter.matches($0)
+        }.sorted { $0.id < $1.id } : []
+        var cursor = 0
+        var count = 0
+        var lastID: Int64?
+        try Data().write(to: url, options: .withoutOverwriting)
+        var keep = false
+        defer { if !keep { try? FileManager.default.removeItem(at: url) } }
+        let file = try FileHandle(forWritingTo: url)
+        var closed = false
+        defer { if !closed { try? file.close() } }
+        var batch = Data()
+        func emit(_ entry: LogEntry) throws {
+            if let lastID, entry.id <= lastID { return }
+            batch.append(contentsOf: entry.exportLine.utf8)
+            batch.append(10)
+            count += 1
+            lastID = entry.id
+            if batch.count >= 64 * 1024 {
+                try file.write(contentsOf: batch)
+                batch.removeAll(keepingCapacity: true)
             }
         }
-        return []
+        let decoder = JSONDecoder()
+        for segment in snapshot.segments {
+            try Task.checkCancellation()
+            let data = await onQueue { store -> Data? in
+                guard store.revision == snapshot.revision,
+                      let handle = try? FileHandle(forReadingFrom: segment.url) else { return nil }
+                defer { try? handle.close() }
+                return try? handle.read(upToCount: Int(segment.bytes))
+            }
+            guard let data, Int64(data.count) == segment.bytes else { throw ExportError.changed }
+            for line in data.split(separator: 0x0A) {
+                try Task.checkCancellation()
+                guard let entry = try? decoder.decode(LogEntry.self, from: line),
+                      entry.timestamp >= snapshot.cutoff, filter.matches(entry) else { continue }
+                while cursor < recent.count, recent[cursor].id < entry.id {
+                    try emit(recent[cursor])
+                    cursor += 1
+                }
+                try emit(entry)
+            }
+        }
+        for entry in recent.dropFirst(cursor) { try emit(entry) }
+        if !batch.isEmpty { try file.write(contentsOf: batch) }
+        try file.close()
+        closed = true
+        try Task.checkCancellation()
+        guard await onQueue({ $0.revision == snapshot.revision }) else { throw ExportError.changed }
+        keep = count > 0
+        return count
+    }
+
+    private enum ExportError: LocalizedError {
+        case changed
+        var errorDescription: String? { "日志已更改或无法读取，请重新导出。" }
     }
 
     private func onQueue<Value: Sendable>(_ action: @escaping @Sendable (RuntimeLogStore) -> Value) async -> Value {

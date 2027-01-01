@@ -4,6 +4,37 @@ import XCTest
 
 @MainActor
 final class ModelQuotaStoreTests: XCTestCase {
+    func testQuotaSettingsOnlyListCatalogAndBuiltInsWhilePreservingPastUsageAndCaps() throws {
+        let suiteName = "com.gggateway.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ModelQuotaStore(userDefaults: defaults)
+        let retired = "gemini-4-argon"
+        let current = "gemini-future-new"
+        var session = StoredSession()
+        session.accountTier = .ultra
+        var account = AccountProfile(id: UUID(), label: "Ultra", session: session)
+        account.cooldowns[retired] = CooldownEntry(until: .distantFuture, reason: "日请求额度已用尽")
+        let entries = [current, "gemini-4-neon"].map {
+            PlaygroundCatalogEntry(model: PlaygroundCatalogModel(upstreamModel: $0, displayName: $0))
+        }
+        try store.setCap(ModelQuotaCap(maxRequests: 50, maxTokens: 100_000), for: retired, tier: .ultra)
+        let models = ModelQuotaStore.quotaSettingsModels(catalogEntries: entries)
+        XCTAssertEqual(store.cap(for: current, tier: .ultra), .unknown)
+        XCTAssertTrue(models.contains(current))
+        XCTAssertTrue(models.contains("gemini-4-carbon"))
+        XCTAssertEqual(models.filter { $0 == "gemini-4-neon" }.count, 1)
+        XCTAssertFalse(models.contains(retired))
+        XCTAssertTrue(store.exportJSON(models: models).contains("pg-\(retired)"))
+
+        let (used, _) = store.computeModelStats(
+            models: models, catalogEntries: entries, usesDefaults: false, accounts: [account],
+            usageByAccount: [account.id: [retired: ModelCycleUsage(calls: 2, tokens: 100)]],
+            period: .previous, scopedAccountID: nil
+        )
+        XCTAssertEqual(used.first { $0.upstreamModel == retired }?.calls, 2)
+    }
+
     func testQuotaConservationAcrossEarly429CrossMetric429AndOverCap() {
         let suiteName = "com.gggateway.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -67,6 +98,13 @@ final class ModelQuotaStoreTests: XCTestCase {
         let store = ModelQuotaStore(userDefaults: defaults)
         XCTAssertEqual(store.sourceLabel, "默认")
 
+        for invalid in [
+            #"{"version":2,"tiers":{"Pro":{"pg-gemini-4-neon":[7,8]}}}"#,
+            #"{"Pro":{"pg-gemini-4-neon":[7,8],"gemini-4-neon":[8,9]}}"#
+        ] {
+            XCTAssertThrowsError(try store.previewImport(jsonString: invalid, knownModels: []))
+        }
+
         let json = """
         {
           "version": 1,
@@ -79,14 +117,14 @@ final class ModelQuotaStoreTests: XCTestCase {
         """
         let preview = try store.previewImport(jsonString: json, knownModels: ["gemini-4-neon"])
         XCTAssertEqual(preview.changes.count, 2)
-        store.applyImport(preview)
+        try store.applyImport(preview)
         XCTAssertEqual(store.sourceLabel, "自定义")
         XCTAssertTrue(store.isModified(upstreamModel: "gemini-4-neon", tier: .pro))
         XCTAssertEqual(store.cap(for: "pg-gemini-4-neon-xhigh", tier: .pro), ModelQuotaCap(maxRequests: 220, maxTokens: 6_000_000))
 
-        store.setCap(ModelQuotaCap(maxRequests: 250, maxTokens: 6_000_000), for: "gemini-4-neon", tier: .pro)
+        try store.setCap(ModelQuotaCap(maxRequests: 250, maxTokens: 6_000_000), for: "gemini-4-neon", tier: .pro)
         XCTAssertTrue(store.isModified(upstreamModel: "gemini-4-neon", tier: .pro))
-        store.restoreDefault(for: "gemini-4-neon", tier: .pro)
+        try store.restoreDefault(for: "gemini-4-neon", tier: .pro)
         XCTAssertFalse(store.isModified(upstreamModel: "gemini-4-neon", tier: .pro))
         XCTAssertEqual(store.cap(for: "gemini-4-neon", tier: .pro), ModelQuotaCap(maxRequests: 50, maxTokens: 15_000_000))
         XCTAssertEqual(store.cap(for: "pg-gemini-4-neon-xhigh", tier: .ultra), ModelQuotaCap(maxRequests: 100, maxTokens: 15_000_000))
@@ -96,7 +134,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         XCTAssertEqual(store.cap(for: "gemini-4-carbon", tier: .pro), ModelQuotaCap(maxRequests: 0, maxTokens: 0))
         XCTAssertEqual(store.sourceLabel, "默认")
 
-        store.restoreAllDefaults()
+        try store.restoreAllDefaults()
         XCTAssertEqual(store.sourceLabel, "默认")
         XCTAssertEqual(store.cap(for: "gemini-4-neon", tier: .pro).maxRequests, 50)
     }
@@ -185,7 +223,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         }
         """
         let preview = try store.previewImport(jsonString: importJSON, knownModels: [])
-        store.applyImport(preview)
+        try store.applyImport(preview)
         XCTAssertTrue(store.configuredUpstreamModels.contains("gemini-future-new"))
         let exported = store.exportJSON(models: ["gemini-4-neon"])
         XCTAssertTrue(exported.contains("pg-gemini-future-new"))
@@ -258,7 +296,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         XCTAssertEqual(allDeletedUsed.first?.calls, 10)
 
         // Dual cooldown reason marks restriction == .both in current cycle & huge Int.max cap doesn't overflow ratio
-        store.setCap(ModelQuotaCap(maxRequests: 100, maxTokens: Int.max), for: "gemini-4-hydrogen", tier: .free)
+        try store.setCap(ModelQuotaCap(maxRequests: 100, maxTokens: Int.max), for: "gemini-4-hydrogen", tier: .free)
         var accMaxLocked = AccountProfile(id: UUID(), label: "双限锁死", session: sessionFree)
         accMaxLocked.cooldowns["gemini-4-hydrogen"] = CooldownEntry(
             until: now.addingTimeInterval(3_600),
@@ -282,7 +320,7 @@ final class ModelQuotaStoreTests: XCTestCase {
             deletedUltraID: ["gemini-4-hydrogen": ModelCycleUsage(calls: 7, tokens: 1_000, lastKnownLabel: "已删Ultra", lastKnownTier: .ultra)],
             acc500.id: ["gemini-4-hydrogen": ModelCycleUsage(calls: 3, tokens: 500, lastKnownLabel: "正常Free", lastKnownTier: .free)]
         ]
-        store.restoreDefault(for: "gemini-4-hydrogen", tier: .free)
+        try store.restoreDefault(for: "gemini-4-hydrogen", tier: .free)
         let (prevPoolRows, _) = store.computeModelStats(
             models: ["gemini-4-hydrogen"],
             accounts: [acc500],
@@ -527,7 +565,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         XCTAssertEqual(allRestrUsed[0].capRequests, -1)
 
         // Override fixed -> export -> import null/-1 back to unknown
-        store.setCap(ModelQuotaCap(maxRequests: 500, maxTokens: 10_000_000), for: "gemini-robotics-er-2-preview", tier: .ultra)
+        try store.setCap(ModelQuotaCap(maxRequests: 500, maxTokens: 10_000_000), for: "gemini-robotics-er-2-preview", tier: .ultra)
         XCTAssertTrue(store.isModified(upstreamModel: "gemini-robotics-er-2-preview", tier: .ultra))
 
         let resetJSON = """
@@ -541,7 +579,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         """
         let preview = try store.previewImport(jsonString: resetJSON, knownModels: ["gemini-robotics-er-2-preview"])
         XCTAssertEqual(preview.changes.count, 2)
-        store.applyImport(preview)
+        try store.applyImport(preview)
         XCTAssertFalse(store.isModified(upstreamModel: "gemini-robotics-er-2-preview", tier: .ultra))
         XCTAssertEqual(store.cap(for: "gemini-robotics-er-2-preview", tier: .ultra), .unknown)
 
@@ -566,7 +604,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         XCTAssertTrue(singleUnused.contains { $0.upstreamModel == "gemini-robotics-er-2-preview" })
 
         // 2. Disabled account with unknown cap and 3 completed calls does NOT turn active known-cap pool into unknown
-        store.setCap(ModelQuotaCap(maxRequests: 100, maxTokens: 5_000_000), for: "gemini-robotics-er-2-preview", tier: .free)
+        try store.setCap(ModelQuotaCap(maxRequests: 100, maxTokens: 5_000_000), for: "gemini-robotics-er-2-preview", tier: .free)
         let activeKnownFree = AccountProfile(id: UUID(), label: "正常已知Free", isEnabled: true, session: sessionFree)
         let disabledUnknownUltra = AccountProfile(id: UUID(), label: "停用未知Ultra", isEnabled: false, session: sessionUltra)
         let (mixedUsed, _) = store.computeModelStats(
@@ -599,7 +637,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         }
         """
         let fracPreview = try store.previewImport(jsonString: fracJSON, knownModels: ["gemini-robotics-er-2-preview", "gemma-4-26b-a4b-it"])
-        store.applyImport(fracPreview)
+        try store.applyImport(fracPreview)
         XCTAssertEqual(store.cap(for: "gemini-robotics-er-2-preview", tier: .free), ModelQuotaCap(maxRequests: 3, maxTokens: -1))
         XCTAssertEqual(store.cap(for: "gemma-4-26b-a4b-it", tier: .free), ModelQuotaCap(maxRequests: 3, maxTokens: 2_501))
 
@@ -616,7 +654,7 @@ final class ModelQuotaStoreTests: XCTestCase {
         """
         let aliasPreview = try store.previewImport(jsonString: aliasMixJSON, knownModels: ["gemini-4-neon", "gemini-flash-latest"])
         XCTAssertEqual(aliasPreview.changes.map(\.upstreamModel), ["gemini-4-neon"])
-        store.applyImport(aliasPreview)
+        try store.applyImport(aliasPreview)
         XCTAssertFalse(store.exportJSON(models: ["gemini-4-neon", "gemini-flash-latest"]).contains("latest"))
 
         var accStaleAliasCd = AccountProfile(id: UUID(), label: "旧别名冷却", session: sessionUltra)

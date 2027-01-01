@@ -16,9 +16,15 @@ data class CatalogModel(
     val minimumTier: AccountTier? = null,
     val thinkingLevels: List<String>? = null,
     val requiresPaidPlan: Boolean? = null,
+    val defaultThinkingLevel: String? = null,
+    val wireCapabilities: Set<Int>? = null,
+    val defaultTemperature: Double? = null,
+    val defaultTopP: Double? = null,
+    val defaultTopK: Int? = null,
 ) {
     val id: String get() = "pg-$name"
-    val totalOutput: Long? get() = continuationLimit ?: outputLimit
+    val resolvedOutputLimit: Long? get() = outputLimit?.takeIf { it > 0 } ?: Catalog.fallbackOutputLimit(name)
+    val totalOutput: Long? get() = continuationLimit ?: resolvedOutputLimit
     val effectiveRequiresPaidPlan: Boolean
         get() = requiresPaidPlan ?: Catalog.builtInRequiresPaidPlan(name)
 
@@ -29,6 +35,13 @@ data class CatalogModel(
             return canonicalThinkingLevels.filter { it in allowed }
         }
 
+    val resolvedDefaultThinkingLevel: String?
+        get() {
+            val allowed = effectiveThinkingLevels
+            return defaultThinkingLevel?.takeIf { it in allowed }
+                ?: Catalog.fallbackThinkingDefault(name)?.takeIf { it in allowed }
+        }
+
     val supportsThinkingLevelControl: Boolean
         get() = effectiveThinkingLevels.isNotEmpty()
 
@@ -37,6 +50,17 @@ data class CatalogModel(
 
     fun supportsThinkingVariant(level: String): Boolean =
         level.trim().uppercase() in effectiveThinkingLevels
+
+    internal fun thinkingLevelForBudget(budget: Int): String? {
+        if (budget < 0) return resolvedDefaultThinkingLevel
+        val supported = effectiveThinkingLevels
+        // Round budgets down across gaps without changing explicit level handling.
+        // MAX is an intent, not a wire code.
+        val target = thinkingBudgetTarget(name, budget)
+        if (target == "MAX") return supported.lastOrNull()
+        val rank = canonicalThinkingLevels.indexOf(target)
+        return supported.lastOrNull { canonicalThinkingLevels.indexOf(it) <= rank } ?: supported.firstOrNull()
+    }
 
     fun clampThinkingLevel(level: String): String? {
         val supported = effectiveThinkingLevels
@@ -71,6 +95,26 @@ data class CatalogModel(
     companion object {
         val canonicalThinkingLevels = listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
 
+        // Only used for level-only models. Flash is the fallback profile.
+        internal fun thinkingBudgetTarget(model: String, budget: Int): String {
+            if (model == "gemma-4-26b-a4b-it" || model == "gemma-4-31b-it") {
+                return if (budget <= 1024) "MINIMAL" else "HIGH"
+            }
+            val (minimalMax, lowMax, mediumMax) = when {
+                model == "gemini-3.1-pro-preview" -> Triple(0, 1000, 10_000)
+                model.endsWith("-flash-lite") || "-flash-lite-" in model -> Triple(128, 1000, 6000)
+                else -> Triple(100, 3500, 10_000)
+            }
+            return when {
+                budget <= minimalMax -> "MINIMAL"
+                budget <= lowMax -> "LOW"
+                budget <= mediumMax -> "MEDIUM"
+                budget <= 20_000 -> "HIGH"
+                budget <= 40_000 -> "XHIGH"
+                else -> "MAX"
+            }
+        }
+
         internal fun thinkingLevelRank(level: String): Int? = when (level.trim().uppercase()) {
             "MINIMAL" -> 0
             "LOW" -> 1
@@ -87,7 +131,12 @@ data class CatalogEntry(val model: CatalogModel, val accountIds: Set<String>) {
     val requiresTier: AccountTier? get() = model.minimumTier.takeIf { accountIds.isEmpty() }
 }
 
-data class ModelSpec(val requestId: String, val model: CatalogModel, val thinking: String? = null)
+data class ModelSpec(
+    val requestId: String,
+    val model: CatalogModel,
+    val thinking: String? = null,
+    val googleSearch: Boolean = false,
+)
 
 enum class ModelFamily(val label: String) {
     ALL("全部"), GEMINI_3("Gemini 3"), GEMINI_4("Gemini 4"), GEMMA("Gemma");
@@ -111,41 +160,55 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
     fun accepts(account: Account, upstreamModel: String): Boolean {
         val canonical = canonicalUpstreamModel(upstreamModel)
         if (canonical.isEmpty() || resolve(canonical) == null) return false
-        val entry = entries.firstOrNull { it.model.name == canonical }
-        if (entry != null) return entry.accepts(account, usesDefaults)
-        val directory = account.models?.filterNot { isExcludedAlias(it.name) }
-        if (!directory.isNullOrEmpty()) {
-            return directory.any { it.name == canonical && it.availableTo(account.tier) }
-        }
-        return builtInTierAllows(canonical, account.tier)
+        return requestEntry(canonical).acceptsRequest(account, usesDefaults)
     }
 
     fun resolve(raw: String): ModelSpec? {
-        val requested = raw.trim().removePrefix("models/")
-        var name = requested.removePrefix("pg-")
-        val suffix = thinkingSuffixes.firstOrNull { name.endsWith(it) }
-        val thinking = suffix?.removePrefix("-")?.uppercase()
-        if (suffix != null) name = name.removeSuffix(suffix)
-        if (isExcludedAlias(name)) return null
-        val known = requestEntry(name)?.model
-            ?: return null
+        val parsed = parseModelName(raw) ?: return null
+        if (isExcludedAlias(parsed.upstream)) return null
+        val known = requestEntry(parsed.upstream)?.model ?: return null
+        val thinking = parsed.levelSuffix?.drop(1)?.uppercase()
         if (thinking != null && !known.supportsThinkingVariant(thinking)) return null
-        return ModelSpec(requested, known, thinking)
+        return ModelSpec(parsed.display, known, thinking, parsed.search)
     }
 
-    fun list(protocol: ApiProtocol, query: Map<String, String>): JsonElement = when (protocol) {
-        ApiProtocol.GEMINI -> {
-            val start = query["pageToken"]?.let { cursor(it) + 1 } ?: 0
-            val candidates = models.drop(start)
-            val page = candidates.take(size(query["pageSize"], 50))
-            objectOf("models" to JsonArray(page.map { details(it, protocol) }),
-                "nextPageToken" to value(page.lastOrNull()?.id?.takeIf { candidates.size > page.size }))
+    private data class ListedModel(val model: CatalogModel, val id: String, val display: String)
+
+    // Keep virtual IDs out of routing and quota accounting. Page the expanded list.
+    private fun listedModels(options: ModelListing): List<ListedModel> = buildList {
+        val seen = mutableSetOf<String>()
+        for (model in models) {
+            fun addVariant(suffix: String, label: String) {
+                val id = model.id + suffix
+                if (seen.add(id)) add(ListedModel(model, id, model.displayName + label))
+            }
+            addVariant("", "")
+            val choices = if (options.thinking) model.supportedThinkingVariants() else emptyList()
+            for ((suffix, level) in choices) addVariant(suffix, " · $level")
+            if (options.search) {
+                addVariant("-search", " · Google 搜索")
+                if (options.combined) {
+                    for ((suffix, level) in choices) addVariant("-search$suffix", " · Google 搜索 · $level")
+                }
+            }
         }
-        else -> objectOf("object" to value("list"), "data" to JsonArray(models.map { details(it, protocol) }))
     }
 
-    private fun cursor(id: String): Int = models.indexOfFirst { it.id == id }.also {
-        require(it >= 0) { "Invalid model list pagination parameters" }
+    fun list(protocol: ApiProtocol, query: Map<String, String>, options: ModelListing = ModelListing()): JsonElement {
+        val listed = listedModels(options)
+        fun describe(item: ListedModel) = details(item.model, protocol, item.id, item.display)
+        if (protocol != ApiProtocol.GEMINI) {
+            return objectOf("object" to value("list"), "data" to JsonArray(listed.map(::describe)))
+        }
+        val start = query["pageToken"]?.let { token ->
+            val index = listed.indexOfFirst { it.id == token }
+            require(index >= 0) { "Invalid model list pagination parameters" }
+            index + 1
+        } ?: 0
+        val end = minOf(listed.size, start + size(query["pageSize"], 50))
+        val page = listed.subList(start, end)
+        return objectOf("models" to JsonArray(page.map(::describe)),
+            "nextPageToken" to value(page.lastOrNull()?.id?.takeIf { end < listed.size }))
     }
 
     private fun size(raw: String?, default: Int): Int = raw?.let {
@@ -170,6 +233,32 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
             5 to "XHIGH",
         )
 
+        // AI Studio ListModels, 1224. The live catalog takes precedence.
+        fun fallbackThinkingDefault(model: String): String? = when (model) {
+            "gemini-4-neon", "gemini-helium", "gemini-4-hydrogen", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-robotics-er-2-preview", "gemma-4-26b-a4b-it", "gemma-4-31b-it" -> "HIGH"
+            "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.6-flash" -> "MEDIUM"
+            "gemini-3.5-flash-lite", "gemini-3.1-flash-lite" -> "MINIMAL"
+            else -> null
+        }
+
+        private val continuationModels = setOf("gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen")
+
+        fun fallbackOutputLimit(name: String): Long? = when (name) {
+            "gemini-4-carbon", "gemma-4-26b-a4b-it", "gemma-4-31b-it" -> 32_768L
+            "gemini-robotics-er-2-preview" -> 65_536L
+            else -> 65_536L.takeIf { name in builtInNames }
+        }
+
+        fun fallbackCapabilities(name: String): Set<Int> = buildSet {
+            if (fallbackThinkingDefault(name) == null) return@buildSet
+            add(52)
+            if (!name.startsWith("gemma-")) {
+                add(108)
+                if (!name.endsWith("-flash-lite")) add(18)
+            }
+            if (name in continuationModels) add(110)
+        }
+
         fun fallbackThinkingLevels(model: String): List<String> {
             val lower = model.trim().lowercase()
             return when {
@@ -177,7 +266,8 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                     listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
                 lower == "gemini-4-hydrogen" || lower == "gemini-4-neon" ->
                     listOf("LOW", "MEDIUM", "HIGH", "XHIGH")
-                lower in setOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash") ->
+                lower in setOf("gemma-4-26b-a4b-it", "gemma-4-31b-it") -> listOf("MINIMAL", "HIGH")
+                lower in setOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-robotics-er-2-preview") ->
                     listOf("MINIMAL", "LOW", "MEDIUM", "HIGH")
                 lower.startsWith("gemini-3") || lower.startsWith("gemini-4") ->
                     listOf("LOW", "MEDIUM", "HIGH")
@@ -191,14 +281,34 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
         val defaultUpstreamModels: List<String>
             get() = builtIn.map { it.name }
 
-        fun canonicalUpstreamModel(raw: String): String {
-            var name = raw.trim().removePrefix("models/")
-            if (name.isEmpty()) return ""
-            val suffix = thinkingSuffixes.firstOrNull { name.endsWith(it, ignoreCase = true) }
-            if (suffix != null) name = name.dropLast(suffix.length)
-            name = name.removePrefix("pg-")
-            return name
+        private data class ParsedModelName(val base: String, val levelSuffix: String?, val search: Boolean) {
+            val upstream get() = base.removePrefix("pg-")
+            val display get() = base + (if (search) "-search" else "") + levelSuffix.orEmpty()
         }
+
+        // Accept either order, but only one search suffix and one thinking level.
+        private fun parseModelName(raw: String, ignoreCase: Boolean = false): ParsedModelName? {
+            var name = raw.trim().removePrefix("models/")
+            var search = false
+            var level: String? = null
+            while (true) {
+                if (name.endsWith("-search", ignoreCase)) {
+                    if (search) return null
+                    search = true
+                    name = name.dropLast("-search".length)
+                } else {
+                    val suffix = thinkingSuffixes.firstOrNull { name.endsWith(it, ignoreCase) } ?: break
+                    if (level != null) return null
+                    level = suffix
+                    name = name.dropLast(suffix.length)
+                }
+            }
+            if (name.isEmpty() || name == "pg-") return null
+            return ParsedModelName(name, level, search)
+        }
+
+        fun canonicalUpstreamModel(raw: String): String =
+            parseModelName(raw, ignoreCase = true)?.upstream ?: raw.trim().removePrefix("models/").removePrefix("pg-")
 
         fun canonicalDisplayModel(raw: String): String {
             val upstream = canonicalUpstreamModel(raw)
@@ -254,7 +364,7 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                 if (!name.matches(validId) || isExcludedAlias(name) || row[7].items.none { it.text == "generateContent" } ||
                     CAPABILITY_TEXT_OUTPUT !in capabilities || capabilities.any { it in NON_CHAT_CAPABILITIES } ||
                     hasNonChatPayload) return@mapNotNull null
-                val limit = row[6].long
+                val limit = row[6].long?.takeIf { it > 0 }
                 val modes = row[82].items.mapNotNull { it.integer }
                 // Capabilities: 25 = thinking, 52 = thinking_level.
                 val thinkingLevels = if (52 in capabilities) {
@@ -266,15 +376,19 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                 }
                 val requiresPaidPlan = row[95].boolean == true || row[95].integer == 1
                 CatalogModel(name, row[3].text ?: name, row[2].text, row[4].text, row[5].long, limit,
-                    listOfNotNull(row[85].long, limit).firstOrNull { it > 0 }.takeIf { 91 in capabilities },
+                    if (91 in capabilities) row[85].long?.takeIf { it > 0 } ?: limit ?: fallbackOutputLimit(name) else null,
                     if (3 in modes) AccountTier.PRO else AccountTier.ULTRA.takeIf { 4 in modes },
                     thinkingLevels,
-                    requiresPaidPlan)
+                    requiresPaidPlan, listModelsThinkingLevelCodes[row[71][5].integer],
+                    capabilities.intersect(setOf(1, 18, 35, 52, 108, 110)),
+                    defaultTemperature = row[8].number?.takeIf { it >= 0 },
+                    defaultTopP = row[9].number?.takeIf { it in 0.0..1.0 },
+                    defaultTopK = row[10].wholeInt?.takeIf { it >= 0 })
             }.distinctBy { it.name }
         }
 
         fun merge(accounts: List<Account>): Catalog {
-            val loggedIn = accounts.filter { it.enabled && it.signedIn && !it.loginRequired }
+            val loggedIn = accounts.filter { it.available }
             val defaults = loggedIn.none { account ->
                 account.models.orEmpty().any { it.name.matches(validId) && !isExcludedAlias(it.name) }
             }
@@ -292,26 +406,48 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                             requiresPaidPlan = candidate.effectiveRequiresPaidPlan,
                             thinkingLevels = previous.model.thinkingLevels ?: candidate.thinkingLevels,
                         )
-                        (eligible || ids.isEmpty()) &&
-                            previous.model.thinkingLevels == null && candidate.thinkingLevels != null ->
+                        eligible && ids.isNotEmpty() -> previous.model.copy(
+                            thinkingLevels = (previous.model.effectiveThinkingLevels + candidate.effectiveThinkingLevels).distinct(),
+                        )
+                        ids.isEmpty() && previous.model.thinkingLevels == null && candidate.thinkingLevels != null ->
                             previous.model.copy(thinkingLevels = candidate.thinkingLevels)
                         else -> previous.model
                     }
-                    entries[candidate.name] = CatalogEntry(model, if (eligible) ids + account.id else ids)
+                    val merged = if (eligible && model !== candidate) {
+                        model.copy(defaultThinkingLevel = model.defaultThinkingLevel ?: candidate.defaultThinkingLevel,
+                            wireCapabilities = model.wireCapabilities ?: candidate.wireCapabilities,
+                            outputLimit = model.outputLimit ?: candidate.outputLimit,
+                            defaultTemperature = model.defaultTemperature ?: candidate.defaultTemperature,
+                            defaultTopP = model.defaultTopP ?: candidate.defaultTopP,
+                            defaultTopK = model.defaultTopK ?: candidate.defaultTopK)
+                    } else model
+                    entries[candidate.name] = CatalogEntry(merged, if (eligible) ids + account.id else ids)
                 }
             }
             if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it.copy(minimumTier = null, requiresPaidPlan = false), emptySet()) }, true)
-            return Catalog(entries.values.sortedBy { it.model.name }, defaults)
+            val reference = if (defaults) builtIn else loggedIn.maxByOrNull { it.models.orEmpty().size }?.models.orEmpty()
+            val order = reference.mapTo(linkedSetOf()) { it.name }
+            order.addAll(entries.keys)
+            return Catalog(order.mapNotNull(entries::get), defaults)
         }
 
-        private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
-            "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-carbon",
-            "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium").map { name ->
-            val limit = when (name) {
-                "gemini-4-carbon" -> 32_768L
-                "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium" -> 65_536L
-                else -> null
-            }
+        private val builtInTitles = linkedMapOf(
+            "gemini-4-neon" to "Gemini 4 Neon",
+            "gemini-helium" to "Gemini Helium",
+            "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+            "gemini-4-carbon" to "Gemini 4 Carbon",
+            "gemini-3.8-flash" to "Gemini 3.8 Flash",
+            "gemini-3.5-flash-lite" to "Gemini 3.5 Flash Lite",
+            "gemini-3.1-pro-preview" to "Gemini 3.1 Pro Preview",
+            "gemini-3.6-flash" to "Gemini 3.6 Flash",
+            "gemini-3.1-flash-lite" to "Gemini 3.1 Flash Lite",
+            "gemini-3-flash-preview" to "Gemini 3 Flash Preview",
+            "gemini-robotics-er-2-preview" to "Gemini Robotics-ER 2 Preview",
+            "gemma-4-26b-a4b-it" to "Gemma 4 26B A4B IT",
+            "gemma-4-31b-it" to "Gemma 4 31B IT",
+        )
+        private val builtInNames = builtInTitles.keys
+        private val builtIn = builtInTitles.map { (name, title) ->
             val tier = when (name) {
                 "gemini-4-neon", "gemini-3.1-pro-preview" -> AccountTier.PRO
                 "gemini-4-carbon" -> AccountTier.ULTRA
@@ -319,21 +455,29 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
             }
             val requiresPaidPlan = builtInRequiresPaidPlan(name)
             CatalogModel(
-                name = name,
-                outputLimit = limit,
-                continuationLimit = limit?.let { 1_048_576L },
+                name = name, displayName = title,
+                inputLimit = when (name) {
+                    "gemini-robotics-er-2-preview" -> 131_072L
+                    "gemma-4-26b-a4b-it", "gemma-4-31b-it" -> 262_144L
+                    else -> 1_048_576L
+                },
+                outputLimit = fallbackOutputLimit(name),
+                continuationLimit = 1_048_576L.takeIf { name in continuationModels },
                 minimumTier = tier,
                 thinkingLevels = fallbackThinkingLevels(name),
                 requiresPaidPlan = requiresPaidPlan,
+                defaultThinkingLevel = fallbackThinkingDefault(name),
             )
         }
 
-        fun details(model: CatalogModel, protocol: ApiProtocol): JsonElement = when (protocol) {
-            ApiProtocol.GEMINI -> objectOf("name" to value("models/${model.id}"), "baseModelId" to value(model.name),
-                "displayName" to value(model.displayName), "version" to value(model.version), "description" to value(model.description),
+        fun details(
+            model: CatalogModel, protocol: ApiProtocol, id: String = model.id, display: String = model.displayName,
+        ): JsonElement = when (protocol) {
+            ApiProtocol.GEMINI -> objectOf("name" to value("models/$id"), "baseModelId" to value(model.name),
+                "displayName" to value(display), "version" to value(model.version), "description" to value(model.description),
                 "inputTokenLimit" to value(model.inputLimit), "outputTokenLimit" to value(model.totalOutput),
                 "supportedGenerationMethods" to wireList(value("generateContent"), value("streamGenerateContent")))
-            else -> objectOf("id" to value(model.id), "object" to value("model"), "created" to value(1_700_000_000),
+            else -> objectOf("id" to value(id), "object" to value("model"), "created" to value(1_700_000_000),
                 "owned_by" to value("google-aistudio-playground"))
         }
     }

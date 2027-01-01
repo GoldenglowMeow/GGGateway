@@ -1,0 +1,13 @@
+[
+  {"name":"first success","cold":true,"reply":"[2]","pair":"new","retry":false},
+  {"name":"first timeout","cold":true,"pair":"visitOnly","retry":true},
+  {"name":"refresh success","reply":"[2]","pair":"new","retry":false},
+  {"name":"refresh timeout","pair":"previous","retry":true},
+  {"name":"empty array","reply":"[]","pair":"previous","retry":true},
+  {"name":"only nulls","reply":"[null,null]","pair":"previous","retry":true},
+  {"name":"invalid json","reply":"broken","pair":"previous","retry":true},
+  {"name":"unavailable page","pageMissing":true,"reply":"[2]","pair":"new","retry":true},
+  {"name":"account index changed","index":1,"pair":"visitOnly","retry":true},
+  {"name":"email changed","email":"other@example.invalid","pair":"visitOnly","retry":true},
+  {"name":"email only changes case","email":"FIRST@example.invalid","pair":"previous","retry":true}
+]

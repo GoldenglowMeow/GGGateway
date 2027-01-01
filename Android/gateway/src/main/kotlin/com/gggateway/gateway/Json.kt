@@ -33,6 +33,9 @@ internal open class StoredEnumSerializer<E : Enum<E>>(
 
 internal val JsonElement?.text: String? get() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 internal val JsonElement?.integer: Int? get() = (this as? JsonPrimitive)?.intOrNull
+internal val JsonElement?.protocolNumber: Double?
+    get() = (this as? JsonPrimitive)?.content?.trim()?.takeIf(strictJsonNumberRegex::matches)
+        ?.toDoubleOrNull()?.takeIf { it.isFinite() }
 internal val JsonElement?.wholeInt: Int?
     get() {
         val primitive = this as? JsonPrimitive ?: return null

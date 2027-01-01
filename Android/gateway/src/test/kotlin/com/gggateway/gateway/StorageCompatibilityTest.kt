@@ -22,6 +22,32 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class StorageCompatibilityTest {
+    @Test fun otherRetryRulePreservesExistingRules() {
+        val old = gatewayJson.decodeFromString<RetryPolicy>("""{"rules":{"SERVICE":"SWITCH"}}""")
+        assertEquals(RetryAction.RETURN, old.action(RetryCause.OTHER))
+        val edited = old.withRule(RetryCause.OTHER, RetryAction.RETRY_SWITCH)
+        val saved = gatewayJson.decodeFromString<RetryPolicy>(gatewayJson.encodeToString(edited))
+        assertEquals(RetryAction.SWITCH, saved.action(RetryCause.SERVICE))
+        assertEquals(RetryAction.RETRY_SWITCH, saved.action(RetryCause.OTHER))
+    }
+
+    @Test fun recentTaskVisibilityDefaultsToVisibleAndPersistsIndependentlyOfOverlay() {
+        val existing = gatewayJson.decodeFromString<GatewayPreferences>("""{"config":{"floatingOverlay":true}}""")
+        assertFalse(GatewayConfig().hideFromRecents)
+        assertFalse(existing.config.hideFromRecents)
+
+        fun reload(config: GatewayConfig): GatewayConfig {
+            val saved = gatewayJson.encodeToString(GatewayPreferences(config = config))
+            return gatewayJson.decodeFromString<GatewayPreferences>(saved).config.normalized()
+        }
+
+        val hidden = reload(existing.config.copy(hideFromRecents = true))
+        assertTrue(hidden.hideFromRecents)
+        assertTrue(hidden.floatingOverlay)
+        assertTrue(reload(hidden.copy(floatingOverlay = false)).hideFromRecents)
+        assertEquals(existing.config, reload(hidden.copy(hideFromRecents = false)))
+    }
+
     @Test fun unknownStoredEnumAndMissingFieldPreservePreferencesAndHistory() {
         val state = gatewayJson.decodeFromString<GatewayPreferences>("""
             {"config":{"apiKey":"gemini-fixture","routing":"NEW","appearance":"NEW","palette":"NEW","port":443},
@@ -162,7 +188,7 @@ class StorageCompatibilityTest {
             for (number in 1..3) {
                 val data = wire(0 to value(number), 1 to value(image), WireEncoder.PROOF to value("secret-proof"),
                     WireEncoder.CHECKPOINT to value("secret-checkpoint"))
-                capture.round(number, data, CaptureBuffer().apply { append("round $number") })
+                capture.finishRound(capture.beginRound(number, data).apply { append("round $number") })
             }
             val id = UUID.randomUUID().toString()
             val entry = CapturedTraffic(CaptureSummary(id), upstreamRounds = capture.allRounds)
@@ -242,7 +268,7 @@ class StorageCompatibilityTest {
         }
         val tiny = wireList(value("next"))
         for (number in 1..20) {
-            capture.round(number, tiny, CaptureBuffer().apply { append(if (number == 1) huge else "round $number") })
+            capture.finishRound(capture.beginRound(number, tiny).apply { append(if (number == 1) huge else "round $number") })
         }
         assertEquals(CAPTURE_FIELD_LIMIT, capture.clientRaw.size)
         assertEquals(20, capture.lastRound?.number)
@@ -383,6 +409,33 @@ class StorageCompatibilityTest {
             assertFalse(dir.resolve("$middle.json").exists())
             assertFalse(dir.resolve("$oldest.json").exists())
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun activeLogWindowAndIncrementalStatsSurviveRolloverAndClear() = runBlocking {
+        val dir = Files.createTempDirectory("gateway-log-window").toFile()
+        val scope = CoroutineScope(coroutineContext + Job())
+        try {
+            val store = RuntimeLogStore(dir, { GatewayConfig() }, scope)
+            repeat(600) { store.log("Fixture", "row $it") }
+            val snapshot = store.latest.value
+            store.page(null)
+            repeat(12) { batch ->
+                repeat(100) { store.log("Fixture", "batch $batch " + "x".repeat(240)) }
+                store.page(null)
+                assertEquals(700L + batch * 100L, store.savedCount.value)
+                assertEquals(dir.listFiles().orEmpty().filter { it.extension == "jsonl" }.sumOf { it.length() }, store.savedBytes.value)
+            }
+            assertEquals((1L..600L).toList(), snapshot.map { it.id })
+            assertEquals((1201L..1800L).toList(), store.latest.value.map { it.id })
+            store.clear(all = true)
+            store.log("Fixture", "Bearer abc.123_xyz")
+            assertEquals("Bearer <redacted>", store.page(null).single().message)
+            assertEquals(1L, store.savedCount.value)
+            assertEquals(1, store.latest.value.size)
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
             dir.deleteRecursively()
         }
     }

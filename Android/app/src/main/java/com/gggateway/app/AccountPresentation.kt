@@ -3,7 +3,10 @@ package com.gggateway.app
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -12,11 +15,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.gggateway.gateway.Account
 import com.gggateway.gateway.AccountTier
 
@@ -85,5 +90,24 @@ internal fun AccountIdentity(account: Account, position: Int, status: AccountDis
             overflow = TextOverflow.Ellipsis,
         )
         if (account.tier != AccountTier.UNKNOWN) Badge(account.tier.label, tierColor(account.tier))
+    }
+}
+
+@Composable
+internal fun AccountIdentityWithStatus(account: Account, position: Int, status: AccountDisplayStatus, modifier: Modifier) {
+    BoxWithConstraints(modifier) {
+        val labelWidth = with(LocalDensity.current) { 14.sp.toDp() * 4 + 12.sp.toDp() * status.title.length }
+        val tierWidth = if (account.tier == AccountTier.UNKNOWN) 0.dp else with(LocalDensity.current) { 11.sp.toDp() * 3 + 20.dp }
+        if (maxWidth < 68.dp + labelWidth + tierWidth) {
+            Column(Modifier.padding(vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                AccountIdentity(account, position, status)
+                Box(Modifier.padding(start = 43.dp)) { DotStatusText(status.title, status.tone()) }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AccountIdentity(account, position, status, Modifier.weight(1f))
+                DotStatusText(status.title, status.tone())
+            }
+        }
     }
 }

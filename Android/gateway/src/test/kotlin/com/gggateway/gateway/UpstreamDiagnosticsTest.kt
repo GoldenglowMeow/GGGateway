@@ -22,9 +22,89 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class UpstreamDiagnosticsTest {
+    @Test fun loginPresenceUsesOnlyFixedNamesAndSeparatesConcurrentSessions() {
+        val history = LoginDiagnostics()
+        fun begin(value: String, id: String = "a", revision: String = "r", endpoint: String = "GenerateContent") =
+            history.begin(id, revision, endpoint, request.newBuilder()
+                .header("Cookie", value).header("Authorization", "private-auth")
+                .header("x-goog-authuser", "private-index").build())
+        val complete = "SID=x; HSID=x; SSID=x; __Secure-1PSID=x; __Secure-3PSID=x; " +
+            "SAPISID=x; __Secure-1PAPISID=x; __Secure-3PAPISID=x"
+        val partial = "SID=; SIDCC=x; private-name=private-value; SAPISID=a=b"
+        assertTrue(begin(complete)(200)!!.contains("八项齐全"))
+        assertEquals(null, begin(complete)(200))
+        val inFlight = begin(partial)
+        begin(partial)(200)
+        val summary = inFlight(401)!!
+        assertTrue("上次成功[八项齐全" in summary && "本次发出[缺 SID,__Secure-1PSID,__Secure-3PSID" in summary)
+        assertFalse("private" in summary || "a=b" in summary)
+        assertTrue("缺 SID" in begin(partial)(401)!!)
+        assertTrue(begin(partial)(200) != null)
+        assertTrue("无记录" in begin(partial, id = "b")(401)!!)
+        assertTrue("无记录" in begin(partial, revision = "r2")(401)!!)
+        assertTrue("无记录" in begin(partial, endpoint = "ListModels")(401)!!)
+    }
+
+    @Test fun loginLogIncludesOnlyKnownResponseNamesAndErrorCategories() = runBlocking {
+        val dir = Files.createTempDirectory("gateway-login-trace").toFile()
+        val job = Job()
+        try {
+            val logs = RuntimeLogStore(dir, { GatewayConfig(retainLogs = false) }, CoroutineScope(coroutineContext + job))
+            val trace = UpstreamDiagnostics(logs, "F86D4A-user", "request-01")
+            val sent = request.newBuilder().header("Cookie", "SID=private-value; ignored=private-token")
+                .header("Authorization", "private-auth").header("X-Goog-AuthUser", "2").build()
+            val headers = okhttp3.Headers.Builder().add("Set-Cookie", "SID=private-new; Path=/")
+                .add("Set-Cookie", "private-name=x").build()
+            trace.loginRequest("GetAiStudioBenefitTier", sent, UpstreamTimings())(
+                401, headers, "Request is missing required authentication credential. private-text", null)
+            val line = logs.latest.value.single().message
+            assertTrue("GetAiStudioBenefitTier 401" in line && "user=2" in line && "类型=missing" in line)
+            assertTrue("响应涉及[SID]" in line)
+            assertFalse("private" in line || "ignored" in line)
+            assertEquals("invalid", loginFailureKind("Request had invalid authentication credentials"))
+            assertEquals("other", loginFailureKind("private"))
+        } finally {
+            job.cancelAndJoin()
+            dir.deleteRecursively()
+        }
+    }
+
     private val request = Request.Builder().url("https://example.invalid/?key=private-value").build()
     private val call = OkHttpClient().newCall(request)
     private val address = InetSocketAddress.createUnresolved("example.invalid", 443)
+
+    @Test fun distinguishesLongHeaderWaitFromSessionAndBodyRead() {
+        var time = 0L
+        val timing = UpstreamTimings(now = { time })
+        timing.generation(1, 1, refresh = false, signing = true)
+        time += 26
+        timing.checkingTier()
+        time += 4
+        timing.preparing()
+        time += 2
+        timing.readingSession()
+        time += 10
+        timing.preparing()
+        time += 3
+        timing.callStart(call)
+        time += 12
+        timing.requestHeadersStart(call)
+        time += 23
+        timing.requestBodyEnd(call, 123)
+        time += 452_000
+        timing.responseHeadersEnd(call, Response.Builder().request(request).protocol(Protocol.HTTP_2).code(200).message("OK").build())
+        time += 14
+        timing.readingBody()
+        time += 510
+        timing.responseBodyStart(call)
+        time += 39
+        val result = timing.summary().split(' ')
+        for (field in listOf("attempt=1", "round=1", "refresh=false", "signMs=26", "tierMs=4",
+            "prepareMs=5", "sessionMs=10", "dispatchMs=12", "sendMs=23", "waitMs=452000",
+            "beforeReadMs=14", "firstReadMs=510", "receiveMs=563", "taskMs=452643")) {
+            assertTrue(field in result, result.toString())
+        }
+    }
 
     @Test fun timingUsesObservedMilestonesOnly() {
         var time = 0L

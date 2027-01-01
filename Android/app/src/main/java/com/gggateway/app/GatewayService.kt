@@ -6,7 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.net.ConnectivityManager
@@ -15,6 +18,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.gggateway.gateway.Appearance
 import com.gggateway.gateway.CloudflareTunnelClient
 import com.gggateway.gateway.CloudflareTunnelPhase
@@ -49,6 +53,14 @@ class GatewayService : Service() {
     private val systemDark = MutableStateFlow(false)
     private var running: Job? = null
     private var notificationUpdates: Job? = null
+    private val notificationDismissed = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val command = intent.getLongExtra(COMMAND, -1)
+            // Stop only status updates for this run. A late swipe must not
+            // suppress the notification of a newly started gateway.
+            if (command == receivedCommand && owns(command)) notificationUpdates?.cancel()
+        }
+    }
     private var overlayUpdates: Job? = null
     private var tunnelUpdates: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -66,6 +78,9 @@ class GatewayService : Service() {
     override fun onCreate() {
         super.onCreate()
         systemDark.value = isSystemNight(resources.configuration)
+        ContextCompat.registerReceiver(
+            this, notificationDismissed, IntentFilter(NOTIFICATION_DISMISSED), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "本地服务", NotificationManager.IMPORTANCE_LOW).apply {
                 description = getString(R.string.gateway_service_description)
@@ -83,28 +98,37 @@ class GatewayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         val action = intent?.action
-        if (action !in setOf(START, STOP)) {
-            if (running == null) stopSelfResult(startId)
+        val source = intent?.getLongExtra(COMMAND, -1) ?: -1
+        val command = when (action) {
+            START, STOP -> source.takeIf { it >= 0 }
+            NOTIFICATION_STOP -> if (source == receivedCommand && runtime.serviceOwner === owner) {
+                runtime.serviceCommands.stopFromNotification(source)
+            } else null
+            else -> null
+        }
+        if (command == null) {
+            if (running == null && cleanup?.isActive != true) stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        val command = intent!!.getLongExtra(COMMAND, -1).takeIf { it >= 0 } ?: runtime.requestService(action == START)
         if (action == START) {
             try {
                 val message = if (running?.isActive == true && runtime.gateway.phase.value == GatewayPhase.RUNNING) {
                     "运行中 · ${runtime.state.snapshot.config.baseUrl}"
                 } else "正在启动本地服务…"
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(message),
+                // A delayed START must not replace the live notification with a stale stop action.
+                val notificationCommand = receivedCommand?.takeIf(::owns) ?: command
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(message, notificationCommand),
                     if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
             } catch (error: Exception) {
-                if (runtime.isServiceCommand(command)) {
+                if (runtime.serviceCommands.isCurrent(command)) {
                     runtime.serviceOwner = owner
                     runtime.reportStartupFailure(error)
-                    shutDown(runtime.requestService(false))
+                    shutDown(runtime.serviceCommands.stop())
                 }
                 return START_NOT_STICKY
             }
         }
-        if (runtime.isServiceCommand(command)) {
+        if (runtime.serviceCommands.isCurrent(command)) {
             runtime.serviceOwner = owner
             if (action == START) start(command) else shutDown(command)
         }
@@ -141,17 +165,17 @@ class GatewayService : Service() {
             } catch (error: Exception) {
                 if (owns(command)) {
                     runtime.reportStartupFailure(error)
-                    shutDown(runtime.requestService(false))
+                    shutDown(runtime.serviceCommands.stop())
                 }
             }
         }
         notificationUpdates?.cancel()
         notificationUpdates = scope.launch {
             combine(runtime.gateway.phase, runtime.state.state, runtime.tunnelStatus) { phase, settings, tunnel ->
+                val publicUrl = tunnel.publicUrl(phase == GatewayPhase.RUNNING)
                 when {
                     settings.regionPause != null -> "调用已暂停，检查出口网络"
-                    phase == GatewayPhase.RUNNING && tunnel.phase == CloudflareTunnelPhase.CONNECTED && tunnel.hostnames.isNotEmpty() ->
-                        "运行中 · https://${tunnel.hostnames.first()}"
+                    publicUrl != null -> "运行中 · $publicUrl"
                     phase == GatewayPhase.RUNNING && tunnel.phase == CloudflareTunnelPhase.CONNECTED ->
                         "运行中 · ${settings.config.baseUrl}（公网隧道已连接）"
                     phase == GatewayPhase.RUNNING && settings.config.allowLan -> "运行中 · ${settings.config.baseUrl}（含局域网）"
@@ -159,7 +183,7 @@ class GatewayService : Service() {
                     else -> "正在启动本地服务…"
                 }
             }.distinctUntilChanged().collect { text ->
-                if (owns(command)) getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+                if (owns(command)) getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text, command))
             }
         }
         tunnelUpdates?.cancel()
@@ -256,6 +280,7 @@ class GatewayService : Service() {
         val stopping = cleanup
         val command = receivedCommand
         scope.cancel()
+        unregisterReceiver(notificationDismissed)
         watchNetworkChanges(false)
         watchOverlayPermission(false)
         overlay?.hide()
@@ -268,7 +293,7 @@ class GatewayService : Service() {
                 runCatching { closeGateway() }.onFailure(runtime::report)
                 if (owns(command)) {
                     runtime.serviceOwner = null
-                    runtime.requestService(false)
+                    runtime.serviceCommands.stop()
                 }
             }
         }
@@ -298,7 +323,7 @@ class GatewayService : Service() {
     private fun isSystemNight(config: Configuration): Boolean =
         (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-    private fun owns(command: Long): Boolean = runtime.serviceOwner === owner && runtime.isServiceCommand(command)
+    private fun owns(command: Long): Boolean = runtime.serviceOwner === owner && runtime.serviceCommands.isCurrent(command)
 
     private fun watchNetworkChanges(active: Boolean) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
@@ -368,13 +393,20 @@ class GatewayService : Service() {
         }
     }
 
-    private fun notification(text: String): Notification {
+    private fun notification(text: String, command: Long): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stop = PendingIntent.getService(this, 1, Intent(this, GatewayService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(
+            this, command.toInt(), Intent(this, GatewayService::class.java).setAction(NOTIFICATION_STOP).putExtra(COMMAND, command),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val dismiss = PendingIntent.getBroadcast(
+            this, command.toInt(), Intent(NOTIFICATION_DISMISSED).setPackage(packageName).putExtra(COMMAND, command),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
         return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_notification).setContentTitle(getString(R.string.app_name))
             .setContentText(text).setContentIntent(open).addAction(R.drawable.ic_notification, "停止服务", stop)
-            .setOngoing(true).setOnlyAlertOnce(true).setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setDeleteIntent(dismiss).setOnlyAlertOnce(true).setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE).build()
     }
 
@@ -389,6 +421,8 @@ class GatewayService : Service() {
         const val START = "com.gggateway.app.START"
         const val STOP = "com.gggateway.app.STOP"
         const val COMMAND = "service-command"
+        private const val NOTIFICATION_STOP = "com.gggateway.app.NOTIFICATION_STOP"
+        private const val NOTIFICATION_DISMISSED = "com.gggateway.app.NOTIFICATION_DISMISSED"
         private const val CHANNEL = "local-gateway"
         private const val NOTIFICATION_ID = 18080
     }

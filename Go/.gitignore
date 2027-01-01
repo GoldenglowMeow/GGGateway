@@ -1,0 +1,10 @@
+/gggateway
+/gggateway.exe
+/data/
+/dist/
+__pycache__/
+/.env
+/.env.*
+!/.env.example
+*.syso
+!cmd/gggateway/resources_windows_amd64.syso

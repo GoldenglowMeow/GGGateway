@@ -176,6 +176,7 @@ final class CloudflareTunnelTests: XCTestCase {
         XCTAssertEqual(doubleSlashTarget.decodedPath, "//v1//chat")
 
         let client = CloudflareTunnelClient(localPortProvider: { 18080 })
+        XCTAssertTrue(client.applyRemoteConfig(#"{"config":{"ingress":[{"service":"http_status:404"}]}}"#).contains("\"err\""))
         let ack1 = client.applyRemoteConfig(validV1)
         XCTAssertEqual(ack1, #"{"lastAppliedVersion":1}"#)
 
@@ -197,27 +198,42 @@ final class CloudflareTunnelTests: XCTestCase {
 
         // Deleting last hostname applies validly and clears hostnames in status
         let deletedAllV5 = #"{"version":5,"config":{"ingress":[{"service":"http_status:404"}],"warp-routing":{"enabled":false}}}"#
+        let next = validV1.replacingOccurrences(of: "\"version\": 1", with: "\"version\": 5")
+        let mismatch = next.replacingOccurrences(of: "18080", with: "18081")
+        XCTAssertTrue(client.applyRemoteConfig(mismatch).contains("\"err\""))
+        _ = client.applyRemoteConfig(validV1.replacingOccurrences(of: "\"version\": 1", with: "\"version\": 4"))
+        XCTAssertNil(client.currentIngressConfig())
         let ack5 = client.applyRemoteConfig(deletedAllV5)
+        XCTAssertNotNil(client.currentIngressConfig())
         XCTAssertEqual(ack5, #"{"lastAppliedVersion":5}"#)
         try await Task.sleep(for: .milliseconds(50))
         let hostnamesAfterDelete = await MainActor.run { client.status.hostnames }
         XCTAssertEqual(hostnamesAfterDelete, [])
     }
 
+    func testTunnelErrorsUseWildcardCORS() {
+        let decoded = CloudflareHeaderCodec.deserializeHeaders(CloudflareTunnelClient.gatewayErrorHeaders)
+        let headers = Dictionary(uniqueKeysWithValues: decoded)
+        XCTAssertEqual(headers["access-control-allow-origin"], "*")
+        XCTAssertNil(headers["access-control-allow-credentials"])
+    }
+
     func testEarlyTunnelAuthAcceptsValidKeysAndRejectsUnauthorized() throws {
         let key = "gemini-SecretKey12345"
+        let keys = [LocalAccessKey(name: "One", value: "off", enabled: false), LocalAccessKey(name: "Two", value: key)]
         let postTarget = try XCTUnwrap(CloudflareIngressConfig.parseCanonicalTarget("/v1/chat/completions"))
         let queryGood = try XCTUnwrap(CloudflareIngressConfig.parseCanonicalTarget("/v1beta/models?alt=sse&key=\(key)"))
         let queryBad = try XCTUnwrap(CloudflareIngressConfig.parseCanonicalTarget("/v1beta/models?key=nope"))
 
-        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "OPTIONS", target: postTarget, headers: [], expectedAPIKey: key))
-        XCTAssertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [], expectedAPIKey: key))
-        XCTAssertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("Authorization", "Bearer wrong")], expectedAPIKey: key))
-        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("Authorization", "Bearer \(key)")], expectedAPIKey: key))
-        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("x-api-key", key)], expectedAPIKey: key))
-        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("x-goog-api-key", key)], expectedAPIKey: key))
-        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "GET", target: queryGood, headers: [], expectedAPIKey: key))
-        XCTAssertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "GET", target: queryBad, headers: [], expectedAPIKey: key))
+        XCTAssertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("x-api-key", "off")], keys: keys))
+        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "OPTIONS", target: postTarget, headers: [], keys: keys))
+        XCTAssertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [], keys: keys))
+        XCTAssertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("Authorization", "Bearer wrong")], keys: keys))
+        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("Authorization", "Bearer \(key)")], keys: keys))
+        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("x-api-key", key)], keys: keys))
+        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "POST", target: postTarget, headers: [("x-goog-api-key", key)], keys: keys))
+        XCTAssertTrue(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "GET", target: queryGood, headers: [], keys: keys))
+        XCTAssertFalse(CloudflareTunnelClient.isAuthorizedTunnelRequest(method: "GET", target: queryBad, headers: [], keys: keys))
     }
 
     func testReleasingBodyTransferPreventsEarlyReleaseDuringInFlightWrite() {
@@ -331,6 +347,19 @@ final class CloudflareTunnelTests: XCTestCase {
         }
     }
 
+    func testAsyncBufferedChannelDrainsBacklogInOrderAfterClose() async throws {
+        let channel = AsyncBufferedChannel<Int>()
+        for i in 0..<16_384 { channel.push(i) }
+        channel.close()
+        for i in 0..<16_384 {
+            guard case .element(let value) = try await channel.receive(deadline: nil) else {
+                return XCTFail("queue closed before draining")
+            }
+            XCTAssertEqual(value, i)
+        }
+        guard case .closed = try await channel.receive(deadline: nil) else { return XCTFail("queue was not closed") }
+    }
+
     func testAsyncBufferedChannelNeverDropsElementsWhenPushRacesWithTimeout() async throws {
         let channel = AsyncBufferedChannel<Int>()
         let total = 200
@@ -364,7 +393,7 @@ final class CloudflareTunnelTests: XCTestCase {
     }
 
     @MainActor
-    func testLocalHTTPServerForbidsEmptyAPIKeyWhenCloudflareTunnelEnabled() throws {
+    func testLocalHTTPServerForbidsEmptyAPIKeyWhenCloudflareTunnelEnabled() async throws {
         var config = ProxyConfig.default
         config.localAPIKey = ""
         config.allowLANAccess = false
@@ -386,6 +415,17 @@ final class CloudflareTunnelTests: XCTestCase {
             headers: ["authorization": "Bearer gemini-ValidKey1234"], body: Data()
         )
         XCTAssertTrue(server.validateLocalAuth(authedReq))
+        let first = config.accessKeys[0]
+        let second = LocalAccessKey(name: "Second", value: "other")
+        config.setAccessKeys([first, second])
+        server.updateConfig(config, restartIfRunning: false)
+        XCTAssertTrue(server.validateLocalAuth(authedReq))
+        let other = ParsedHTTPRequest(method: "GET", path: "/v1/models", query: ["key": "other"], headers: [:], body: Data())
+        XCTAssertTrue(server.validateLocalAuth(other))
+        config.setAccessKeys([second])
+        server.updateConfig(config, restartIfRunning: false)
+        XCTAssertFalse(server.validateLocalAuth(authedReq))
+        XCTAssertTrue(server.validateLocalAuth(other))
 
         let formattedHeaders = server.formatSanitizedHeaders([
             "content-type": "application/json",
@@ -407,6 +447,41 @@ final class CloudflareTunnelTests: XCTestCase {
         let high = try JSONDecoder().decode(ProxyConfig.self, from: Data(#"{"cloudflareTunnelConnections":9}"#.utf8))
         XCTAssertEqual(low.cloudflareTunnelConnections, 1)
         XCTAssertEqual(high.cloudflareTunnelConnections, 4)
+    }
+
+    func testPublicAddressRequiresRunningServerAndConcreteRoute() {
+        let wildcard = "*.sub.example.com"
+        var status = CloudflareTunnelStatus(phase: .connected, hostnames: [wildcard, "api.example.com"])
+        XCTAssertNil(status.publicURL(running: false))
+        XCTAssertEqual(status.publicURL(running: true), "https://api.example.com")
+        XCTAssertEqual(status.hostnames.first, wildcard)
+        status.phase = .connecting
+        XCTAssertNil(status.publicURL(running: true))
+        status.phase = .connected
+        status.hostnames = [wildcard]
+        XCTAssertNil(status.publicURL(running: true))
+        XCTAssertTrue(status.wildcardHint?.contains(wildcard) == true)
+    }
+
+    func testPathChangeInvalidatesEverySlotsDiscoveryAndBackoffOnce() {
+        let edge = TunnelEdgeEndpoint(host: "old.test", port: 7844, addresses: ["192.0.2.21"])
+        var active = CloudflareTunnelClient.EdgeRetryState(revision: 1, cachedEndpoints: [edge])
+        var waiting = active
+        waiting.attempt = 6
+        waiting.duplicateRetries = 2
+        waiting.hostAttempts[edge.host] = 3
+        waiting.excludedAddresses.insert("192.0.2.21")
+        XCTAssertFalse(active.updateNetwork(1))
+        XCTAssertEqual(active.cachedEndpoints, [edge])
+        XCTAssertTrue(active.updateNetwork(2))
+        XCTAssertTrue(active.cachedEndpoints.isEmpty)
+        XCTAssertTrue(waiting.updateNetwork(2))
+        XCTAssertTrue(waiting.cachedEndpoints.isEmpty)
+        XCTAssertTrue(waiting.hostAttempts.isEmpty)
+        XCTAssertTrue(waiting.excludedAddresses.isEmpty)
+        XCTAssertEqual(waiting.attempt, 0)
+        XCTAssertEqual(waiting.duplicateRetries, 0)
+        XCTAssertFalse(waiting.updateNetwork(2))
     }
 
     func testAggregatesMultiConnectionTunnelStatus() {
@@ -503,6 +578,23 @@ final class CloudflareTunnelTests: XCTestCase {
         } else {
             XCTFail("Expected 504 transportError, got \(String(describing: classified))")
         }
+    }
+
+    func testImmediateReopenSupersedesPendingTunnelStop() async throws {
+        let client = CloudflareTunnelClient(localPortProvider: { 18080 }, edgeDiscoveryOverride: {
+            try? await Task.sleep(for: .seconds(30))
+            return []
+        })
+        let payload = #"{"a":"acct","t":"\#(UUID().uuidString.lowercased())","s":"c2VjcmV0"}"#
+        let fixture = Data(payload.utf8).base64EncodedString()
+        let config = #"{"version":1,"config":{"ingress":[{"service":"http_status:404"}]}}"#
+        try client.start(rawToken: fixture)
+        let closing = client.requestStop()
+        XCTAssertTrue(client.applyRemoteConfig(config, generation: 1).contains("superseded"))
+        try client.start(rawToken: fixture)
+        await closing.value
+        XCTAssertTrue(client.applyRemoteConfig(config, generation: 3).contains("\"lastAppliedVersion\":1"))
+        await client.stop()
     }
 
     func testStaleGenerationConfigRejectedAndStopCancelsDiscovery() async throws {

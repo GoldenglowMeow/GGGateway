@@ -549,7 +549,13 @@ enum WAAShellBridge {
             }
         }
     });
-    return { ok: true };
+    // The initializer can return successfully even after discarding every
+    // failed frame. Check the actual child, not just the callback.
+    const localFrame = Array.from(document.querySelectorAll("iframe")).some(frame => {
+        const doc = frame.contentDocument;
+        return !!doc && doc.URL === frameURL && !!doc.querySelector('meta[name="gg-local-frame"][content="1"]');
+    });
+    return { ok: true, localFrame };
     """#)
 
     static let snapshotScript = reportingFailures(#"""
@@ -617,8 +623,18 @@ enum WAAShellBridge {
 
 actor WAAInterpreterCache {
     static let shared = WAAInterpreterCache()
+    private static let memoryLimit = 4
+    private static let diskLimit = 16
 
-    private var memory: [String: String] = [:]
+    private var memory: [(hash: String, source: String)] = []
+    private var diskOrder: [URL]?
+
+    private func remember(_ text: String, hash: String) {
+        memory.removeAll { $0.hash == hash }
+        memory.append((hash, text))
+        if memory.count > Self.memoryLimit { memory.removeFirst() }
+    }
+
     private let cacheDirectory: URL?
 
     init(directory: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
@@ -626,32 +642,89 @@ actor WAAInterpreterCache {
         self.cacheDirectory = directory
     }
 
+    func pruneDisk() {
+        trimDisk(afterWriting: nil)
+    }
+
+    private func readDiskOrder() -> [URL]? {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let cacheDirectory, let entries = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory, includingPropertiesForKeys: Array(keys)
+        ) else { return nil }
+        let files = entries.compactMap { url -> (url: URL, modified: Date)? in
+            guard url.pathExtension == "js", Self.validDigest(url.deletingPathExtension().lastPathComponent),
+                  let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true,
+                  info.isSymbolicLink != true, let date = info.contentModificationDate else { return nil }
+            return (url, date)
+        }
+        return files.sorted {
+            if $0.modified != $1.modified { return $0.modified < $1.modified }
+            return $0.url.lastPathComponent < $1.url.lastPathComponent
+        }.map(\.url)
+    }
+
+    // Disk hits promote only the memory copy. Track writes separately, oldest first.
+    private func trimDisk(afterWriting written: URL?) {
+        guard var files = diskOrder ?? readDiskOrder() else { return }
+        if let written {
+            files.removeAll { $0.lastPathComponent == written.lastPathComponent }
+            files.append(written)
+        }
+        if files.count > Self.diskLimit {
+            let manager = FileManager.default
+            files.removeAll { url in
+                var directory: ObjCBool = false
+                return !manager.fileExists(atPath: url.path, isDirectory: &directory) || directory.boolValue
+            }
+            let excess = max(0, files.count - Self.diskLimit)
+            do {
+                for url in files.prefix(excess) { try manager.removeItem(at: url) }
+                files.removeFirst(excess)
+            } catch {
+                diskOrder = nil
+                return
+            }
+        }
+        diskOrder = files
+    }
+
     func load(hash: String) -> String? {
-        if let cached = memory[hash] { return cached }
+        if let index = memory.firstIndex(where: { $0.hash == hash }) {
+            let item = memory.remove(at: index)
+            memory.append(item)
+            return item.source
+        }
         guard let url = fileURL(for: hash),
               let data = try? Data(contentsOf: url),
               WAAProtocol.sha256Base64URL(data) == hash,
               let text = String(data: data, encoding: .utf8) else {
             return nil
         }
-        memory[hash] = text
+        remember(text, hash: hash)
         return text
     }
 
     func store(_ source: String, hash: String) {
         let data = Data(source.utf8)
         guard WAAProtocol.sha256Base64URL(data) == hash else { return }
-        memory[hash] = source
+        remember(source, hash: hash)
         guard let url = fileURL(for: hash), let dir = cacheDirectory else { return }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            trimDisk(afterWriting: url)
+        } catch {
+            // Keep the memory copy and all older disk entries if the write failed.
+        }
+    }
+
+    private static func validDigest(_ hash: String) -> Bool {
+        hash.utf8.count == 43 && hash.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
     }
 
     private func fileURL(for hash: String) -> URL? {
-        guard let cacheDirectory else { return nil }
-        let safe = hash.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
-        guard !safe.isEmpty else { return nil }
-        return cacheDirectory.appendingPathComponent("\(safe).js")
+        guard let cacheDirectory, Self.validDigest(hash) else { return nil }
+        return cacheDirectory.appendingPathComponent("\(hash).js")
     }
 }
 
@@ -706,15 +779,22 @@ final class WAANetworkClient: Sendable {
     ) async throws -> (Data, URLResponse) {
         var timedRequest = request
         timedRequest.timeoutInterval = timeout
+        let observe = diagnostics.map { LoginDiagnostics.shared.begin(timedRequest, endpoint: endpoint, diagnostics: $0) }
+        func observed(_ result: (Data, URLResponse)) -> (Data, URLResponse) {
+            if let http = result.1 as? HTTPURLResponse {
+                observe?(http.statusCode, http.statusCode == 401 ? String(decoding: result.0.prefix(4096), as: UTF8.self) : nil)
+            }
+            return result
+        }
         if let transport {
-            return try await transport(timedRequest)
+            return observed(try await transport(timedRequest))
         }
         let client = session ?? makeSession(timeout: timeout)
         defer { if session == nil { client.finishTasksAndInvalidate() } }
         let observer = NoRedirectDelegate()
         let started = ContinuousClock.now
         do {
-            return try await client.data(for: timedRequest, delegate: observer)
+            return observed(try await client.data(for: timedRequest, delegate: observer))
         } catch {
             diagnostics?.logFailure(error, endpoint: endpoint, metrics: observer.timings, started: started)
             throw error

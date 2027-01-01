@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct InvocationRecordsView: View {
+    @Environment(\.dynamicTypeSize) private var textSize
+    @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var invocations: InvocationStore
     @EnvironmentObject private var server: LocalHTTPServer
     @EnvironmentObject private var pool: WebViewSignerPool
@@ -29,14 +31,29 @@ struct InvocationRecordsView: View {
         ) { _, current in current }
     }
 
+    private var keyOptions: [(id: String, name: String)] {
+        var items = container.config.accessKeys.map { (id: $0.id, name: $0.name) }
+        let current = Set(items.map(\.id))
+        let seen = invocations.history.apiKeyIDs.union(server.liveInvocations.map { $0.apiKeyID ?? LocalAccessKey.unknownID })
+        if seen.contains(LocalAccessKey.local.id) { items.append((LocalAccessKey.local.id, LocalAccessKey.local.name)) }
+        if seen.contains(LocalAccessKey.unknownID) { items.append((LocalAccessKey.unknownID, "未记录")) }
+        if seen.contains(where: { !$0.hasPrefix("@") && !current.contains($0) }) {
+            items.append((LocalAccessKey.deletedID, "已删除的 API Key"))
+        }
+        return items
+    }
+
     var body: some View {
-        let result: InvocationQueryResult? = diskResult.map { base in
+        let keyIDs = Set(container.config.accessKeys.map(\.id))
+        let scoped = filter.scoped(to: keyIDs)
+        let snapshot = loadedQuery?.filter == scoped ? diskResult : nil
+        let result: InvocationQueryResult? = snapshot.map { base in
             let bridged = invocations.history.bridgedRecords(after: base.revision)
-            return base.merging(live: bridged + server.liveInvocations, filter: filter)
+            return base.merging(live: bridged + server.liveInvocations, filter: scoped, limit: limit)
         }
         let records = result?.records ?? []
         let diskQuery = DiskQuery(
-            filter: filter, revision: invocations.history.revision, expirationRevision: expirationRevision
+            filter: scoped, revision: invocations.history.revision, expirationRevision: expirationRevision
         )
 
         VStack(spacing: 0) {
@@ -44,20 +61,19 @@ struct InvocationRecordsView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    if textSize.isAccessibilitySize {
+                        filterChips
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                    }
                     if let result {
                         VStack(alignment: .leading, spacing: 12) {
                             InvocationStatCards(statistics: result.statistics)
-                            HStack {
-                                let prefix = filter.range == .currentCycle ? "本额度周期 · " : ""
-                                Text("\(prefix)共 \(records.count.formatted()) 条")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(AppTheme.textSecondary)
-                                Spacer()
-                                if server.isRunning {
-                                    DotStatusText(title: "实时", color: AppTheme.success)
-                                }
-                            }
-                            .padding(.horizontal, 2)
+                            let prefix = filter.range == .currentCycle ? "本额度周期 · " : ""
+                            Text("\(prefix)共 \(result.statistics.counts.total.formatted()) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(AppTheme.textSecondary)
+                                .padding(.horizontal, 2)
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 4)
@@ -76,7 +92,7 @@ struct InvocationRecordsView: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
                     } else {
-                        let dayGroups = GatewayTime.groupByDay(Array(records.prefix(limit)), date: \.startedAt)
+                        let dayGroups = GatewayTime.groupByDay(records, date: \.startedAt)
                         let dayCounts = result?.dayCounts ?? [:]
                         ForEach(dayGroups) { group in
                             Section {
@@ -103,7 +119,7 @@ struct InvocationRecordsView: View {
                                 )
                             }
                         }
-                        if records.count > limit {
+                        if (result?.statistics.counts.total ?? 0) > limit {
                             Button("加载更多") { limit += 50 }
                                 .frame(maxWidth: .infinity, minHeight: 40)
                                 .padding(.horizontal, 16)
@@ -129,10 +145,13 @@ struct InvocationRecordsView: View {
             } catch { return }
             if !Task.isCancelled { expirationRevision += 1 }
         }
+        .onChange(of: keyIDs, initial: true) { _, ids in
+            filter.apiKeyIDs = filter.apiKeyIDs.filter { $0.hasPrefix("@") || ids.contains($0) }
+        }
         .onChange(of: filter) { _, _ in limit = 50 }
         .sheet(item: $selected) { InvocationDetailSheet(record: $0).appPresentationTheme() }
         .sheet(isPresented: $showsFilterSheet) {
-            InvocationFilterSheet(filter: $filter, accountNames: accountNames)
+            InvocationFilterSheet(filter: $filter, accountNames: accountNames, keyOptions: keyOptions, keyIDs: keyIDs)
                 .appPresentationTheme()
         }
         .toolbar {
@@ -178,10 +197,12 @@ struct InvocationRecordsView: View {
 
     private func pinnedFilterHeader(counts: InvocationCounts) -> some View {
         let activeCount = filter.activeFilterCount
-        let chips = activeChips
+        let controls = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            controls {
                 statusSegmentedControl(counts: counts)
 
                 Button {
@@ -203,7 +224,7 @@ struct InvocationRecordsView: View {
                     }
                     .foregroundStyle(activeCount > 0 ? accent : AppTheme.textPrimary)
                     .padding(.horizontal, 11)
-                    .frame(height: 32)
+                    .frame(minHeight: 32)
                     .background(
                         activeCount > 0 ? AppTheme.accentSoft : AppTheme.tertiarySurface,
                         in: RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -212,45 +233,51 @@ struct InvocationRecordsView: View {
                 .buttonStyle(.plain)
             }
 
-            if !chips.isEmpty {
-                FlowWrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    ForEach(chips) { chip in
-                        Button(action: chip.onRemove) {
-                            HStack(spacing: 4) {
-                                Text(chip.title)
-                                    .font(chip.isMonospaced ? .system(.caption, design: .monospaced).weight(.medium) : .footnote.weight(.medium))
-                                    .lineLimit(1)
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .frame(width: 18, height: 18)
-                                    .background(accent.opacity(0.16), in: Circle())
-                            }
-                            .foregroundStyle(accent)
-                            .padding(.leading, 10)
-                            .padding(.trailing, 5)
-                            .frame(minHeight: 28)
-                            .background(AppTheme.accentSoft, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if chips.count > 1 {
-                        Button("全部清除") {
-                            filter.resetFiltersKeepingSearch()
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(AppTheme.textSecondary)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 28)
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
+            if !textSize.isAccessibilitySize { filterChips }
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
         .padding(.bottom, 8)
         .background(AppTheme.background)
+    }
+
+    // With large Dynamic Type, several selected filters can fill the screen above the list.
+    @ViewBuilder private var filterChips: some View {
+        let chips = activeChips
+        if !chips.isEmpty {
+            FlowWrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(chips) { chip in
+                    Button(action: chip.onRemove) {
+                        HStack(spacing: 4) {
+                            Text(chip.title)
+                                .font(chip.isMonospaced ? .system(.caption, design: .monospaced).weight(.medium) : .footnote.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .frame(width: 18, height: 18)
+                                .background(accent.opacity(0.16), in: Circle())
+                        }
+                        .foregroundStyle(accent)
+                        .padding(.leading, 10)
+                        .padding(.trailing, 5)
+                        .frame(minHeight: 28)
+                        .background(AppTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if chips.count > 1 {
+                    Button(chips.count > 2 ? "清除" : "全部清除") {
+                        filter.resetFiltersKeepingSearch()
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AppTheme.textSecondary)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 28)
+                    .buttonStyle(.plain)
+                }
+            }
+        }
     }
 
     private func statusSegmentedControl(counts: InvocationCounts) -> some View {
@@ -268,7 +295,8 @@ struct InvocationRecordsView: View {
                     Text("\(item.title) \(item.count.formatted())")
                         .font(.footnote.weight(isSelected ? .semibold : .medium).monospacedDigit())
                         .foregroundStyle(AppTheme.textPrimary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
                         .minimumScaleFactor(0.72)
                         .frame(maxWidth: .infinity, minHeight: 28)
                         .padding(.horizontal, 4)
@@ -285,7 +313,7 @@ struct InvocationRecordsView: View {
             }
         }
         .padding(2)
-        .frame(height: 32)
+        .frame(minHeight: 32)
         .background(AppTheme.tertiarySurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
@@ -314,21 +342,28 @@ struct InvocationRecordsView: View {
                 filter.customEnd = nil
             })
         }
-        if let accountID = filter.accountID {
-            let name = accountNames[accountID] ?? "已选账号"
+        if let first = filter.accountIDs.first {
+            let name = filter.accountIDs.count == 1 ? (accountNames[first] ?? "已选账号") : "\(filter.accountIDs.count) 个账号"
             list.append(ActiveChip(id: "acc", title: name, isMonospaced: false) {
-                filter.accountID = nil
+                filter.accountIDs.removeAll()
             })
         }
-        if let model = filter.model {
-            let display = PlaygroundModelCatalog.canonicalDisplayModel(model)
-            list.append(ActiveChip(id: "model", title: display.isEmpty ? model : display, isMonospaced: true) {
-                filter.model = nil
+        if let first = filter.models.first {
+            let single = filter.models.count == 1
+            let name = single ? PlaygroundModelCatalog.canonicalDisplayModel(first) : "\(filter.models.count) 个模型"
+            list.append(ActiveChip(id: "model", title: name, isMonospaced: single) {
+                filter.models.removeAll()
             })
         }
-        if let proto = filter.protocolKind {
-            list.append(ActiveChip(id: "proto", title: proto.rawValue, isMonospaced: false) {
-                filter.protocolKind = nil
+        if let first = filter.apiKeyIDs.first {
+            let label = filter.apiKeyIDs.count == 1
+                ? (keyOptions.first { $0.id == first }?.name ?? "API Key") : "\(filter.apiKeyIDs.count) 个 API Key"
+            list.append(ActiveChip(id: "apiKey", title: label, isMonospaced: false) { filter.apiKeyIDs.removeAll() })
+        }
+        if let first = filter.protocolKinds.first {
+            let name = filter.protocolKinds.count == 1 ? first.rawValue : "\(filter.protocolKinds.count) 种协议"
+            list.append(ActiveChip(id: "proto", title: name, isMonospaced: false) {
+                filter.protocolKinds.removeAll()
             })
         }
         return list
@@ -343,6 +378,9 @@ private struct InvocationFilterSheet: View {
 
     @Binding var filter: InvocationHistoryFilter
     let accountNames: [UUID: String]
+    let keyOptions: [(id: String, name: String)]
+    let keyIDs: Set<String>
+    @State private var showsAllKeys = false
 
     @State private var modelQuery = ""
     @State private var showsAllAccounts = false
@@ -350,16 +388,21 @@ private struct InvocationFilterSheet: View {
     @State private var modelCallCounts: [String: Int] = [:]
     @State private var loadedScopeKey: ScopeKey?
     @State private var inFlightScopeKey: ScopeKey?
+    @State private var modelExpiration: Date?
+    @State private var expirationRevision = 0
     @State private var scopeGeneration = 0
 
     private struct ScopeKey: Equatable {
         let range: InvocationHistoryFilter.Range
         let customStart: Date?
         let customEnd: Date?
-        let accountID: UUID?
-        let protocolKind: APIProtocolKind?
+        let accountIDs: Set<UUID>
+        let protocolKinds: Set<APIProtocolKind>
+        let apiKeyIDs: Set<String>
         let revision: Int
-        let liveCount: Int
+        let currentKeyIDs: Set<String>
+        let live: [InvocationModelScope]
+        let expirationRevision: Int
     }
 
     private var allKnownUpstreamModels: [String] {
@@ -367,7 +410,8 @@ private struct InvocationFilterSheet: View {
         let history = Array(invocations.history.models)
         let live = server.liveInvocations.map(\.filterModel)
         return ModelQuotaStore.orderedUniqueUpstreamModels(
-            catalog + history + live, usageByAccount: [:], accounts: [], excludeAliases: false
+            catalog + history + live + Array(filter.models) + Array(modelCallCounts.keys),
+            usageByAccount: [:], accounts: [], excludeAliases: false
         )
     }
 
@@ -375,14 +419,16 @@ private struct InvocationFilterSheet: View {
         let now = Date()
         let scopeKey = ScopeKey(
             range: filter.range, customStart: filter.customStart, customEnd: filter.customEnd,
-            accountID: filter.accountID, protocolKind: filter.protocolKind,
-            revision: invocations.history.revision, liveCount: server.liveInvocations.count
+            accountIDs: filter.accountIDs, protocolKinds: filter.protocolKinds, apiKeyIDs: filter.apiKeyIDs,
+            revision: invocations.history.revision, currentKeyIDs: keyIDs,
+            live: server.liveInvocations.map(InvocationModelScope.init), expirationRevision: expirationRevision
         )
 
         NavigationStack {
             List {
                 timeSection(now: now)
                 accountSection
+                keySection
                 modelSection
                 protocolSection
             }
@@ -394,9 +440,10 @@ private struct InvocationFilterSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("重置") {
+                        modelQuery = ""
                         filter.resetFiltersKeepingSearch()
                     }
-                    .disabled(filter.activeFilterCount == 0)
+                    .disabled(filter.activeFilterCount == 0 && modelQuery.isEmpty)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
@@ -405,6 +452,15 @@ private struct InvocationFilterSheet: View {
             }
             .onAppear {
                 ensureModelCountsLoaded(scopeKey)
+            }
+            .task(id: modelExpiration) {
+                guard let deadline = modelExpiration else { return }
+                do {
+                    while Date() < deadline {
+                        try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow) + 0.05))
+                    }
+                } catch { return }
+                if !Task.isCancelled { expirationRevision &+= 1 }
             }
             .onChange(of: scopeKey) { _, newKey in
                 ensureModelCountsLoaded(newKey)
@@ -425,20 +481,13 @@ private struct InvocationFilterSheet: View {
         inFlightScopeKey = key
         scopeGeneration &+= 1
         let generation = scopeGeneration
-        var scoped = filter
-        scoped.model = nil
-        scoped.status = nil
-        scoped.text = ""
+        let scoped = filter.scoped(to: keyIDs)
         let liveSnapshot = server.liveInvocations
         Task { @MainActor in
-            let loaded = await invocations.query(scoped, live: liveSnapshot)
+            let summary = await invocations.modelSummary(scoped, live: liveSnapshot)
             guard generation == scopeGeneration else { return }
-            var counts: [String: Int] = [:]
-            for rec in loaded.records {
-                let u = PlaygroundModelCatalog.canonicalUpstreamModel(rec.filterModel)
-                if !u.isEmpty { counts[u, default: 0] += 1 }
-            }
-            modelCallCounts = counts
+            modelCallCounts = summary.counts
+            modelExpiration = summary.nextExpiration
             loadedScopeKey = key
             inFlightScopeKey = nil
         }
@@ -517,100 +566,98 @@ private struct InvocationFilterSheet: View {
         }
     }
 
+    private func filterHeading(_ title: String, _ count: Int) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(count == 0 ? "可多选" : "已选 \(count) 项")
+                .foregroundStyle(AppTheme.textMuted)
+        }
+    }
+
+    private func option<Value: Hashable, Label: View>(
+        _ value: Value?, in selection: Binding<Set<Value>>, @ViewBuilder label: () -> Label
+    ) -> some View {
+        let checked = value.map(selection.wrappedValue.contains) ?? selection.wrappedValue.isEmpty
+        return Button {
+            if let value {
+                selection.wrappedValue.formSymmetricDifference([value])
+            } else {
+                selection.wrappedValue.removeAll()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                HStack(spacing: 8) { label() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(checked ? AppTheme.accent : AppTheme.strongBorder)
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(AppTheme.textPrimary)
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(checked ? .isSelected : [])
+        .listRowBackground(AppTheme.surface)
+    }
+
     private var accountSection: some View {
-        let orderedAccounts: [(id: UUID, label: String, tier: AccountTier?)] = {
-            var seen = Set<UUID>()
-            var out: [(UUID, String, AccountTier?)] = []
-            for acc in pool.accounts {
-                seen.insert(acc.id)
-                out.append((acc.id, acc.label, acc.session.accountTier))
-            }
-            for (id, label) in accountNames.sorted(by: { $0.value < $1.value }) where !seen.contains(id) {
-                out.append((id, label, nil))
-            }
-            return out
-        }()
-        let limit = 6
-        let visible = (showsAllAccounts || orderedAccounts.count <= limit + 1)
-            ? orderedAccounts
-            : Array(orderedAccounts.prefix(limit))
-
-        return Section("账号") {
-            Button {
-                filter.accountID = nil
-            } label: {
-                HStack {
-                    Text("全部账号").foregroundStyle(AppTheme.textPrimary)
-                    Spacer()
-                    if filter.accountID == nil {
-                        Image(systemName: "checkmark")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(AppTheme.accent)
-                    }
-                }
-            }
-            .listRowBackground(AppTheme.surface)
-
+        var seen = Set<UUID>()
+        var items: [(id: UUID, label: String, tier: AccountTier?)] = []
+        for acc in pool.accounts {
+            seen.insert(acc.id)
+            items.append((acc.id, acc.label, acc.session.accountTier))
+        }
+        for (id, label) in accountNames.sorted(by: { $0.value < $1.value }) where seen.insert(id).inserted {
+            items.append((id, label, nil))
+        }
+        for id in filter.accountIDs where !seen.contains(id) {
+            items.append((id, "历史账号", nil))
+        }
+        let visible = items.enumerated().compactMap { index, item in
+            showsAllAccounts || index < 6 || filter.accountIDs.contains(item.id) ? item : nil
+        }
+        return Section {
+            option(nil, in: $filter.accountIDs) { Text("全部账号") }
             ForEach(visible, id: \.id) { item in
-                Button {
-                    filter.accountID = item.id
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(item.label).foregroundStyle(AppTheme.textPrimary)
-                        if let tier = item.tier, tier != .unknown {
-                            GatewayTag(title: tier.displayName, color: AppTheme.tierColor(for: tier))
-                        }
-                        Spacer()
-                        if filter.accountID == item.id {
-                            Image(systemName: "checkmark")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(AppTheme.accent)
-                        }
+                option(item.id, in: $filter.accountIDs) {
+                    Text(item.label)
+                    if let tier = item.tier, tier != .unknown {
+                        GatewayTag(title: tier.displayName, color: AppTheme.tierColor(for: tier))
                     }
                 }
-                .listRowBackground(AppTheme.surface)
             }
-
-            if visible.count < orderedAccounts.count {
-                Button("显示全部 \(orderedAccounts.count) 个账号") {
-                    showsAllAccounts = true
-                }
-                .foregroundStyle(AppTheme.accent)
-                .listRowBackground(AppTheme.surface)
+            if visible.count < items.count {
+                Button("显示其余 \(items.count - visible.count) 个账号") { showsAllAccounts = true }
+                    .foregroundStyle(AppTheme.accent)
+                    .listRowBackground(AppTheme.surface)
             }
+        } header: {
+            filterHeading("账号", filter.accountIDs.count)
         }
     }
 
     private var modelSection: some View {
-        let q = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let allModels = allKnownUpstreamModels
-        let used = allModels.filter { (modelCallCounts[$0] ?? 0) > 0 }
-            .sorted { (modelCallCounts[$0] ?? 0) > (modelCallCounts[$1] ?? 0) }
-        let unused = allModels.filter { (modelCallCounts[$0] ?? 0) == 0 }
-        let matchQuery: (String) -> Bool = { upstream in
-            guard !q.isEmpty else { return true }
-            let display = PlaygroundModelCatalog.canonicalDisplayModel(upstream).lowercased()
-            return upstream.lowercased().contains(q) || display.contains(q)
+        let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = allKnownUpstreamModels.filter {
+            query.isEmpty || PlaygroundModelCatalog.canonicalDisplayModel($0).localizedCaseInsensitiveContains(query)
         }
-        let filteredUsed = used.filter(matchQuery)
-        let filteredUnused = unused.filter(matchQuery)
-        let selectedCanonical = filter.model.map(PlaygroundModelCatalog.canonicalUpstreamModel)
+        let used = matches.filter { modelCallCounts[$0] != nil }
+            .sorted { (modelCallCounts[$0] ?? 0) > (modelCallCounts[$1] ?? 0) }
+        let unused = matches.filter { modelCallCounts[$0] == nil }
+        let visible = (showsAllModels || !query.isEmpty) ? unused : unused.filter(filter.models.contains)
 
-        return Section("模型") {
+        return Section {
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(AppTheme.textMuted)
+                Image(systemName: "magnifyingglass").foregroundStyle(AppTheme.textMuted)
                 TextField("搜索模型", text: $modelQuery)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 if !modelQuery.isEmpty {
-                    Button {
-                        modelQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(AppTheme.textMuted)
+                    Button { modelQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(AppTheme.textMuted)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
                 }
             }
             .padding(.horizontal, 9)
@@ -618,91 +665,62 @@ private struct InvocationFilterSheet: View {
             .background(AppTheme.tertiarySurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .listRowBackground(AppTheme.surface)
 
-            if q.isEmpty {
-                Button {
-                    filter.model = nil
-                } label: {
-                    HStack {
-                        Text("全部模型").foregroundStyle(AppTheme.textPrimary)
-                        Spacer()
-                        if filter.model == nil {
-                            Image(systemName: "checkmark")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(AppTheme.accent)
-                        }
+            option(nil, in: $filter.models) { Text("全部模型") }
+            ForEach(used + visible, id: \.self) { upstream in
+                let count = modelCallCounts[upstream]
+                option(upstream, in: $filter.models) {
+                    Text(PlaygroundModelCatalog.canonicalDisplayModel(upstream))
+                        .font(.system(.footnote, design: .monospaced).weight(count == nil ? .regular : .semibold))
+                        .foregroundStyle(count == nil ? AppTheme.textSecondary : AppTheme.textPrimary)
+                    if let count {
+                        Spacer(minLength: 0)
+                        Text("\(count.formatted()) 次")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(AppTheme.textMuted)
+                            .fixedSize()
                     }
                 }
-                .listRowBackground(AppTheme.surface)
             }
-
-            ForEach(filteredUsed, id: \.self) { upstream in
-                let display = PlaygroundModelCatalog.canonicalDisplayModel(upstream)
-                let isSelected = selectedCanonical == upstream
-                Button {
-                    filter.model = upstream
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(display)
-                            .font(.system(.footnote, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(AppTheme.textPrimary)
-                        Spacer()
-                        if let count = modelCallCounts[upstream] {
-                            Text("\(count.formatted()) 次")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(AppTheme.textMuted)
-                        }
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(AppTheme.accent)
-                        }
-                    }
-                }
-                .listRowBackground(AppTheme.surface)
-            }
-
-            if showsAllModels || !q.isEmpty {
-                ForEach(filteredUnused, id: \.self) { upstream in
-                    let display = PlaygroundModelCatalog.canonicalDisplayModel(upstream)
-                    let isSelected = selectedCanonical == upstream
-                    Button {
-                        filter.model = upstream
-                    } label: {
-                        HStack {
-                            Text(display)
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundStyle(AppTheme.textSecondary)
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(AppTheme.accent)
-                            }
-                        }
-                    }
+            if unused.count > visible.count {
+                Button("显示其余 \(unused.count - visible.count) 个未调用的模型") { showsAllModels = true }
+                    .foregroundStyle(AppTheme.accent)
                     .listRowBackground(AppTheme.surface)
-                }
-            } else if !unused.isEmpty {
-                Button("显示其余 \(unused.count) 个未调用的模型") {
-                    showsAllModels = true
-                }
-                .foregroundStyle(AppTheme.accent)
-                .listRowBackground(AppTheme.surface)
             }
+            if !query.isEmpty && matches.isEmpty {
+                Text("没有匹配的模型").foregroundStyle(AppTheme.textMuted).listRowBackground(AppTheme.surface)
+            }
+        } header: {
+            filterHeading("模型", filter.models.count)
+        }
+    }
+
+    private var keySection: some View {
+        let visible = keyOptions.enumerated().compactMap { index, item in
+            showsAllKeys || index < 5 || filter.apiKeyIDs.contains(item.id) ? item : nil
+        }
+        return Section {
+            option(nil, in: $filter.apiKeyIDs) { Text("全部 API Key") }
+            ForEach(visible, id: \.id) { item in
+                option(item.id, in: $filter.apiKeyIDs) { Text(item.name) }
+            }
+            if visible.count < keyOptions.count {
+                Button("显示其余 \(keyOptions.count - visible.count) 个 API Key") { showsAllKeys = true }
+                    .foregroundStyle(AppTheme.accent)
+                    .listRowBackground(AppTheme.surface)
+            }
+        } header: {
+            filterHeading("API Key", filter.apiKeyIDs.count)
         }
     }
 
     private var protocolSection: some View {
-        Section("协议") {
-            Picker("协议", selection: $filter.protocolKind) {
-                Text("全部").tag(nil as APIProtocolKind?)
-                ForEach(ClientConnection.protocols, id: \.self) { proto in
-                    Text(proto.rawValue).tag(Optional(proto))
-                }
+        Section {
+            option(nil, in: $filter.protocolKinds) { Text("全部协议") }
+            ForEach(ClientConnection.protocols, id: \.self) { proto in
+                option(proto, in: $filter.protocolKinds) { Text(proto.rawValue) }
             }
-            .pickerStyle(.segmented)
-            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-            .listRowBackground(Color.clear)
+        } header: {
+            filterHeading("协议", filter.protocolKinds.count)
         }
     }
 }
@@ -893,7 +911,9 @@ struct InvocationTags: View {
 
     private func tags(for record: RequestRecord) -> [String] {
         var tags: [String] = []
+        if record.replayOf != nil { tags.append("本地回放") }
         if record.retryCount > 0 { tags.append("重试 ×\(record.retryCount)") }
+        if record.refreshCount > 0 { tags.append("刷新会话 ×\(record.refreshCount)") }
         if record.switchCount > 0 { tags.append("切号 ×\(record.switchCount)") }
         if record.continuationCount > 0 { tags.append("续写 \(record.continuationCount) 轮") }
         guard !schedulingOnly else { return tags }

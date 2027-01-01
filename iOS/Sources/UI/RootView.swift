@@ -16,6 +16,7 @@ struct RootView: View {
 
     private enum Tab { case overview, accounts, records, settings }
     @State private var selectedTab: Tab = .overview
+    @AppStorage("overviewKeyID") private var overviewKeyID = ""
     @State private var accountsSegment: AccountsView.Segment = .accounts
     @State private var quotaAccountID: UUID?
     @State private var recordSection: LogsView.LogSection = .calls
@@ -30,11 +31,13 @@ struct RootView: View {
     @State private var renameTarget: UUID?
     @State private var renameDraft = ""
     @State private var removalTarget: AccountRemovalTarget?
+    @State private var accountChangeError: String?
 
     var body: some View {
         TabView(selection: $selectedTab) {
             NavigationStack {
                 DashboardView(
+                    overviewKeyID: $overviewKeyID,
                     actions: accountActions,
                     openAccounts: {
                         accountsSegment = .accounts
@@ -46,9 +49,9 @@ struct RootView: View {
                         selectedTab = .accounts
                     },
                     openRecords: openRecords, openToday: openToday,
-                    openKeepAliveSettings: {
+                    openSettings: { route in
                         var path = NavigationPath()
-                        path.append(SettingsRoute.background)
+                        path.append(route)
                         settingsPath = path
                         selectedTab = .settings
                     }
@@ -114,18 +117,32 @@ struct RootView: View {
         ), presenting: renameTarget) { id in
             TextField("账号名称", text: $renameDraft)
             Button("取消", role: .cancel) {}
-            Button("保存") { container.pool.renameAccount(id: id, label: renameDraft) }
+            Button("保存") {
+                let label = renameDraft
+                saveAccountChange { try await container.pool.renameAccount(id: id, label: label) }
+            }
         }
         .confirmationDialog("删除账号", isPresented: Binding(
             get: { removalTarget != nil },
             set: { if !$0 { removalTarget = nil } }
         ), titleVisibility: .visible, presenting: removalTarget) { target in
             Button("删除账号", role: .destructive) {
-                Task { await container.pool.deleteAccount(id: target.id) }
+                saveAccountChange { try await container.pool.deleteAccount(id: target.id) }
             }
             Button("取消", role: .cancel) {}
         } message: { target in
             Text("删除「\(target.label)」并清除其本地登录状态和网页数据？")
+        }
+        .alert("未能更改账号", isPresented: Binding(
+            get: { accountChangeError != nil },
+            set: { if !$0 { accountChangeError = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: { Text(accountChangeError ?? "") }
+        // Settings can disable a key while the overview tab is off screen.
+        .onChange(of: container.config.accessKeys, initial: true) { _, keys in
+            let id = keys.enabledKeyOrFirst(overviewKeyID)?.id ?? ""
+            if id != overviewKeyID { overviewKeyID = id }
         }
         .onChange(of: container.server.isRunning) { _, isRunning in
             if !isRunning {
@@ -138,6 +155,14 @@ struct RootView: View {
             }
         }
         .modifier(AppUpdatePromptModifier())
+    }
+
+    private func saveAccountChange(_ operation: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do { try await operation() }
+            catch is CancellationError {}
+            catch { accountChangeError = error.localizedDescription }
+        }
     }
 
     private var accountActions: AccountActions {

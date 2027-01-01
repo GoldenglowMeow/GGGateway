@@ -11,7 +11,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class ReleaseUpdatesTest {
-    @Test fun selectsHighestPublishedAndroidVersionWithAnUploadedApk() {
+    @Test fun selectsHighestPublishedAndroidVersionWithAnUploadedApk() = runBlocking {
         val body = """
             [
               {"tag_name":"ios-v2.0.0","draft":false,"prerelease":false,"assets":[{"name":"GGGateway-iOS-v2.0.0.ipa","state":"uploaded","size":3}]},
@@ -23,10 +23,46 @@ class ReleaseUpdatesTest {
               {"tag_name":"android-v0.9.9","draft":false,"prerelease":false,"assets":[{"name":"GGGateway-Android-v0.9.9.apk","state":"uploaded","size":3}]}
             ]
         """.trimIndent()
-        val installed = assertNotNull(AppReleaseVersion.parse("0.9.0"))
-        assertEquals("0.10.0", ReleaseUpdates.newestVersion(body, installed).text)
+        val source = assertNotNull(ReleaseUpdates.create("example/GGGateway", "0.9.0"))
+        assertEquals("0.10.0", source.latestVersion { body })
         assertNull(ReleaseUpdates.create("example/GGGateway", "0.9.0-dev"))
         assertEquals("https://github.com/example/GGGateway", ReleaseUpdates.repositoryUrl("example/GGGateway"))
+    }
+
+    @Test fun checkOtherReleasePagesWithoutCachingIncompleteResults() = runBlocking {
+        val store = InMemoryUpdateStore()
+        val source = assertNotNull(ReleaseUpdates.create("example/GGGateway", "0.9.0"))
+        val unrelated = """{"tag_name":"ios-v9.0.0","draft":false,"prerelease":false,"assets":[]}"""
+        val page = List(30) { unrelated }.joinToString(prefix = "[", postfix = "]")
+        val target = """{"tag_name":"android-v1.0.0","draft":false,"prerelease":false,
+          "assets":[{"name":"GGGateway-Android-v1.0.0.apk","state":"uploaded","size":1}]}"""
+        val pages = mutableListOf<Int>()
+        val latest = source.latestVersion { number ->
+            pages += number
+            if (number == 1) page else "[$target]"
+        }
+        assertEquals("1.0.0", latest)
+        assertEquals(listOf(1, 2), pages)
+        assertEquals("0.9.0", source.latestVersion { "[]" })
+        var clock = 100_000_000L
+        var checks = 0
+        var attempted = 0
+        val coordinator = ReleaseUpdateCoordinator(source, store = store, nowMillis = { clock }) {
+            checks++
+            it.latestVersion { index ->
+                attempted = index
+                if (checks == 1) page else "[$target]"
+            }
+        }
+        coordinator.check()
+        assertEquals(10, attempted)
+        assertNull(store.getCachedVersion(source.repository))
+        coordinator.check()
+        assertEquals(1, checks)
+        clock += 16 * 60_000
+        coordinator.check()
+        assertEquals(2, checks)
+        assertEquals("1.0.0", store.getCachedVersion(source.repository))
     }
 
     @Test fun sessionIgnoreRepromptsOnNewerVersionOrAppRestart() = runBlocking {

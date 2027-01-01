@@ -1,0 +1,75 @@
+name: Go Release
+run-name: "[Go Release] ${{ github.ref_name }}"
+
+on:
+  push:
+    tags: ["go-v*"]
+
+permissions:
+  contents: read
+
+concurrency: go-release-${{ github.ref }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check release tag and repository layout
+        id: tag
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event.repository.private }}" == "false" ]] && compgen -G '.github/workflows/dev-*.yml' >/dev/null; then
+            echo "::error::Private dev workflows must not be published."
+            exit 1
+          fi
+          version=$(python3 Go/tools/release.py --version --tag "$GITHUB_REF_NAME")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  tests:
+    needs: verify
+    uses: ./.github/workflows/go-tests.yml
+  images:
+    needs: tests
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/go-images.yml
+  release:
+    name: Prepare draft release
+    needs: [verify, tests, images]
+    # Private test tags may prepare private drafts, never public images.
+    if: >-
+      needs.verify.result == 'success' && needs.tests.result == 'success' && !cancelled() &&
+      (needs.images.result == 'success' || (github.event.repository.private && needs.images.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: Go/go.mod
+          cache-dependency-path: Go/go.sum
+      - name: Build Windows and Linux executables and deployment files
+        run: |
+          python3 Go/tools/release.py --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME"
+          cd Go/dist
+          sha256sum --check SHA256SUMS
+      - name: Upload to the draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::This release is already published."
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" Go/dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" Go/dist/* --verify-tag --draft --title "Go v$VERSION" --generate-notes
+          fi

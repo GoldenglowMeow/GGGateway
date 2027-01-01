@@ -9,7 +9,9 @@ struct LogsView: View {
 
     @Binding var selectedSection: LogSection
     @Binding var invocationFilter: InvocationHistoryFilter
-    @State private var showsClear = false
+    @State private var clearTarget: LogClearTarget?
+    @State private var captureGroups: [CaptureDay] = []
+    @State private var loadedCaptureQuery: CaptureQuery?
     @State private var selectedCapture: RawCaptureSummary?
     @State private var selectedLevel: LevelFilter = .all
     @State private var captureFilter: CaptureFilter = .chat
@@ -65,11 +67,11 @@ struct LogsView: View {
         case all = "全部"
         var id: String { rawValue }
 
-        func matches(_ category: RawCaptureCategory) -> Bool {
+        var category: RawCaptureCategory? {
             switch self {
-            case .chat: return category == .chat
-            case .control: return category == .control
-            case .all: return true
+            case .chat: return .chat
+            case .control: return .control
+            case .all: return nil
             }
         }
     }
@@ -108,22 +110,39 @@ struct LogsView: View {
 
     private var filteredEntries: [LogEntry] {
         let query = runtimeQuery
-        let saved = archive?.query == query ? (archive?.page.entries ?? []) : []
+        let cutoff = Date().addingTimeInterval(-logLifetime)
+        let saved = archive?.query == query ? (archive?.page.entries ?? []).filter { $0.timestamp >= cutoff } : []
         guard selectedLaunchID == nil else { return saved }
-        let live = logger.entries
+        let live = logger.entries.filter { $0.timestamp >= cutoff }
         let entries = live.reversed().filter(query.filter.matches)
         guard let firstID = live.first?.id else { return saved }
         return entries + saved.filter { $0.id < firstID }
     }
 
-    private var filteredCaptures: [RawCaptureSummary] {
-        let q = captureSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return rawCaptures.summaries.filter { item in
-            guard captureFilter.matches(item.category) else { return false }
-            if q.isEmpty { return true }
-            return item.model.lowercased().contains(q) ||
-                item.protocolKind.lowercased().contains(q) ||
-                item.clientPath.lowercased().contains(q)
+    private var logLifetime: TimeInterval {
+        TimeInterval(max(1, container.config.runtimeLogRetentionDays)) * 86_400
+    }
+
+    private var archivedExpiration: Date? {
+        guard selectedSection == .runtime, archive?.query == runtimeQuery else { return nil }
+        return archive?.page.entries.lazy.map(\.timestamp).min()?.addingTimeInterval(logLifetime)
+    }
+
+    private var captureQuery: CaptureQuery {
+        CaptureQuery(category: captureFilter.category, search: captureSearchText)
+    }
+
+    private func followCaptures(_ query: CaptureQuery) async {
+        let (snapshots, continuation) = AsyncStream<[RawCaptureSummary]>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let observation = rawCaptures.$summaries.sink { continuation.yield($0) }
+        defer {
+            observation.cancel()
+            continuation.finish()
+        }
+        for await rows in snapshots {
+            guard let groups = try? await query.groups(rows), !Task.isCancelled, captureQuery == query else { return }
+            captureGroups = groups
+            loadedCaptureQuery = query
         }
     }
 
@@ -142,19 +161,35 @@ struct LogsView: View {
     }
 
     var body: some View {
+        let history = selectedSection == .runtime ? previousLaunches : []
         VStack(spacing: 0) {
             SectionPicker(selection: $selectedSection, searchSection: $searchSection, isClosingSearch: $isClosingSearch)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                .padding(.bottom, selectedSection == .calls ? 8 : 10)
 
+            if selectedSection != .runtime {
+                ReplayNotice(replay: container.server.replay).padding(.horizontal, 16)
+            }
             if selectedSection == .calls {
                 InvocationRecordsView(filter: $invocationFilter)
             } else {
-                diagnosticsBody
+                diagnosticsBody(history: history)
             }
         }
         .navigationTitle("记录")
         .toolbarTitleDisplayMode(.inlineLarge)
+        .task(id: archivedExpiration) {
+            guard let deadline = archivedExpiration else { return }
+            do {
+                while Date() < deadline {
+                    try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow) + 0.05))
+                }
+            } catch { return }
+            guard !Task.isCancelled else { return }
+            let cutoff = Date().addingTimeInterval(-logLifetime)
+            archive?.page.entries.removeAll { $0.timestamp < cutoff }
+            if archive?.page.entries.isEmpty == true { logger.archive.pruneExpired() }
+        }
         .task(id: selectedSection == .runtime ? runtimeQuery : nil) {
             guard selectedSection == .runtime else { return }
             let query = runtimeQuery
@@ -204,7 +239,9 @@ struct LogsView: View {
                 }
                 if selectedSection != .calls {
                     Button(role: .destructive) {
-                        showsClear = true
+                        clearTarget = selectedSection == .runtime
+                            ? LogClearTarget(selectedLaunch: selectedLaunchID, currentLaunch: logger.archive.currentLaunch.id)
+                            : .captures
                     } label: {
                         Image(systemName: "trash")
                     }
@@ -213,15 +250,23 @@ struct LogsView: View {
             }
         }
         .confirmationDialog(
-            selectedSection == .runtime ? "清空所选启动批次的日志？" : "清空请求和响应数据？",
-            isPresented: $showsClear, titleVisibility: .visible
-        ) {
-            Button(selectedSection == .runtime ? "清空日志" : "清空请求和响应数据", role: .destructive) {
-                if selectedSection == .runtime {
-                    logger.clear(launchID: selectedLaunchID)
-                    archive = nil
-                } else if selectedSection == .captures {
-                    Task { await rawCaptures.clearAll() }
+            clearTarget == .captures ? "清空请求和响应数据？" : "清空所选启动批次的日志？",
+            isPresented: Binding(get: { clearTarget != nil }, set: { if !$0 { clearTarget = nil } }),
+            titleVisibility: .visible, presenting: clearTarget
+        ) { target in
+            Button(target == .captures ? "清空请求和响应数据" : "清空日志", role: .destructive) {
+                guard target.isAvailable(current: logger.archive.currentLaunch.id, history: logger.history) else {
+                    showCopied("所选启动批次已清理")
+                    return
+                }
+                switch target {
+                case let .logs(id):
+                    logger.clear(launchID: id)
+                    if archive?.query.launchID == id { archive = nil }
+                case .captures:
+                    Task {
+                        if !(await rawCaptures.clearAll()) { showCopied("未能全部清空请求和响应数据，请重试") }
+                    }
                 }
             }
             Button("取消", role: .cancel) {}
@@ -264,31 +309,20 @@ struct LogsView: View {
         defer { isExportingLogs = false }
 
         let query = runtimeQuery
-        var entries = await logger.archive.exportAll(launchID: query.launchID, filter: query.filter)
-        if query.launchID == logger.archive.currentLaunch.id {
-            var seen = Set(entries.map(\.id))
-            for liveEntry in logger.entries where query.filter.matches(liveEntry) {
-                if seen.insert(liveEntry.id).inserted {
-                    entries.append(liveEntry)
-                }
-            }
-            entries.sort { $0.id < $1.id }
-        }
-
-        guard !entries.isEmpty else {
-            showCopied("暂无可导出的日志")
-            return
-        }
-
-        let content = entries.map(\.exportLine).joined(separator: "\n") + "\n"
         let stamp = Self.exportFilenameStamp.format(Date())
-        let filename = "gggateway-logs-\(stamp).txt"
+        let filename = "gggateway-logs-\(stamp)-\(UUID().uuidString.prefix(6)).txt"
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         do {
             cleanupExportedLogFile()
-            try Data(content.utf8).write(to: fileURL, options: .atomic)
+            let count = try await logger.archive.export(
+                to: fileURL, launchID: query.launchID, filter: query.filter, live: logger.entries
+            )
+            guard count > 0 else {
+                showCopied("暂无可导出的日志")
+                return
+            }
             pendingCleanupURL = fileURL
-            exportedLogItem = ExportedLogFile(url: fileURL, count: entries.count)
+            exportedLogItem = ExportedLogFile(url: fileURL, count: count)
         } catch {
             showCopied("导出失败：\(error.localizedDescription)")
         }
@@ -330,26 +364,64 @@ struct LogsView: View {
         }
     }
 
-    private var diagnosticsBody: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 10) {
-                if selectedSection == .runtime {
-                    if !previousLaunches.isEmpty {
-                        Picker("App 启动批次", selection: $selectedLaunchID) {
-                            Text("本次启动").tag(nil as UUID?)
-                            ForEach(previousLaunches) { launch in
-                                Text(launch.startedAt.formatted(date: .abbreviated, time: .standard))
-                                    .tag(Optional(launch.id))
-                            }
-                        }
-                        .pickerStyle(.menu)
+    private struct LaunchPicker: View {
+        let history: [RuntimeLogLaunch]
+        @Binding var selection: UUID?
+
+        var body: some View {
+            let selected = history.first { $0.id == selection }
+            let value = selected.map { GatewayTime.fullDateTime($0.startedAt) } ?? "本次启动"
+            Menu {
+                Picker("启动批次", selection: $selection) {
+                    Text("本次启动").tag(nil as UUID?)
+                    ForEach(history) { launch in
+                        Text(GatewayTime.fullDateTime(launch.startedAt)).tag(Optional(launch.id))
                     }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                HStack(spacing: 8) {
+                    Text(value)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(AppTheme.textPrimary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 14)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(AppTheme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(AppTheme.hairline))
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("App 启动批次")
+            .accessibilityValue(Text(value))
+        }
+    }
+
+    private func diagnosticsBody(history: [RuntimeLogLaunch]) -> some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if selectedSection == .runtime {
                     Picker("级别", selection: $selectedLevel) {
                         ForEach(LevelFilter.allCases) { f in
                             Text(f.rawValue).tag(f)
                         }
                     }
                     .pickerStyle(.segmented)
+                    if !history.isEmpty {
+                        // Four points on each side of the capsule belong to its tap target.
+                        LaunchPicker(history: history, selection: $selectedLaunchID)
+                            .padding(.top, 6)
+                    }
                 } else {
                     Picker("请求类型", selection: $captureFilter) {
                         ForEach(CaptureFilter.allCases) { f in
@@ -360,13 +432,18 @@ struct LogsView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.bottom, history.isEmpty ? 12 : 8)
             .background(AppTheme.background)
 
             if selectedSection == .runtime {
                 runtimeLogsList
             } else {
                 rawCapturesView
+                    .task(id: captureQuery) { await followCaptures(captureQuery) }
+                    .onDisappear {
+                        captureGroups = []
+                        loadedCaptureQuery = nil
+                    }
             }
         }
     }
@@ -380,49 +457,61 @@ struct LogsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(AppTheme.background)
         } else {
-            List {
-                ForEach(entries) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text(entry.formattedTime)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(AppTheme.textMuted)
-                            Text(entry.level.rawValue)
-                                .font(.system(.caption2, design: .monospaced).weight(.bold))
-                                .foregroundStyle(color(for: entry.level))
-                            Text(entry.category)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(AppTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .foregroundStyle(AppTheme.textSecondary)
+            let shape = RoundedRectangle(cornerRadius: AppTheme.cardRadius)
+            let firstID = entries.first?.id
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(entries) { entry in
+                        runtimeLogRow(entry)
+                            .overlay(alignment: .top) {
+                                if entry.id != firstID { Divider() }
+                            }
+                    }
+                    if state?.requestID != nil {
+                        ProgressView().frame(maxWidth: .infinity, minHeight: 44)
+                    } else if state?.page.hasMore == true {
+                        Button {
+                            let query = runtimeQuery
+                            Task { await loadArchivedLogs(for: query, older: true) }
+                        } label: {
+                            Text("加载更早的日志")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
-                        Text(entry.message)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(AppTheme.textPrimary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .listRowBackground(AppTheme.surface)
                 }
-
-                if state?.requestID != nil {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .listRowBackground(AppTheme.surface)
-                } else if state?.page.hasMore == true {
-                    Button("加载更早的日志") {
-                        let query = runtimeQuery
-                        Task { await loadArchivedLogs(for: query, older: true) }
-                    }
-                    .listRowBackground(AppTheme.surface)
-                }
+                .padding(.horizontal, 12)
+                .background(AppTheme.surface, in: shape)
+                .overlay(shape.strokeBorder(AppTheme.hairline))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
             .background(AppTheme.background)
             .refreshable { await loadArchivedLogs(for: runtimeQuery) }
         }
+    }
+
+    private func runtimeLogRow(_ entry: LogEntry) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            FlowWrapLayout(horizontalSpacing: 7, verticalSpacing: 4) {
+                Text(entry.formattedTime)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(AppTheme.textMuted)
+                    .padding(.vertical, 3)
+                    .fixedSize()
+                GatewayTag(title: entry.level.rawValue, color: color(for: entry.level))
+                if !entry.category.isEmpty {
+                    GatewayTag(title: entry.category, color: AppTheme.textSecondary, truncates: true)
+                }
+            }
+            Text(entry.message)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(AppTheme.textPrimary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 9)
     }
 
     private func loadArchivedLogs(for query: RuntimeQuery, older: Bool = false) async {
@@ -479,8 +568,9 @@ struct LogsView: View {
         var hasUnloadedGap = false
         if container.config.retainRuntimeLogs, let first = previous.first, let last = previous.last,
            first.id <= oldBoundary, last.id >= newBoundary - 1 {
+            let cutoff = Date().addingTimeInterval(-logLifetime)
             missing = previous.reversed().filter {
-                $0.id >= oldBoundary && $0.id < newBoundary && query.filter.matches($0)
+                $0.id >= oldBoundary && $0.id < newBoundary && $0.timestamp >= cutoff && query.filter.matches($0)
             }
         } else {
             var before = newBoundary
@@ -519,7 +609,11 @@ struct LogsView: View {
 
     @ViewBuilder
     private var rawCapturesView: some View {
-        if filteredCaptures.isEmpty {
+        let dayGroups = rawCaptures.summaries.isEmpty ? [] : captureGroups
+        if loadedCaptureQuery != captureQuery {
+            ProgressView("正在读取请求与响应")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if dayGroups.isEmpty {
             VStack(spacing: 10) {
                 Spacer()
                 Image(systemName: "tray")
@@ -536,12 +630,11 @@ struct LogsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(AppTheme.background)
         } else {
-            let items = filteredCaptures
-            let dayGroups = GatewayTime.groupByDay(items, date: \.createdAt)
+            let count = dayGroups.reduce(0) { $0 + $1.items.count }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                     HStack {
-                        Text("共 \(items.count.formatted()) 条")
+                        Text("共 \(count.formatted()) 条")
                             .font(.caption)
                             .foregroundStyle(AppTheme.textSecondary)
                         Spacer()
@@ -603,6 +696,7 @@ struct LogsView: View {
                     .fixedSize()
             }
             HStack(spacing: 5) {
+                ReplayBadge(replay: container.server.replay, source: item)
                 GatewayTag(title: item.protocolKind, color: accentColor)
                     .fixedSize()
                 if item.category == .chat {
@@ -634,8 +728,8 @@ struct LogsView: View {
 
     private func color(for level: LogLevel) -> Color {
         switch level {
-        case .debug: return AppTheme.textMuted
-        case .info: return accentColor
+        case .debug: return AppTheme.textSecondary
+        case .info: return AppTheme.success
         case .warn: return AppTheme.warning
         case .error: return AppTheme.danger
         }
@@ -681,23 +775,27 @@ private struct CaptureStatusTagView: View {
 }
 
 struct RawCaptureDetailView: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var invocations: InvocationStore
+    @EnvironmentObject private var rawCaptures: RawTrafficStore
+    private struct DetailTarget: Equatable {
+        let id: String
+        let revision: UInt64
+    }
+
+    @State private var availableInvocationID: String?
     let summary: RawCaptureSummary
     var linksToInvocation = true
 
     @State private var entry: RawCaptureEntry?
+    @State private var contentTask: Task<Void, Never>?
     @State private var selectedTab: DetailTab = .request
     @State private var requestSource: RequestSource = .client
     @State private var upstreamMode: CapturedResponse.Mode = .raw
     @State private var clientMode: CapturedResponse.Mode = .merged
     @State private var selectedUpstreamRound = 1
     @State private var copiedHint: TransientMessage?
-    @State private var exportedCaptureItem: ExportedCaptureFile?
-    @State private var pendingCleanupURL: URL?
-
-    private struct ExportedCaptureFile: Identifiable {
-        let id = UUID()
-        let url: URL
-    }
+    @State private var exportedCaptureItem: CaptureExportFile?
 
     enum DetailTab: String, CaseIterable, Identifiable {
         case request = "请求"
@@ -716,6 +814,7 @@ struct RawCaptureDetailView: View {
         let displayedResponse = entry.flatMap(response(for:))
         let selection = selectedTab == .upstream ? $upstreamMode : $clientMode
         let mode = displayedResponse?.mode(preferred: selection.wrappedValue)
+        let canShare = entry.map { selectedTab == .request ? requestField($0) != nil : mode != nil } ?? false
         let rounds = availableRounds(response: displayedResponse, mode: mode)
         VStack(spacing: 0) {
             VStack(spacing: 10) {
@@ -740,16 +839,20 @@ struct RawCaptureDetailView: View {
                             .lineLimit(1)
                     }
                 }
-                if linksToInvocation, let id = summary.invocationID {
-                    NavigationLink {
-                        InvocationDetailView(id: id, linksToCapture: false)
-                    } label: {
-                        Label("查看对应调用", systemImage: "list.bullet.rectangle")
-                            .font(.footnote.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                HStack(spacing: 12) {
+                    if linksToInvocation, let id = summary.invocationID, id == availableInvocationID {
+                        NavigationLink {
+                            InvocationDetailView(id: id, linksToCapture: false)
+                        } label: {
+                            Label("查看对应调用", systemImage: "list.bullet.rectangle")
+                                .font(.footnote.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
+                    ReplayButton(replay: container.server.replay, source: summary)
                 }
+                ReplayUnavailable(source: summary)
                 Picker("视图", selection: $selectedTab) {
                     ForEach(DetailTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
@@ -813,33 +916,46 @@ struct RawCaptureDetailView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     if let entry {
-                        exportCurrentContentToFile(entry: entry, response: displayedResponse, mode: mode)
+                        prepareContent(entry, response: displayedResponse, mode: mode, export: true)
                     }
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                 }
-                .disabled(entry == nil)
+                .disabled(!canShare || contentTask != nil)
                 .accessibilityLabel("导出当前内容为文件")
 
                 Button {
                     if let entry {
-                        UIPasteboard.general.string = contentText(for: entry, response: displayedResponse, mode: mode)
-                        copiedHint = TransientMessage(text: "已复制当前内容")
+                        prepareContent(entry, response: displayedResponse, mode: mode, export: false)
                     }
                 } label: {
                     Image(systemName: "doc.on.doc")
                 }
-                .disabled(entry == nil)
+                .disabled(!canShare || contentTask != nil)
                 .accessibilityLabel("复制当前内容")
             }
         }
-        .task(id: summary.id) {
-            let loaded = await RawTrafficStore.shared.loadEntry(id: summary.id)
-            if !Task.isCancelled { entry = loaded }
+        .task(id: DetailTarget(id: summary.id, revision: rawCaptures.revision)) {
+            if entry?.id != summary.id {
+                entry = nil
+                let loaded = await rawCaptures.loadPreview(id: summary.id)
+                if !Task.isCancelled { entry = loaded }
+            } else {
+                let available = await rawCaptures.contains(id: summary.id)
+                if !Task.isCancelled && !available {
+                    cancelContentTask()
+                    entry = nil
+                }
+            }
         }
-        .sheet(item: $exportedCaptureItem, onDismiss: {
-            cleanupExportedCaptureFile()
-        }) { item in
+        .task(id: invocations.history.revision) {
+            guard linksToInvocation, let id = summary.invocationID else { return }
+            let available = await invocations.contains(id: id)
+            if !Task.isCancelled { availableInvocationID = available ? id : nil }
+        }
+        .onDisappear { cancelContentTask() }
+        .onChange(of: summary.id) { _, _ in cancelContentTask() }
+        .sheet(item: $exportedCaptureItem) { item in
             ActivityShareSheet(items: [item.url])
                 .ignoresSafeArea()
         }
@@ -856,17 +972,47 @@ struct RawCaptureDetailView: View {
         .dismissMessage($copiedHint)
     }
 
-    private func cleanupExportedCaptureFile() {
-        if let url = pendingCleanupURL {
-            try? FileManager.default.removeItem(at: url)
-            pendingCleanupURL = nil
+    private func cancelContentTask() {
+        contentTask?.cancel()
+        contentTask = nil
+    }
+
+    private func prepareContent(
+        _ entry: RawCaptureEntry, response: CapturedResponse?, mode: CapturedResponse.Mode?, export: Bool
+    ) {
+        // Snapshot the selected tab and round before the asynchronous disk read.
+        guard contentTask == nil else { return }
+        let request = selectedTab == .request ? requestField(entry) : nil
+        let responseText = response.flatMap { value in mode.map { value.text(for: $0, round: selectedUpstreamRound) } }
+        guard request != nil || responseText != nil else { return }
+        contentTask = Task { @MainActor in
+            defer { if !Task.isCancelled { contentTask = nil } }
+            guard !Task.isCancelled else { return }
+            let text: String
+            if let request {
+                let body = await rawCaptures.fullRequest(
+                    id: entry.id, key: request.key, prefix: request.body, heading: request.heading
+                )
+                guard !Task.isCancelled else { return }
+                guard let body else {
+                    copiedHint = TransientMessage(text: "无法读取完整请求，记录可能已被清理")
+                    return
+                }
+                text = body
+            } else {
+                guard let responseText, await rawCaptures.contains(id: entry.id), !Task.isCancelled else { return }
+                text = responseText
+            }
+            if export {
+                await exportCurrentContentToFile(text)
+            } else {
+                UIPasteboard.general.string = text
+                copiedHint = TransientMessage(text: "已复制当前内容")
+            }
         }
     }
 
-    private func exportCurrentContentToFile(
-        entry: RawCaptureEntry, response: CapturedResponse?, mode: CapturedResponse.Mode?
-    ) {
-        let text = contentText(for: entry, response: response, mode: mode, previewRequest: false)
+    private func exportCurrentContentToFile(_ text: String) async {
         guard !text.isEmpty else {
             copiedHint = TransientMessage(text: "暂无可导出的内容")
             return
@@ -877,13 +1023,12 @@ struct RawCaptureDetailView: View {
         let slug = trimmed.isEmpty ? "capture" : String(trimmed)
         let stamp = LogsView.exportFilenameStamp.format(summary.createdAt)
         let filename = "gggateway-capture-\(slug)-\(stamp).txt"
-        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         do {
-            cleanupExportedCaptureFile()
-            try Data(text.utf8).write(to: fileURL, options: .atomic)
-            pendingCleanupURL = fileURL
-            exportedCaptureItem = ExportedCaptureFile(url: fileURL)
+            let file = try await CaptureExportFile.prepare(text, filename: filename)
+            guard !Task.isCancelled else { return }
+            exportedCaptureItem = file
         } catch {
+            guard !Task.isCancelled else { return }
             copiedHint = TransientMessage(text: "导出失败：\(error.localizedDescription)")
         }
     }
@@ -964,26 +1109,16 @@ struct RawCaptureDetailView: View {
         if selectedTab == .upstream { return "未记录上游响应" }
         if selectedTab == .client { return "未记录客户端响应" }
 
-        func requestText(_ body: String) -> String {
-            let previewBytes = 128 * 1024
-            guard previewRequest, body.utf8.count > previewBytes else { return body }
-            return CaptureText.decodePrefix(body.utf8.prefix(previewBytes)) + "\n\n[仅显示预览，可复制已保存的请求]"
+        guard let request = requestField(entry) else { return "未保存上游请求体" }
+        if previewRequest, request.body.utf8.count > CaptureFile.previewBytes {
+            let prefix = CaptureText.decodePrefix(request.body.utf8.prefix(CaptureFile.previewBytes))
+            return request.heading + prefix + "\n\n[仅显示预览，可复制或导出完整请求]"
         }
+        return request.heading + request.body
+    }
 
-        if requestSource == .upstreamWire {
-            let rounds = entry.upstreamRounds ?? []
-            let round = rounds.first(where: { $0.number == selectedUpstreamRound }) ?? rounds.first
-            let body = round?.wireBody ?? entry.upstreamWireBody
-            return body.isEmpty ? "未保存上游请求体" : requestText(body)
-        }
-        var sections = ["\(entry.method) \(entry.clientPath)"]
-        if !entry.clientRequestHeaders.isEmpty {
-            sections.append("--- 请求头 ---\n\(entry.clientRequestHeaders)")
-        }
-        if !entry.clientRequestBody.isEmpty {
-            sections.append("--- 请求体 ---\n\(requestText(entry.clientRequestBody))")
-        }
-        return sections.joined(separator: "\n\n")
+    private func requestField(_ entry: RawCaptureEntry) -> (key: String, heading: String, body: String)? {
+        entry.requestField(upstream: requestSource == .upstreamWire, selectedRound: selectedUpstreamRound)
     }
 }
 

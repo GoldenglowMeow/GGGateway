@@ -1,0 +1,12 @@
+**
+!Go
+!Go/go.mod
+!Go/go.sum
+!Go/cmd/**
+!Go/internal/**
+!Go/web/**
+!shared
+!shared/go.mod
+!shared/assets.go
+!shared/assets/AppIcon.png
+!shared/config/playground-site-key.txt

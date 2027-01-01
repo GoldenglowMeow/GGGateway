@@ -157,6 +157,42 @@ class ParityRegressionTest {
         }
     }
 
+    @Test fun logSearchPagesMatchesBeforeTruncationAndAgreesWithFilteredExport() = runBlocking {
+        withDirectory { dir ->
+            val job = SupervisorJob()
+            val scope = CoroutineScope(Dispatchers.IO + job)
+            val settings = GatewayConfig()
+            val store = RuntimeLogStore(dir, { settings }, scope)
+            try {
+                store.log("Session", "认证诊断 网页登录保存", LogLevel.DEBUG)
+                repeat(620) { store.log("Other", "first $it") }
+                store.log("Session", "认证诊断 GenerateContent 401", LogLevel.WARN)
+                repeat(620) { store.log("Other", "second $it") }
+                store.log("Session", "认证诊断 GenerateContent 200", LogLevel.DEBUG)
+                val filter = RuntimeLogFilter(term = "认证诊断")
+                val warn = filter.copy(minimum = LogLevel.WARN)
+                suspend fun verify(logs: RuntimeLogStore, launch: Long?) {
+                    val expected = listOf(1L, 622L, 1243L)
+                    val exported = mutableListOf<Long>()
+                    assertTrue(logs.visit(launch, filter) { exported += it.id; true })
+                    assertEquals(expected, exported)
+                    val rows = logs.page(launch, filter = filter)
+                    assertEquals(expected.reversed(), rows.map { it.id })
+                    assertEquals(rows.take(2), logs.page(launch, limit = 2, filter = filter))
+                    assertEquals(rows.drop(2), logs.page(launch, before = 622L, filter = filter))
+                    assertEquals(listOf(622L), logs.page(launch, filter = warn).map { it.id })
+                    assertEquals(rows, logs.page(launch, filter = RuntimeLogFilter(term = "session")))
+                }
+                verify(store, null)
+                val reopened = RuntimeLogStore(dir, { settings }, scope)
+                verify(reopened, store.launchId)
+                assertTrue(reopened.page(null, filter = filter).isEmpty())
+            } finally {
+                job.cancelAndJoin()
+            }
+        }
+    }
+
     @Test fun visitingArchivedLogsSkipsTornAndRepeatedLines() = runBlocking {
         withDirectory { dir ->
             val job = SupervisorJob()
@@ -222,6 +258,27 @@ class ParityRegressionTest {
         """) as JsonObject
         val output = RequestConversion.gemini(ApiProtocol.OPENAI, request, ModelSpec(model.name, model), ThoughtSignatures())
         assertEquals(8192, WireEncoder.encode(output, model.name)[WireEncoder.CONFIG][WireEncoder.MAX_TOKENS].integer)
+    }
+
+    @Test fun longToolSignatureReplacesPreviousValueEvenAboveSoftBudget() = runBlocking {
+        val model = CatalogModel("gemini-4-neon")
+        val cache = ThoughtSignatures(byteLimit = 10)
+        cache.put(model.name, "same", "old")
+        val signature = "s".repeat(262_144) + "tail"
+        val conversion = ResponseConversion(ApiProtocol.OPENAI, ModelSpec(model.name, model), true, false, false, false, cache)
+        val call = objectOf("name" to value("lookup"), "id" to value("same"), "args" to objectOf())
+        conversion.accept(GenerationChunk(parts = listOf(objectOf("functionCall" to call, "thoughtSignature" to value(signature))))) {}
+        conversion.finish {}
+        assertEquals("old", cache.get(model.name, "same"))
+        conversion.commitSignatures()
+        assertTrue(cache.get(model.name, "same") == signature)
+        cache.put(model.name, "same", "aaaa")
+        cache.put(model.name, "b", "bbbbb")
+        assertEquals("aaaa", cache.get(model.name, "same"))
+        cache.put(model.name, "c", "ccc")
+        assertNull(cache.get(model.name, "b"))
+        assertEquals("aaaa", cache.get(model.name, "same"))
+        assertEquals("ccc", cache.get(model.name, "c"))
     }
 
     @Test fun openAiToolCallWithoutExplicitFinishPreservesItsSignature() = runBlocking {

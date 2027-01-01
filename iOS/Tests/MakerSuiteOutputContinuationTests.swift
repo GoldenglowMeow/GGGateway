@@ -10,7 +10,8 @@ final class MakerSuiteOutputContinuationTests: XCTestCase {
         let first = plan.encodeRound(in: base)
         XCTAssertEqual(first[3][3], .int(32_768))
         XCTAssertEqual(first[3][45], .int(1))
-        XCTAssertEqual(first[10], .null)
+        XCTAssertEqual(first.count, base.count)
+        XCTAssertNil(JSONValue.array(first)[10])
         XCTAssertNil(JSONValue.array(first)[16])
 
         try plan.advance(with: "YWJj", usage: nil)
@@ -57,7 +58,43 @@ final class MakerSuiteOutputContinuationTests: XCTestCase {
         XCTAssertEqual(merged["usageMetadata"]?["totalTokenCount"], .int(158))
     }
 
-    func testMaxTokensCanUseItsOwnOrALaterCheckpointBelowTheLimit() throws {
+    func testStandaloneResponseIDStaysProvisionalUntilTheFirstPublishedChunk() throws {
+        let plan = MakerSuiteOutputContinuation(totalLimit: 65_536, defaultLimit: 32_768, wire: [])
+        for continuation in [nil, plan] {
+            for content in [true, false] {
+                var round = MakerSuiteOutputContinuation.Round(continuation)
+                let frames = try decode([frame(responseID: "turn")] + (content ? [frame(text: "x")] : []) + [frame(finish: 1)])
+                let chunks = try frames.compactMap { try round.process($0) }
+                XCTAssertEqual(chunks.count, content ? 3 : 2)
+                XCTAssertEqual(chunks.first?.commitsOutput, false)
+                let first = try XCTUnwrap(chunks.dropFirst().first)
+                XCTAssertEqual(first.commitsOutput, content)
+                XCTAssertEqual(first.responseID, "turn")
+                XCTAssertEqual(MakerSuiteWireDecoder.mergeChunks(Array(chunks.dropFirst()))["responseId"], .string("turn"))
+            }
+        }
+    }
+
+    func testBlockedRoundSuppressesLaterNormalFinishButKeepsSparseUsage() throws {
+        var round = MakerSuiteOutputContinuation.Round(nil)
+        let frames: [GeminiDecodedChunk] = [
+            .init(finishReason: "SAFETY", usageMetadata: .init(promptTokenCount: 100), hasCandidate: true),
+            .init(finishReason: "STOP", promptFeedback: .init(blockReason: "BLOCK_REASON_UNSPECIFIED", blockReasonMessage: ""),
+                  usageMetadata: .init(candidatesTokenCount: 5), hasCandidate: true)
+        ]
+        let chunks = try frames.compactMap { try round.process($0) }
+        XCTAssertEqual(chunks.compactMap(\.finishReason), ["SAFETY"])
+        XCTAssertTrue(chunks.compactMap(\.promptFeedback).isEmpty)
+        XCTAssertEqual(chunks.last?.usageMetadata?.totalTokenCount, 105)
+        XCTAssertEqual(MakerSuiteWireDecoder.mergeChunks(frames)["usageMetadata"]?["totalTokenCount"], .int(105))
+        var usage = GeminiUsageMetadata(promptTokenCount: 100, totalTokenCount: 150)
+        usage.mergeCumulative(.init(candidatesTokenCount: 5))
+        XCTAssertEqual(usage.totalTokenCount, 150)
+        usage.addContinuation(.init(promptTokenCount: 120, candidatesTokenCount: 1, thoughtsTokenCount: 3, toolUsePromptTokenCount: 2))
+        XCTAssertEqual(usage.totalTokenCount, 156)
+    }
+
+    func testMaxTokensRequiresSameFrameCheckpointBelowTheLimit() throws {
         let base = try request(maxOutputTokens: 40_000)
         var plan = try XCTUnwrap(MakerSuiteOutputContinuation(totalLimit: 1_048_576, defaultLimit: 32_768, wire: base))
         var earlierToken = MakerSuiteOutputContinuation.Round(plan)
@@ -70,8 +107,8 @@ final class MakerSuiteOutputContinuationTests: XCTestCase {
         for chunk in try decode([frame(finish: 2), frame(token: "YWJj")]) {
             XCTAssertNil(try lateToken.process(chunk))
         }
-        XCTAssertEqual(try lateToken.nextToken(), "YWJj")
-        XCTAssertNil(lateToken.finalChunk())
+        XCTAssertNil(try lateToken.nextToken())
+        XCTAssertEqual(lateToken.finalChunk()?.finishReason, "MAX_TOKENS")
 
         var first = MakerSuiteOutputContinuation.Round(plan)
         let capped = GeminiDecodedChunk(finishReason: "MAX_TOKENS", hasCandidate: true, continuationToken: "YWJj")
@@ -129,7 +166,7 @@ final class MakerSuiteOutputContinuationTests: XCTestCase {
         var plan = try XCTUnwrap(MakerSuiteOutputContinuation(totalLimit: 1_048_576, defaultLimit: 90_000, wire: []))
         let coded = JSONValue.array(plan.encodeRound(in: []))
         XCTAssertEqual(coded[3]?[3], .int(32_768))
-        XCTAssertEqual(coded[10], .null)
+        XCTAssertNil(coded[10])
         for round in 1..<64 {
             try plan.advance(with: "token-\(round)", usage: nil)
         }

@@ -1,5 +1,5 @@
 struct ClientConnection {
-    static let protocols: [APIProtocolKind] = [.openAI, .gemini]
+    static let protocols: [APIProtocolKind] = [.openAI, .gemini, .responses, .interactions]
     let port: UInt16
     let key: String
     init(port: UInt16, key: String) {
@@ -9,7 +9,9 @@ struct ClientConnection {
 
     var baseURL: String { "http://127.0.0.1:\(port)" }
 
-    var maskedKey: String {
+    var maskedKey: String { Self.masked(key) }
+
+    static func masked(_ key: String) -> String {
         guard !key.isEmpty else { return "未设置" }
         let prefix = key.hasPrefix("gemini-") ? "gemini-" : ""
         guard key.count - prefix.count > 12 else { return prefix + "••••••••" }

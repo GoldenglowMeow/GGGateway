@@ -40,4 +40,4 @@ jobs:
           "$SDKMANAGER" "platforms;android-36" "build-tools;35.0.0"
 
       - name: Run unit tests and debug lint
-        run: ./gradlew --no-daemon :gateway:test :app:lintDebug
+        run: ./gradlew --no-daemon :gateway:test :app:testDebugUnitTest :app:lintDebug

@@ -1,0 +1,16 @@
+# Use together with compose.yaml for a checkout of the source tree.
+services:
+  gggateway:
+    image: ${COMPOSE_PROJECT_NAME:-gggateway}-gateway:local
+    pull_policy: build
+    build:
+      context: ..
+      dockerfile: Go/Dockerfile
+      target: gateway
+  renderer:
+    image: ${COMPOSE_PROJECT_NAME:-gggateway}-renderer:local
+    pull_policy: build
+    build:
+      context: ..
+      dockerfile: Go/Dockerfile
+      target: renderer

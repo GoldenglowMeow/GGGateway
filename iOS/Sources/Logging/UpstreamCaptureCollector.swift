@@ -38,6 +38,22 @@ final class UpstreamCaptureCollector: @unchecked Sendable {
         wireBody = text
     }
 
+    // The store omits the duplicate wireBody when saving multiple rounds.
+    var retainedWireBytes: Int {
+        lock.withLock { firstRoundsRequestBytes + wireBody.utf8.count }
+    }
+
+    // When the active round is saved its raw response is guaranteed to be
+    // present. Allow for one incomplete UTF-8 scalar at the preview boundary.
+    var retainedResponseBytes: Int {
+        lock.withLock {
+            // In a continuation, the latest response is also retained in
+            // upstreamRounds. Only the duplicate wireBody is omitted.
+            let copies = roundNumber > 1 ? 2 : 1
+            return firstRoundsResponseBytes + copies * max(0, upstreamData.count - 3)
+        }
+    }
+
     func beginAttempt() {
         lock.lock()
         defer { lock.unlock() }

@@ -7,12 +7,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -32,23 +34,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Email
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.KeyboardArrowUp
-import androidx.compose.material.icons.outlined.Menu
-import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -59,17 +47,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -77,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,14 +72,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -104,7 +89,6 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gggateway.gateway.Account
 import com.gggateway.gateway.DiagnosticRedaction
-import com.gggateway.gateway.Cooldown
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.GatewayPreferences
 import com.gggateway.gateway.InvocationCounts
@@ -120,18 +104,17 @@ import kotlin.math.abs
 @Composable
 internal fun AccountToolbar(nav: BridgeNavigation, count: Int) {
     if (nav.accountSegment == AccountSegment.MODELS && !nav.sorting) {
-        TextButton(onClick = { nav.open(Page.QuotaSettings) }) { Text("配额上限") }
+        GatewayAction(onClick = { nav.open(Page.QuotaSettings) }) { Text("配额上限") }
     } else if (nav.sorting) {
-        TextButton(onClick = { nav.sorting = false }) { Text("完成") }
+        GatewayAction(onClick = { nav.sorting = false }) { Text("完成") }
     } else {
-        if (count > 1) TextButton(onClick = { nav.sorting = true }) { Text("排序") }
         if (count > 0) IconButton(onClick = { nav.showEmail = !nav.showEmail }) {
             Icon(if (nav.showEmail) BridgeIcons.Visible else BridgeIcons.Hidden,
                 if (nav.showEmail) "隐藏所有邮箱" else "显示所有邮箱",
                 tint = MaterialTheme.colorScheme.primary)
         }
         IconButton(onClick = { nav.open(Page.Add) }) {
-            Icon(Icons.Outlined.Add, "添加账号", tint = MaterialTheme.colorScheme.primary)
+            Icon(BridgeIcons.Plus, "添加账号", tint = MaterialTheme.colorScheme.primary)
         }
     }
 }
@@ -146,46 +129,41 @@ internal fun AccountsScreen(
     runtime: BridgeRuntime, nav: BridgeNavigation, phase: GatewayPhase, preferences: GatewayPreferences,
     unsupportedAccountIds: Set<String>, catalogAccounts: List<Account>,
 ) {
-    val scope = rememberCoroutineScope()
     val accounts = preferences.accounts
-    val quota = quotaTime()
-    val today = history(runtime, QuotaDay.start(quota).toEpochMilli())
-    val byAccount = remember(today) { today.groupBy { it.accountId }.mapValues { InvocationCounts.calculate(it.value) } }
-    val pageStates by runtime.signers.pageStatuses.collectAsStateWithLifecycle()
-    val refreshing by runtime.refreshing.collectAsStateWithLifecycle()
-    val webView by runtime.signers.webViewSupport.collectAsStateWithLifecycle()
-    val running = phase == GatewayPhase.RUNNING
-    val signerStatuses = if (running) pageStates else emptyMap()
+    val showAccountStatus = phase == GatewayPhase.RUNNING && nav.accountSegment == AccountSegment.ACCOUNTS
+    val signerStatuses = if (showAccountStatus) runtime.signers.pageStatuses.collectAsStateWithLifecycle().value else emptyMap()
+    val accountList = rememberLazyListState()
+    val quotaPages = key(nav.quotaRevision) { rememberSaveableStateHolder() }
     if (nav.sorting) {
         AccountOrder(runtime, accounts, unsupportedAccountIds, signerStatuses)
         return
     }
     Column(Modifier.fillMaxSize()) {
-        SingleChoiceSegmentedButtonRow(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 2.dp, bottom = 6.dp),
-        ) {
-            AccountSegment.entries.forEachIndexed { idx, seg ->
-                SegmentedButton(
-                    selected = nav.accountSegment == seg,
-                    onClick = { nav.accountSegment = seg },
-                    shape = SegmentedButtonDefaults.itemShape(idx, AccountSegment.entries.size),
-                ) {
-                    Text(seg.label)
-                }
-            }
-        }
+        GatewaySegments(
+            AccountSegment.entries, nav.accountSegment, { it.label },
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) { nav.accountSegment = it }
         if (nav.accountSegment == AccountSegment.MODELS) {
-            ModelQuotaListContent(
-                runtime = runtime,
-                nav = nav,
-                accounts = accounts,
-                catalogAccounts = catalogAccounts,
-                unsupportedAccountIds = unsupportedAccountIds,
-            )
+            quotaPages.SaveableStateProvider(AccountSegment.MODELS.name) {
+                ModelQuotaListContent(
+                    runtime = runtime,
+                    nav = nav,
+                    accounts = accounts,
+                    catalogAccounts = catalogAccounts,
+                    unsupportedAccountIds = unsupportedAccountIds,
+                )
+            }
             return@Column
         }
+        val scope = rememberCoroutineScope()
+        val running = phase == GatewayPhase.RUNNING
+        val quota = quotaTime()
+        val today = historyRange(runtime, nav, QuotaDay.start(quota).toEpochMilli())
+        val byAccount = remember(today) { today.archive.accountsWith(today.additions) }
+        val refreshing by runtime.refreshing.collectAsStateWithLifecycle()
+        val webView by runtime.signers.webViewSupport.collectAsStateWithLifecycle()
         val deadlines = remember(accounts) { accounts.flatMap { account -> account.cooldowns.values.map { it.until } } }
-        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(state = accountList, contentPadding = tabListPadding(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
                 val now = deadlineClock(deadlines)
                 GatewayCard {
@@ -210,7 +188,7 @@ internal fun AccountsScreen(
                                 color = tone, fontWeight = FontWeight.Bold)
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("查看全池额度", style = MaterialTheme.typography.labelMedium, color = tone, fontWeight = FontWeight.SemiBold)
-                                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(15.dp), tint = tone)
+                                Icon(BridgeIcons.Chevron, null, Modifier.size(15.dp), tint = tone)
                             }
                         }
                     }
@@ -219,21 +197,27 @@ internal fun AccountsScreen(
                     QuotaDayCaption(quota, showsCountdown = true)
                 }
             }
-            item { SectionTitle("调度方式") }
+            item { SectionTitle("调度方式", Modifier.padding(top = 10.dp)) }
             item {
-                GatewayCard {
+                GatewayCard(contentPadding = 12.dp, spacing = 9.dp) {
                     FunctionChoices(
                         RoutingStrategy.entries, preferences.config.routing, title = { it.label }, horizontal = true,
-                        icon = { if (it == RoutingStrategy.STICKY) BridgeIcons.Priority else Icons.Outlined.Refresh },
+                        icon = { if (it == RoutingStrategy.STICKY) BridgeIcons.Priority else BridgeIcons.RoundRobin },
                     ) { strategy ->
                         scope.perform(runtime) { runtime.saveConfig { it.copy(routing = strategy) } }
                     }
-                    Text(if (preferences.config.routing == RoutingStrategy.STICKY) "优先使用顺位最靠前的可用账号，失败或冷却时自动切换。"
+                    Text(if (preferences.config.routing == RoutingStrategy.STICKY) "优先使用顺位靠前的账号，失败或冷却时自动切换。"
                         else "按可用账号的顺位依次轮换。",
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
             }
-            item { SectionTitle("账号") }
+            item {
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    SectionTitle("账号")
+                    if (accounts.size > 1) SectionAction("排序", BridgeIcons.Reorder) { nav.sorting = true }
+                }
+            }
             if (accounts.isEmpty()) item {
                 GatewayCard {
                     Column(
@@ -247,7 +231,7 @@ internal fun AccountsScreen(
                             modifier = Modifier.size(48.dp),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Outlined.Person, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                                Icon(BridgeIcons.AddPerson, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                             }
                         }
                         Text("暂无账号", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -258,7 +242,7 @@ internal fun AccountsScreen(
                             textAlign = TextAlign.Center,
                         )
                         Button(onClick = { nav.open(Page.Add) }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Outlined.Add, null, modifier = Modifier.size(18.dp))
+                            Icon(BridgeIcons.Plus, null, modifier = Modifier.size(18.dp))
                             Text(" 添加账号")
                         }
                     }
@@ -294,11 +278,11 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
     val verification = account.verification
     val signedIn = account.signedIn && !account.loginRequired && !storageUnavailable
     val clearsCooldownOnCard = signedIn && account.verification == null && globalCooldown != null
-    GatewayCard {
+    GatewayCard(Modifier.padding(top = if (index == 0) 0.dp else 4.dp), contentPadding = 13.dp, spacing = 9.dp) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AccountIdentity(account, index + 1, status, Modifier.weight(1f))
-            Switch(checked = account.enabled, onCheckedChange = { value ->
-                scope.perform(runtime) { runtime.state.updateAccount(account.id) { it.copy(enabled = value) } }
+            GatewaySwitch(checked = account.enabled, label = "启用${account.label}", onCheckedChange = { value ->
+                scope.perform(runtime) { runtime.gateway.upstream.setAccountEnabled(account.id, value) }
             })
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -325,8 +309,8 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
             val address = account.email.trim()
             Surface(shape = RoundedCornerShape(8.dp), color = colors.surfaceContainerLowest, contentColor = colors.onSurfaceVariant) {
                 Row(Modifier.fillMaxWidth().combinedClickable(enabled = address.isNotEmpty(), onClick = { nav.showEmail = !nav.showEmail },
-                    onLongClick = { emailMenu = true }, onLongClickLabel = "复制邮箱").padding(9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Outlined.Email, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    onLongClick = { emailMenu = true }, onLongClickLabel = "复制邮箱").padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(BridgeIcons.Mail, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (address.isEmpty()) {
                         Text(if (account.signedIn) "邮箱待同步" else "尚未登录 Google 账号", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                     } else {
@@ -342,19 +326,27 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
                     }
                 }
             }
-            DropdownMenu(expanded = emailMenu, onDismissRequest = { emailMenu = false }) {
-                DropdownMenuItem(text = { Text("复制邮箱") }, onClick = {
+            GatewayMenu(expanded = emailMenu, onDismissRequest = { emailMenu = false }) {
+                DropdownMenuItem(leadingIcon = { Icon(BridgeIcons.Copy, null, Modifier.size(18.dp)) }, text = { Text("复制邮箱") }, onClick = {
                     emailMenu = false; copyText(context, "Google 邮箱", address, sensitive = true); toast("已复制邮箱")
                 })
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        val stackLinks = LocalDensity.current.fontScale >= 1.3f
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+            maxItemsInEachRow = if (stackLinks) 1 else 2,
+        ) {
+            val linkShape = RoundedCornerShape(9.dp)
             Surface(
-                modifier = Modifier.weight(1f).heightIn(min = 34.dp),
-                shape = RoundedCornerShape(9.dp),
+                modifier = Modifier.weight(1f).clip(linkShape).clickable(role = Role.Button) { nav.calls(account.id) }
+                    .heightIn(min = 36.dp),
+                shape = linkShape,
                 color = colors.surfaceContainerLowest,
                 contentColor = colors.onSurface,
-                onClick = { nav.calls(account.id) },
             ) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = 7.dp),
@@ -362,26 +354,28 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
-                    Text("本周期调用", style = style, color = colors.onSurfaceVariant)
-                    Spacer(Modifier.weight(1f))
-                    Text("${number(calls?.total ?: 0)} 次", style = style, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
-                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(14.dp), tint = colors.outline)
+                    FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("本周期调用", Modifier.padding(end = 5.dp), style = style, color = colors.onSurfaceVariant)
+                        Text("${number(calls?.total ?: 0)} 次", style = style, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                    }
+                    Icon(BridgeIcons.Chevron, null, Modifier.size(14.dp), tint = colors.outline)
                 }
             }
             Surface(
-                modifier = Modifier.heightIn(min = 34.dp),
-                shape = RoundedCornerShape(9.dp),
+                modifier = (if (stackLinks) Modifier.fillMaxWidth() else Modifier)
+                    .clip(linkShape).clickable(role = Role.Button) { nav.openQuotas(account.id) }
+                    .heightIn(min = 36.dp),
+                shape = linkShape,
                 color = colors.primaryContainer,
                 contentColor = colors.primary,
-                onClick = { nav.openQuotas(account.id) },
             ) {
                 Row(
                     Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("模型额度", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(14.dp))
+                    Icon(BridgeIcons.Chevron, null, Modifier.size(14.dp))
                 }
             }
         }
@@ -406,17 +400,17 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
                             nav.open(Page.Web(account.id))
                         }
                     }
-                    AccountActionButton("已验证，恢复使用", Icons.Outlined.CheckCircle) {
+                    AccountActionButton("已验证，恢复使用", BridgeIcons.ShieldCheck) {
                         scope.perform(runtime) { runtime.state.updateAccount(account.id, account.revision) { it.copy(verification = null) } }
                     }
                 }
                 else -> {
-                    AccountActionButton(if (refreshing) "刷新中" else "刷新", Icons.Outlined.Refresh,
+                    AccountActionButton(if (refreshing) "刷新中" else "刷新", BridgeIcons.Refresh,
                         enabled = running && !regionPaused && !refreshing) {
                         scope.perform(runtime) { runtime.refresh(account) }
                     }
                     if (clearsCooldownOnCard) {
-                        AccountActionButton("清除冷却", Icons.Outlined.Delete, tone = colors.error) {
+                        AccountActionButton("清除冷却", BridgeIcons.ClearCooldown, tone = colors.error) {
                             scope.perform(runtime) { clearCooldowns(runtime, account) }
                         }
                     } else if (canDisplay) {
@@ -453,13 +447,17 @@ private fun RowScope.AccountActionButton(
         onClick = perform,
         enabled = enabled,
         modifier = Modifier.weight(1f),
-        shape = RoundedCornerShape(9.dp),
-        colors = ButtonDefaults.filledTonalButtonColors(containerColor = tone.copy(alpha = 0.11f), contentColor = tone),
+        shape = RoundedCornerShape(10.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = tone.copy(alpha = 0.11f), contentColor = tone,
+            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            disabledContentColor = MaterialTheme.colorScheme.outline,
+        ),
         contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp),
     ) {
         Icon(icon, null, Modifier.size(15.dp))
         Text(label, Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
     }
 }
 
@@ -487,13 +485,13 @@ internal fun AccountActionsMenu(runtime: BridgeRuntime, nav: BridgeNavigation, a
         if (trigger != null) trigger(open)
         else FilledTonalIconButton(
             onClick = open,
-            modifier = Modifier.size(width = 42.dp, height = 38.dp),
+            modifier = Modifier.size(width = 42.dp, height = 40.dp),
             shape = RoundedCornerShape(9.dp),
             colors = IconButtonDefaults.filledTonalIconButtonColors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             ),
-        ) { Icon(Icons.Outlined.MoreVert, "账号操作", Modifier.size(19.dp)) }
+        ) { Icon(BridgeIcons.More, "账号操作", Modifier.size(21.dp)) }
         if (menu) {
             val now = System.currentTimeMillis()
             val regionPaused = runtime.state.snapshot.regionPause != null
@@ -503,7 +501,7 @@ internal fun AccountActionsMenu(runtime: BridgeRuntime, nav: BridgeNavigation, a
             val showWeb = includePrimaryActions || !signedIn || globalCooldown != null && account.verification == null
             val clearsCooldownOnCard = signedIn && account.verification == null && globalCooldown != null
             fun closeThen(perform: () -> Unit) { menu = false; perform() }
-            DropdownMenu(expanded = true, onDismissRequest = { menu = false }) {
+            GatewayMenu(expanded = true, onDismissRequest = { menu = false }) {
                 if (includePrimaryActions) {
                     DropdownMenuItem(text = { Text("查看本周期调用") }, onClick = { closeThen { nav.calls(account.id) } })
                     DropdownMenuItem(text = { Text("查看模型额度") }, onClick = { closeThen { nav.openQuotas(account.id) } })
@@ -525,7 +523,7 @@ internal fun AccountActionsMenu(runtime: BridgeRuntime, nav: BridgeNavigation, a
                 }
                 if (includePrimaryActions) {
                     DropdownMenuItem(text = { Text(if (account.enabled) "停用账号" else "启用账号") }, onClick = {
-                        closeThen { scope.perform(runtime) { runtime.state.updateAccount(account.id) { it.copy(enabled = !it.enabled) } } }
+                        closeThen { scope.perform(runtime) { runtime.gateway.upstream.setAccountEnabled(account.id, !account.enabled) } }
                     })
                 }
                 if ((globalCooldown != null || modelCooldowns) && (includePrimaryActions || !clearsCooldownOnCard)) {
@@ -536,6 +534,7 @@ internal fun AccountActionsMenu(runtime: BridgeRuntime, nav: BridgeNavigation, a
                         closeThen { scope.perform(runtime) { runtime.state.updateAccount(account.id, account.revision) { it.copy(verification = null) } } }
                     })
                 }
+                HorizontalDivider(Modifier.padding(horizontal = 12.dp), thickness = 0.5.dp)
                 DropdownMenuItem(text = { Text("删除账号", color = MaterialTheme.colorScheme.error) }, onClick = { closeThen { action = AccountAction.DELETE } })
             }
         }
@@ -545,35 +544,41 @@ internal fun AccountActionsMenu(runtime: BridgeRuntime, nav: BridgeNavigation, a
         var cookiePasteWarning by rememberSaveable(account.id, selected) { mutableStateOf(false) }
         val cleanLabel = DiagnosticRedaction.sanitizeAccountLabel(label)
         val labelLooksLikeCookie = cookiePasteWarning || DiagnosticRedaction.looksLikeCookie(label)
-        AlertDialog(onDismissRequest = { action = null }, title = { Text(selected.label) }, text = {
+        GatewayDialog(onDismissRequest = { action = null }, title = { Text(selected.label) }, text = {
             when (selected) {
-                AccountAction.RENAME -> OutlinedTextField(
-                    value = label,
-                    onValueChange = { next ->
-                        if (DiagnosticRedaction.looksLikeCookie(next)) {
-                            cookiePasteWarning = true
-                        } else {
-                            cookiePasteWarning = false
-                            label = next.replace(Regex("[\r\n]+"), " ").take(80)
-                        }
-                    },
-                    label = { Text("账号名称") },
-                    isError = labelLooksLikeCookie,
-                    supportingText = if (labelLooksLikeCookie) ({ Text("这里填写账号名称，请不要粘贴 Cookie。") }) else null,
-                    singleLine = true,
-                )
+                AccountAction.RENAME -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GatewayEditor(
+                        value = label,
+                        onValueChange = { next ->
+                            if (DiagnosticRedaction.looksLikeCookie(next)) {
+                                cookiePasteWarning = true
+                            } else {
+                                cookiePasteWarning = false
+                                label = next.replace(Regex("[\r\n]+"), " ").take(80)
+                            }
+                        },
+                        title = "账号名称",
+                        isError = labelLooksLikeCookie,
+                    )
+                    if (labelLooksLikeCookie) Text("这里填写账号名称，请不要粘贴 Cookie。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
                 AccountAction.DELETE -> Text("删除「${account.label}」并清除其本地登录状态和网页数据？")
             }
         }, dismissButton = { TextButton(onClick = { action = null }) { Text("取消") } }, confirmButton = {
-            TextButton(enabled = selected != AccountAction.RENAME || (cleanLabel.isNotEmpty() && !DiagnosticRedaction.looksLikeCookie(label)), onClick = {
-                action = null
-                runtime.scope.perform(runtime) {
-                    when (selected) {
-                        AccountAction.RENAME -> runtime.state.updateAccount(account.id) { it.copy(label = cleanLabel) }
-                        AccountAction.DELETE -> runtime.signers.delete(account)
+            GatewayAction(
+                enabled = selected != AccountAction.RENAME || (cleanLabel.isNotEmpty() && !DiagnosticRedaction.looksLikeCookie(label)),
+                tone = if (selected == AccountAction.DELETE) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                onClick = {
+                    action = null
+                    runtime.scope.perform(runtime) {
+                        when (selected) {
+                            AccountAction.RENAME -> runtime.state.updateAccount(account.id) { it.copy(label = cleanLabel) }
+                            AccountAction.DELETE -> runtime.signers.delete(account)
+                        }
                     }
-                }
-            }) { Text(if (selected == AccountAction.RENAME) "保存" else selected.label) }
+                },
+            ) { Text(if (selected == AccountAction.RENAME) "保存" else selected.label) }
         })
     }
 }
@@ -598,12 +603,11 @@ private fun AccountOrder(
     val now = deadlineClock(deadlines)
     var dragged by remember { mutableStateOf<String?>(null) }
     var offset by remember { mutableFloatStateOf(0f) }
-    LazyColumn(state = list, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        item { SectionTitle("调度顺位") }
+    LazyColumn(state = list, contentPadding = tabListPadding(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        item { SectionTitle("调度顺位", Modifier.padding(bottom = 2.dp)) }
         itemsIndexed(accounts, key = { _, account -> account.id }) { index, account ->
             val dragging = dragged == account.id
             val status = accountDisplayStatus(account, now, account.id in unsupportedAccountIds, pageStatuses[account.id])
-            val tone = status.tone()
             val position = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
                 .then(if (dragging) Modifier.zIndex(1f).graphicsLayer { translationY = offset } else Modifier)
             GatewayCard(position) {
@@ -623,8 +627,7 @@ private fun AccountOrder(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    AccountIdentity(account, index + 1, status, Modifier.weight(1f))
-                    DotStatusText(status.title, tone)
+                    AccountIdentityWithStatus(account, index + 1, status, Modifier.weight(1f))
                     val currentIndex by rememberUpdatedState(index)
                     val currentIndexes by rememberUpdatedState(accountIndexes)
                     Box(Modifier.size(44.dp).pointerInput(account.id) {
@@ -655,7 +658,7 @@ private fun AccountOrder(
                             if (dragged == account.id) offset += drag
                         }
                     }, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Outlined.Menu, "拖动排序", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(BridgeIcons.Reorder, "拖动排序", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -677,8 +680,10 @@ internal fun AddAccountScreen(runtime: BridgeRuntime, nav: BridgeNavigation, cou
         .takeUnless { it.isEmpty() || DiagnosticRedaction.looksLikeCookie(it) } ?: defaultLabel
     val webView by runtime.signers.webViewSupport.collectAsStateWithLifecycle()
     val loginIssue = runtime.signers.loginIssue(null, webView)
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedTextField(
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)
+        .imePadding(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        SectionTitle("账号信息", Modifier.padding(start = 14.dp))
+        GatewayEditor(
             value = label,
             onValueChange = { next ->
                 if (DiagnosticRedaction.looksLikeCookie(next)) {
@@ -689,25 +694,26 @@ internal fun AddAccountScreen(runtime: BridgeRuntime, nav: BridgeNavigation, cou
                     label = next.replace(Regex("[\r\n]+"), " ").take(80)
                 }
             },
-            label = { Text("账号名称（可选）") },
-            placeholder = { Text(defaultLabel) },
+            title = "账号名称（可选）",
             isError = labelLooksLikeCookie,
-            supportingText = if (labelLooksLikeCookie) ({ Text("检测到粘贴了 Cookie，请点下方「导入 Cookie」粘贴。") }) else null,
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
         )
-        GatewayCard {
-            Button(onClick = { nav.open(Page.Login(null, accountLabel)) }, enabled = loginIssue == null,
-                modifier = Modifier.fillMaxWidth()) {
-                Icon(BridgeIcons.Globe, null, Modifier.size(16.dp))
-                Text("网页登录", Modifier.padding(start = 6.dp))
+        Text(
+            if (labelLooksLikeCookie) "检测到粘贴了 Cookie，请点下方「导入 Cookie」粘贴。" else "留空时使用「$defaultLabel」。",
+            modifier = Modifier.padding(horizontal = 14.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (labelLooksLikeCookie) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        SectionTitle("添加方式", Modifier.padding(start = 14.dp, top = 16.dp))
+        GatewayCard(contentPadding = 0.dp, spacing = 0.dp, shape = MaterialTheme.shapes.extraLarge) {
+            GatewayNavigationRow(BridgeIcons.Globe, "网页登录", enabled = loginIssue == null) {
+                nav.open(Page.Login(null, accountLabel))
             }
-            loginIssue?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            FilledTonalButton(onClick = { nav.open(Page.Import(null, accountLabel)) }, modifier = Modifier.fillMaxWidth()) {
-                Icon(BridgeIcons.Import, null, Modifier.size(16.dp))
-                Text("导入 Cookie", Modifier.padding(start = 6.dp))
+            HorizontalDivider(Modifier.padding(start = 54.dp, end = 14.dp), thickness = 0.5.dp)
+            GatewayNavigationRow(BridgeIcons.Import, "导入 Cookie") {
+                nav.open(Page.Import(null, accountLabel))
             }
         }
+        loginIssue?.let { Text(it, Modifier.padding(horizontal = 14.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
 }
 
@@ -742,13 +748,15 @@ internal fun CookieScreen(runtime: BridgeRuntime, nav: BridgeNavigation, page: P
     }
     Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedTextField(value = nav.cookieDraft, onValueChange = { nav.cookieDraft = it }, enabled = !nav.pageBusy,
+            SectionTitle("Cookie")
+            GatewayEditor(value = nav.cookieDraft, onValueChange = { nav.cookieDraft = it }, enabled = !nav.pageBusy,
                 modifier = Modifier.fillMaxWidth(), minLines = 8, maxLines = 12,
-                label = { Text("Cookie 文本或 JSON") }, textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
+                title = "Cookie 文本或 JSON", keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
             Text("支持浏览器 Cookie JSON（含 Playwright 导出的 cookies 数组）、键值对 JSON、HTTP Cookie 请求头和 Netscape 文件。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(onClick = {
+                GatewayAction(onClick = {
                     val pasted = runCatching {
                         clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
                     }.getOrNull()
@@ -757,17 +765,25 @@ internal fun CookieScreen(runtime: BridgeRuntime, nav: BridgeNavigation, page: P
                         pasted.length > cookieFileLimit -> toast("剪贴板中的 Cookie 内容过大")
                         else -> nav.cookieDraft = pasted
                     }
-                }, enabled = !nav.pageBusy, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                }, enabled = !nav.pageBusy, modifier = Modifier.weight(1f)) {
                     Text("从剪贴板粘贴")
                 }
-                FilledTonalButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !nav.pageBusy,
+                GatewayAction(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !nav.pageBusy,
                     modifier = Modifier.weight(1f)) { Text("从文件读取") }
             }
-            OutlinedTextField(value = authUser, onValueChange = { authUser = it.filter(Char::isDigit).take(6) }, enabled = !nav.pageBusy,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), label = { Text("Google 账号序号（可选）") },
-                placeholder = { Text(initialIndex.toString()) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                supportingText = { Text(if (page.accountId == null) "填写 AI Studio 地址中 /u/ 后的数字，留空使用 0。"
-                    else "填写 AI Studio 地址中 /u/ 后的数字，留空沿用当前序号。") })
+            GatewayCard(contentPadding = 0.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Google 账号序号（可选）", Modifier.weight(1f))
+                    GatewayNumber("Google 账号序号", authUser, { authUser = it.filter(Char::isDigit).take(6) },
+                        Modifier.width(92.dp), placeholder = initialIndex.toString(), enabled = !nav.pageBusy)
+                }
+            }
+            Text(
+                if (page.accountId == null) "填写 AI Studio 地址中 /u/ 后的数字，留空使用 0。"
+                else "填写 AI Studio 地址中 /u/ 后的数字，留空沿用当前序号。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         Button(onClick = {
             val input = nav.cookieDraft
@@ -783,7 +799,8 @@ internal fun CookieScreen(runtime: BridgeRuntime, nav: BridgeNavigation, page: P
                     if (nav.page === page) nav.accountAdded()
                 } finally { if (nav.page === page) nav.pageBusy = false }
             }
-        }, enabled = nav.cookieDraft.isNotBlank() && !nav.pageBusy, modifier = Modifier.fillMaxWidth()) {
+        }, enabled = nav.cookieDraft.isNotBlank() && !nav.pageBusy,
+            shape = RoundedCornerShape(15.dp), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
             Text(when {
                 nav.pageBusy -> "正在导入"
                 page.accountId == null -> "导入并添加"
@@ -831,7 +848,7 @@ internal fun LoginScreen(runtime: BridgeRuntime, nav: BridgeNavigation, page: Pa
                         if (hasLogin) positive() else pendingAccountColor())
                 }
                 IconButton(onClick = { browser.adjustZoom(false) }, enabled = open) { Icon(BridgeIcons.Minus, "缩小网页") }
-                IconButton(onClick = { browser.adjustZoom(true) }, enabled = open) { Icon(Icons.Outlined.Add, "放大网页") }
+                IconButton(onClick = { browser.adjustZoom(true) }, enabled = open) { Icon(BridgeIcons.Plus, "放大网页") }
             }
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -849,7 +866,8 @@ internal fun LoginScreen(runtime: BridgeRuntime, nav: BridgeNavigation, page: Pa
                 catch (failure: Exception) { runtime.report(failure) }
                 finally { if (nav.page == page) nav.pageBusy = false }
             }
-        }, enabled = open && !nav.pageBusy && !busy, modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+        }, enabled = open && !nav.pageBusy && !busy,
+            shape = RoundedCornerShape(15.dp), modifier = Modifier.fillMaxWidth().padding(12.dp).heightIn(min = 50.dp)) {
             Text(if (nav.pageBusy) "正在保存" else if (page.accountId == null) "添加账号" else "完成登录")
         }
     }
@@ -930,11 +948,12 @@ internal fun AccountWebScreen(runtime: BridgeRuntime, nav: BridgeNavigation, rou
                     Box(Modifier.weight(1f)) {
                         WebStatusPill(status, tone)
                     }
-                    TextButton(
+                    GatewayAction(
                         onClick = { runAction(AccountWebAction.REFRESH) },
                         enabled = !opening && working == null && !regionPaused,
                     ) { Text("刷新会话") }
-                    TextButton(onClick = { runAction(AccountWebAction.RELOAD) }, enabled = !opening && working == null) { Text("重载") }
+                    Spacer(Modifier.width(6.dp))
+                    GatewayAction(onClick = { runAction(AccountWebAction.RELOAD) }, enabled = !opening && working == null) { Text("重载") }
                 }
                 if (detailStatus != null && detailStatus != status) {
                     Text(

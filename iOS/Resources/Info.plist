@@ -30,7 +30,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>开启局域网访问后，允许同一局域网内的设备连接到本机 API 网关。</string>
+	<string>开启局域网访问后，允许同一局域网内的设备通过 IP 地址或已开启的局域网域名连接到本机 API 网关。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>使用定位服务进行后台保活需要定位权限。应用不会使用或发送您的位置信息。</string>
 	<key>UIApplicationSceneManifest</key>

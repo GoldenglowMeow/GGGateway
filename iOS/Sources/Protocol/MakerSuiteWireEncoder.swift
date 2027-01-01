@@ -11,6 +11,8 @@ enum MakerSuiteWireEncoder {
         static let system = 5
         static let tools = 6
         static let requestFlag = 10
+        static let previousResponseID = 11
+        static let toolConfig = 13
         static let checkpoint = 16
     }
 
@@ -36,9 +38,10 @@ enum MakerSuiteWireEncoder {
         static let inlineData = 2
         static let legacyFunctionCall = 3
         static let legacyFunctionResponse = 4
-        static let fileData = 5
-        static let executableCode = 8
-        static let codeResult = 9
+        static let driveFile = 5
+        static let fileData = 6
+        static let executableCode = 7
+        static let codeResult = 8
         static let functionCall = 10
         static let functionResponse = 11
         static let thought = 12
@@ -62,7 +65,10 @@ enum MakerSuiteWireEncoder {
         static let maxLength = 13
         static let pattern = 14
         static let example = 15
+        static let oneOf = 16
         static let anyOf = 17
+        static let allOf = 18
+        static let not = 19
         static let maxItems = 20
         static let minItems = 21
         static let propertyOrdering = 22
@@ -83,31 +89,50 @@ enum MakerSuiteWireEncoder {
     ]
     private static let harmCategories = ["HARASSMENT", "HATE_SPEECH", "SEXUALLY_EXPLICIT", "DANGEROUS_CONTENT"]
     private static let harmThresholds = ["BLOCK_LOW_AND_ABOVE", "BLOCK_MEDIUM_AND_ABOVE", "BLOCK_ONLY_HIGH", "BLOCK_NONE", "OFF"]
-    private static let schemaTypes = ["", "STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"]
+    private static let schemaTypes = ["", "STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT"]
 
     /// Encodes a Gemini-shaped request into the positional MakerSuite GenerateContent array,
     /// leaving slot 4 (`RequestSlot.proof`) as `.null` for the signer to fill.
-    static func encodeRequest(_ geminiBody: JSONValue, upstreamModel: String) throws -> [JSONValue] {
+    static func encodeRequest(_ geminiBody: JSONValue, upstreamModel: String, capabilities: Set<Int>? = nil) throws -> [JSONValue] {
         guard case .object(let root) = geminiBody else {
             throw EncodeError.invalidRequest("Gemini request body must be a JSON object")
         }
         let trimmed = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let qualified = (!trimmed.isEmpty && !trimmed.hasPrefix("models/")) ? "models/\(trimmed)" : trimmed
-        let contents = try (root["contents"]?.arrayValue ?? []).compactMap(encodeTurn)
+        let caps = capabilities ?? PlaygroundModelCatalog.fallbackCapabilities(for: trimmed)
+        let contents = try (root["contents"]?.arrayValue ?? []).compactMap { try encodeTurn($0, caps: caps) }
+        guard !contents.isEmpty else { throw EncodeError.invalidRequest("没有有效的对话内容") }
         let safety = (root["safetySettings"]?.arrayValue ?? []).compactMap(encodeSafety)
-        let config = try root["generationConfig"].flatMap(encodeConfig)
-        let system = try root["systemInstruction"].flatMap(encodeTurn)
+        let config = try root["generationConfig"].flatMap { try encodeConfig($0, caps: caps) }
+        let system = try root["systemInstruction"].flatMap { try encodeTurn($0, caps: caps, system: true) }
         let tools = try encodeTools(root["tools"]?.arrayValue ?? [], toolConfig: root["toolConfig"])
 
-        return positionalArray([
+        // Only a caller can identify which conversation the preceding response belongs to.
+        let previous = (root["previousResponseId"] ?? root["previous_response_id"])?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var request = positionalArray([
             (RequestSlot.model, .string(qualified)),
             (RequestSlot.contents, .array(contents)),
             (RequestSlot.safety, safety.isEmpty ? nil : .array(safety)),
             (RequestSlot.config, config),
             (RequestSlot.system, system),
             (RequestSlot.tools, tools.isEmpty ? nil : .array(tools)),
-            (RequestSlot.requestFlag, .int(1))
+            (RequestSlot.previousResponseID, previous.flatMap { $0.isEmpty ? nil : .string($0) }),
+            (RequestSlot.toolConfig, encodeToolConfig(tools, root["toolConfig"]))
         ])
+        while request.count <= RequestSlot.proof { request.append(.null) }
+        return request
+    }
+
+    private static func encodeToolConfig(_ tools: [JSONValue], _ config: JSONValue?) -> JSONValue? {
+        func has(_ slot: Int) -> Bool { tools.contains { $0[slot]?.isNull == false } }
+        let search = has(3)
+        let mixed = (has(1) || has(10)) && (search || has(0) || has(7))
+        let include = config?["includeServerSideToolInvocations"]?.boolValue
+            ?? config?["include_server_side_tool_invocations"]?.boolValue ?? false
+        let zone = config?["retrievalConfig"]?["timeZone"]?.stringValue
+            ?? config?["retrieval_config"]?["time_zone"]?.stringValue ?? TimeZone.current.identifier
+        guard search || mixed || include else { return nil }
+        return positional([(0, search ? positional([(2, .string(zone))]) : nil), (2, mixed || include ? .int(1) : nil)])
     }
 
     /// Computes the SHA-256 content digest bound into WAA request signatures.
@@ -115,14 +140,20 @@ enum MakerSuiteWireEncoder {
         guard wire.count > RequestSlot.contents, let turns = wire[RequestSlot.contents].arrayValue else {
             return sha256Hex("")
         }
-        var fragments: [String] = []
+        var digest = SHA256()
+        var first = true
         for turn in turns {
             guard let parts = turn[0]?.arrayValue else { continue }
             for part in parts {
-                fragments.append(digestFragment(for: part))
+                // Empty parts still contribute a separator. Hash the existing UTF-8
+                // storage directly, without joining the entire multi-modal prompt.
+                if !first { digest.update(data: [UInt8(32)]) }
+                first = false
+                var fragment = digestFragment(for: part)
+                fragment.withUTF8 { digest.update(bufferPointer: UnsafeRawBufferPointer($0)) }
             }
         }
-        return sha256Hex(fragments.joined(separator: " "))
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func digestFragment(for part: JSONValue) -> String {
@@ -132,7 +163,7 @@ enum MakerSuiteWireEncoder {
         if case .array(let inline)? = part[PartSlot.inlineData] {
             return inline.count > 1 ? (inline[1].stringValue ?? "") : ""
         }
-        if case .array(let file)? = part[PartSlot.fileData] {
+        if case .array(let file)? = part[PartSlot.driveFile] {
             return file.first?.stringValue ?? ""
         }
         return ""
@@ -165,14 +196,100 @@ enum MakerSuiteWireEncoder {
 
     // MARK: - Turns & Parts
 
-    private static func encodeTurn(_ raw: JSONValue) throws -> JSONValue? {
+    private static func speaker(_ role: String) -> String {
+        let normalized = role.lowercased()
+        return normalized == "assistant" || normalized == "model" ? "model" : "user"
+    }
+
+    // Ignore turns emptied by signature filtering, using the same role defaults
+    // and part rules as the actual encoder. Encoding still reports any errors.
+    static func startsUserTurn(_ content: JSONValue) -> Bool {
+        let role = (content["role"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard speaker(role) == "user", let parts = content["parts"]?.arrayValue,
+              !parts.contains(where: { $0["functionResponse"]?.objectValue != nil }) else { return false }
+        return parts.contains { (try? encodePart($0)) != nil }
+    }
+
+    private static func encodeTurn(_ raw: JSONValue, caps: Set<Int>, system: Bool = false) throws -> JSONValue? {
         guard case .object(let obj) = raw, let rawParts = obj["parts"]?.arrayValue, !rawParts.isEmpty else {
             return nil
         }
-        let parts = try rawParts.compactMap(encodePart)
+        let parts = try rawParts.compactMap { part -> JSONValue? in
+            guard let encoded = try encodePart(part) else { return nil }
+            let media = part["inlineData"]?.objectValue ?? part["fileData"]?.objectValue
+            let thought = part["thought"]?.boolValue == true
+            guard media != nil || thought, var slots = encoded.arrayValue else { return encoded }
+            func set(_ index: Int, _ value: JSONValue) {
+                while slots.count <= index { slots.append(.null) }
+                slots[index] = value
+            }
+            if thought { set(PartSlot.thought, .int(1)) }
+            if let media {
+                let resolution = part["mediaResolution"]
+                if caps.contains(108), let code = encodeMediaResolution(resolution, perPart: true),
+                   (code.intValue ?? 0) > 0 { set(19, .array([code])) }
+                let video = part["videoMetadata"] ?? media["videoMetadata"] ?? media["video_metadata"]
+                if let range = mediaOffsets(video, video: true) {
+                    set(15, range)
+                } else if caps.contains(110) {
+                    if let doc = part["documentMetadata"]?.objectValue {
+                        let pages = positionalArray([
+                            (0, positive(doc["startPage"] ?? doc["start_page"])),
+                            (1, positive(doc["endPage"] ?? doc["end_page"])),
+                            (2, layers(doc, ["PAGE_IMAGE", "PAGE_TEXT"]))
+                        ])
+                        if !pages.isEmpty { set(44, .array(pages)) }
+                    } else if let sheet = part["spreadsheetMetadata"]?.objectValue {
+                        let cells = (sheet["visibleCells"] ?? sheet["visible_cells"])?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let selection = positionalArray([
+                            (0, cells.flatMap { $0.isEmpty ? nil : .string($0) }),
+                            (1, positive(sheet["sheetIndex"] ?? sheet["sheet_index"])),
+                            (2, layers(sheet, ["DATA", "FORMULAS", "VISUAL"]))
+                        ])
+                        if !selection.isEmpty { set(45, .array(selection)) }
+                    } else if let range = mediaOffsets(part["audioMetadata"], video: false) {
+                        set(46, range)
+                    }
+                }
+            }
+            return .array(slots)
+        }
         guard !parts.isEmpty else { return nil }
         let role = (obj["role"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return .array([.array(parts), .string(role.isEmpty ? "user" : role)])
+        return .array([.array(parts), .string(system && !role.isEmpty ? role : speaker(role))])
+    }
+
+    private static func positive(_ input: JSONValue?) -> JSONValue? {
+        guard let n = input?.int64Value, n > 0 else { return nil }
+        return .int(n)
+    }
+
+    private static func layers(_ metadata: [String: JSONValue], _ names: [String]) -> JSONValue? {
+        let codes = (metadata["contentLayers"] ?? metadata["content_layers"])?.arrayValue?.compactMap { raw -> JSONValue? in
+            guard let name = raw.stringValue, let index = names.firstIndex(of: name.uppercased()) else { return nil }
+            return .int(Int64(index + 1))
+        } ?? []
+        return codes.isEmpty ? nil : .array(codes)
+    }
+
+    private static func mediaOffsets(_ raw: JSONValue?, video: Bool) -> JSONValue? {
+        guard let fields = raw?.objectValue else { return nil }
+        func time(_ input: JSONValue?, start: Bool) -> JSONValue? {
+            let text = input?.stringValue ?? ""
+            let seconds = input?.doubleValue ?? Double(text.hasSuffix("s") ? String(text.dropLast()) : text)
+            guard let seconds, seconds.isFinite, seconds >= 0, seconds < 1e12, start || seconds > 0 else { return nil }
+            if video { return .array([.int(Int64(seconds.rounded()))]) }
+            let nanos = Int64(((seconds - floor(seconds)) * 1e9).rounded())
+            let fraction = nanos % 1_000_000_000
+            return positional([(0, .int(Int64(seconds) + nanos / 1_000_000_000)), (1, fraction > 0 ? .int(fraction) : nil)])
+        }
+        let fps = fields["fps"]?.doubleValue ?? 0
+        let result = positionalArray([
+            (0, time(fields["startOffset"] ?? fields["start_offset"], start: true)),
+            (1, time(fields["endOffset"] ?? fields["end_offset"], start: false)),
+            (2, video && fps > 0 && fps.isFinite ? .double(fps) : nil)
+        ])
+        return result.isEmpty ? nil : .array(result)
     }
 
     private static func encodePart(_ raw: JSONValue) throws -> JSONValue? {
@@ -183,9 +300,18 @@ enum MakerSuiteWireEncoder {
             return positional([(PartSlot.inlineData, encodeBlob(inline)), (PartSlot.thoughtSignature, signature)])
         }
         if let file = fields["fileData"]?.objectValue {
-            let mime = file["mimeType"]?.stringValue ?? file["mime_type"]?.stringValue ?? ""
-            let uri = file["fileUri"]?.stringValue ?? file["file_uri"]?.stringValue ?? ""
+            let mime = "video/*"
+            let uri = (file["fileUri"]?.stringValue ?? file["file_uri"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return positional([(PartSlot.fileData, .array([.string(mime), .string(uri)])), (PartSlot.thoughtSignature, signature)])
+        }
+        let serverCall = fields["toolCall"]?.objectValue ?? fields["tool_call"]?.objectValue
+        if let event = serverCall ?? fields["toolResponse"]?.objectValue ?? fields["tool_response"]?.objectValue {
+            let custom = (event["toolName"] ?? event["tool_name"])?.stringValue
+            let type = (event["toolType"] ?? event["tool_type"])?.stringValue
+            guard let name = custom ?? type?.lowercased(), !name.isEmpty else { return nil }
+            let payload = try encodeStruct(event[serverCall == nil ? "response" : "args"])
+            let inner = positional([(1, .string(name)), (2, payload), (3, event["id"])])
+            return positional([(serverCall == nil ? 26 : 25, inner), (PartSlot.thoughtSignature, signature)])
         }
         if let call = fields["functionCall"]?.objectValue {
             let name = call["name"]?.stringValue ?? ""
@@ -199,10 +325,12 @@ enum MakerSuiteWireEncoder {
             let mediaParts = (response["parts"]?.arrayValue ?? []).compactMap { entry -> JSONValue? in
                 entry["inlineData"]?.objectValue.map { .array([encodeBlob($0)]) }
             }
+            let willContinue = (response["willContinue"] ?? response["will_continue"])?.boolValue
             let encoded = positional([
                 (0, .string(name)),
                 (1, try encodeStruct(response["response"])),
                 (2, id),
+                (3, willContinue.map { .int($0 ? 1 : 0) }),
                 (7, mediaParts.isEmpty ? nil : .array(mediaParts))
             ])
             return positional([(PartSlot.functionResponse, encoded), (PartSlot.thoughtSignature, signature)])
@@ -253,7 +381,7 @@ enum MakerSuiteWireEncoder {
         }
         switch value {
         case .null: return .array([.int(0)])
-        case .int, .double: return positional([(1, value)])
+        case .int, .uint, .double: return positional([(1, value)])
         case .string: return positional([(2, value)])
         case .bool: return positional([(3, value)])
         case .object: return positional([(4, try encodeStruct(value, depth: depth))])
@@ -279,26 +407,29 @@ enum MakerSuiteWireEncoder {
         return positional([(2, .int(Int64(catIndex + 7))), (3, .int(Int64(thrIndex + 1)))])
     }
 
-    private static func encodeConfig(_ raw: JSONValue) throws -> JSONValue? {
+    private static func encodeConfig(_ raw: JSONValue, caps: Set<Int>) throws -> JSONValue? {
         guard case .object(let config) = raw, !config.isEmpty else { return nil }
         let stops = (config["stopSequences"]?.arrayValue ?? []).compactMap { $0.stringValue.flatMap { $0.isEmpty ? nil : JSONValue.string($0) } }
-        let schemaObj = config["responseSchema"]?.objectValue ?? config["responseJsonSchema"]?.objectValue
+        let schemaObj = config["responseMimeType"]?.stringValue == "application/json"
+            ? (config["responseSchema"]?.objectValue ?? config["responseJsonSchema"]?.objectValue) : nil
         let modalities = Set((config["responseModalities"]?.arrayValue ?? []).compactMap {
             $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         })
         let imageOutput: JSONValue? = modalities.contains("IMAGE")
-            ? positional([(0, .int(1)), (1, modalities.contains("TEXT") ? .int(1) : nil)])
+            ? positional([(0, .int(2)), (1, modalities.contains("TEXT") ? .int(1) : nil)])
             : nil
         let encoded = positionalArray([
             (ConfigSlot.stop, stops.isEmpty ? nil : .array(stops)),
             (ConfigSlot.maxTokens, config["maxOutputTokens"].flatMap(numeric)),
             (ConfigSlot.temperature, config["temperature"].flatMap(numeric)),
             (ConfigSlot.topP, config["topP"].flatMap(numeric)),
-            (ConfigSlot.topK, config["topK"].flatMap(numeric)),
+            (ConfigSlot.topK, config["topK"]?.intValue == 0 ? nil : config["topK"].flatMap(numeric)),
             (ConfigSlot.responseMimeType, config["responseMimeType"]?.stringValue.flatMap { $0.isEmpty ? nil : .string($0) }),
             (ConfigSlot.responseSchema, try schemaObj.flatMap { $0.isEmpty ? nil : try encodeSchema($0) }),
             (ConfigSlot.presencePenalty, config["presencePenalty"].flatMap(numeric)),
             (ConfigSlot.frequencyPenalty, config["frequencyPenalty"].flatMap(numeric)),
+            // The web client sets config field 14 for capability 18 on non-audio requests.
+            (13, caps.contains(18) && !modalities.contains("AUDIO") ? .int(1) : nil),
             (ConfigSlot.imageOutput, imageOutput),
             (ConfigSlot.thinking, encodeThinking(config)),
             (ConfigSlot.mediaResolution, encodeMediaResolution(config["mediaResolution"]))
@@ -306,14 +437,17 @@ enum MakerSuiteWireEncoder {
         return encoded.isEmpty ? nil : .array(encoded)
     }
 
-    private static func encodeMediaResolution(_ value: JSONValue?) -> JSONValue? {
-        guard let value else { return nil }
-        if let num = numeric(value) { return num }
+    private static func encodeMediaResolution(_ value: JSONValue?, perPart: Bool = false) -> JSONValue? {
+        guard let value = value?["level"] ?? value else { return nil }
+        if let code = value.protoIntValue {
+            return (0...3).contains(code) || (perPart && code == 4) ? .int(Int64(code)) : nil
+        }
         switch value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
-        case "MEDIA_RESOLUTION_UNSPECIFIED": return .int(0)
-        case "MEDIA_RESOLUTION_LOW": return .int(1)
-        case "MEDIA_RESOLUTION_MEDIUM": return .int(2)
-        case "MEDIA_RESOLUTION_HIGH": return .int(3)
+        case "UNSPECIFIED", "MEDIA_RESOLUTION_UNSPECIFIED": return .int(0)
+        case "LOW", "MEDIA_RESOLUTION_LOW": return .int(1)
+        case "MEDIUM", "MEDIA_RESOLUTION_MEDIUM": return .int(2)
+        case "HIGH", "MEDIA_RESOLUTION_HIGH": return .int(3)
+        case "ULTRA_HIGH", "MEDIA_RESOLUTION_ULTRA_HIGH": return perPart ? .int(4) : nil
         default: return nil
         }
     }
@@ -345,76 +479,88 @@ enum MakerSuiteWireEncoder {
         var encoded: [JSONValue] = []
         var functions: [JSONValue] = []
         let empty = JSONValue.array([])
+        let callConfig = toolConfig?["functionCallingConfig"]?.objectValue ?? toolConfig?["function_calling_config"]?.objectValue
+        let mode = (callConfig?["mode"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let allowedList = callConfig?["allowedFunctionNames"]?.arrayValue ?? callConfig?["allowed_function_names"]?.arrayValue ?? []
+        let allowed = Set(allowedList.compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) })
 
+        var hasSearch = false
         for item in rawTools {
             guard case .object(let entry) = item else { continue }
-            if entry["codeExecution"] != nil { encoded.append(positional([(0, empty)])) }
-            if entry["googleSearch"] != nil { encoded.append(positional([(3, positional([(1, .array([empty]))]))])) }
-            if entry["googleMaps"] != nil { encoded.append(positional([(10, empty)])) }
-            if entry["urlContext"] != nil { encoded.append(positional([(7, empty)])) }
+            if entry["codeExecution"]?.isNull == false { encoded.append(positional([(0, empty)])) }
+            if !hasSearch, entry["googleSearch"]?.isNull == false {
+                encoded.append(positional([(3, positional([(1, .array([empty]))]))]))
+                hasSearch = true
+            }
+            if entry["googleMaps"]?.isNull == false { encoded.append(positional([(10, empty)])) }
+            if entry["urlContext"]?.isNull == false { encoded.append(positional([(7, empty)])) }
+            guard mode != "NONE" else { continue }
             let declarations = entry["functionDeclarations"]?.arrayValue ?? entry["function_declarations"]?.arrayValue ?? []
             for decl in declarations {
                 guard case .object(let fields) = decl,
                       let name = fields["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !name.isEmpty else { continue }
-                let params = fields["parameters"]?.objectValue
-                    ?? fields["parametersJsonSchema"]?.objectValue
-                    ?? fields["parameters_json_schema"]?.objectValue
+                      !name.isEmpty, allowed.isEmpty || allowed.contains(name) else { continue }
+                let params = GeminiToolSchemaCleaner.parameters(fields)?.objectValue
                 functions.append(positional([
                     (0, .string(name)),
                     (1, fields["description"]?.stringValue.flatMap { $0.isEmpty ? nil : .string($0) }),
-                    (2, try params.flatMap { $0.isEmpty ? nil : try encodeSchema($0) })
+                    (2, try params.map { try encodeSchema($0, tool: true, root: true) })
                 ]))
             }
         }
 
-        let callConfig = toolConfig?["functionCallingConfig"]?.objectValue ?? toolConfig?["function_calling_config"]?.objectValue
-        let mode = (callConfig?["mode"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if mode != "NONE", !functions.isEmpty {
-            let allowedList = callConfig?["allowedFunctionNames"]?.arrayValue ?? callConfig?["allowed_function_names"]?.arrayValue ?? []
-            let allowed = Set(allowedList.compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) })
-            let kept = allowed.isEmpty ? functions : functions.filter { ($0[0]?.stringValue).map(allowed.contains) ?? false }
-            if !kept.isEmpty {
-                encoded.append(positional([(1, .array(kept))]))
-            }
-        }
+        if !functions.isEmpty { encoded.append(positional([(1, .array(functions))])) }
         return encoded
     }
 
-    private static func encodeSchema(_ schema: [String: JSONValue]) throws -> JSONValue {
-        let typeCode = resolveSchemaType(schema)
-        let enums = (schema["enum"]?.arrayValue ?? []).map { JSONValue.string($0.stringifiedScalar) }
+    private static func encodeSchema(_ schema: [String: JSONValue], tool: Bool = false, root: Bool = false) throws -> JSONValue {
+        var typeCode = try resolveSchemaType(schema)
+        let enums = (schema["enum"]?.arrayValue ?? []).map { value -> JSONValue in
+            if tool, case .double = value, let whole = value.int64Value { return .string(String(whole)) }
+            return .string(value.stringifiedScalar)
+        }
         let items: JSONValue?
         if let itemSchema = schema["items"]?.objectValue {
-            items = try encodeSchema(itemSchema)
+            items = try encodeSchema(itemSchema, tool: tool)
         } else if typeCode == 5 {
-            items = .array([.int(0)])
+            items = .array([.int(tool ? 1 : 0)])
         } else {
             items = nil
         }
 
-        let order = schema["propertyOrdering"]?.arrayValue ?? schema["property_ordering"]?.arrayValue
+        let requestedOrder = schema["propertyOrdering"]?.arrayValue ?? schema["property_ordering"]?.arrayValue ?? []
+        var order: [JSONValue] = []
         let properties: [JSONValue]
         if let props = schema["properties"]?.objectValue, !props.isEmpty {
             var seen = Set<String>()
             var names: [String] = []
-            for key in (order ?? []).compactMap(\.stringValue) where props[key] != nil && seen.insert(key).inserted {
+            for key in requestedOrder.compactMap(\.stringValue) where props[key]?.objectValue != nil && seen.insert(key).inserted {
                 names.append(key)
+                order.append(.string(key))
             }
             names.append(contentsOf: props.keys.filter { !seen.contains($0) }.sorted())
             properties = try names.compactMap { name -> JSONValue? in
                 guard let propSchema = props[name]?.objectValue else { return nil }
-                return .array([.string(name), try encodeSchema(propSchema)])
+                return .array([.string(name), try encodeSchema(propSchema, tool: tool)])
             }
         } else {
             properties = []
         }
 
         let required = (schema["required"]?.arrayValue ?? []).map { JSONValue.string($0.stringifiedScalar) }
-        let alternatives = try (schema["anyOf"]?.arrayValue ?? []).compactMap { option -> JSONValue? in
-            guard let obj = option.objectValue else { return nil }
-            return try encodeSchema(obj)
+        func branches(_ key: String) throws -> JSONValue? {
+            let encoded = try (schema[key]?.arrayValue ?? []).compactMap { option -> JSONValue? in
+                guard let obj = option.objectValue else { return nil }
+                return try encodeSchema(obj, tool: tool)
+            }
+            if typeCode == 0, let inferred = encoded.first?[0]?.intValue { typeCode = inferred }
+            return encoded.isEmpty ? nil : .array(encoded)
         }
+        let one = try branches("oneOf")
+        let any = try branches("anyOf")
+        let all = try branches("allOf")
+        if tool && typeCode == 0 { typeCode = root ? 6 : 1 }
+        let negated = try schema["not"]?.objectValue.map { try encodeSchema($0, tool: tool) }
         let example = try schema["example"].flatMap { $0.isNull ? nil : try encodeScalar($0) }
 
         return positional([
@@ -434,21 +580,23 @@ enum MakerSuiteWireEncoder {
             (SchemaSlot.maxLength, schema["maxLength"].flatMap(numeric)),
             (SchemaSlot.pattern, schema["pattern"]?.stringValue.flatMap { $0.isEmpty ? nil : .string($0) }),
             (SchemaSlot.example, example),
-            (SchemaSlot.anyOf, alternatives.isEmpty ? nil : .array(alternatives)),
+            (SchemaSlot.oneOf, one),
+            (SchemaSlot.anyOf, any),
+            (SchemaSlot.allOf, all),
+            (SchemaSlot.not, negated),
             (SchemaSlot.maxItems, schema["maxItems"].flatMap(numeric)),
             (SchemaSlot.minItems, schema["minItems"].flatMap(numeric)),
-            (SchemaSlot.propertyOrdering, order.map(JSONValue.array))
+            (SchemaSlot.propertyOrdering, order.isEmpty ? nil : .array(order))
         ])
     }
 
-    private static func resolveSchemaType(_ schema: [String: JSONValue]) -> Int {
-        if let name = schema["type"]?.stringValue {
-            return schemaTypeIndex(name)
-        }
-        if let types = schema["type"]?.arrayValue {
-            let codes = types.compactMap(\.stringValue).map(schemaTypeIndex)
-            if let primary = codes.first(where: { $0 != 0 && $0 != 7 }) { return primary }
-            if codes.contains(7) { return 7 }
+    private static func resolveSchemaType(_ schema: [String: JSONValue]) throws -> Int {
+        if let type = schema["type"] {
+            let names = (type.arrayValue ?? [type]).compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+            if let code = names.compactMap({ schemaTypes.firstIndex(of: $0) }).first(where: { $0 > 0 }) { return code }
+            if names.contains("NULL") {
+                throw EncodeError.invalidRequest("Schema 不支持单独的 NULL 类型，请指定具体类型并设置 nullable。")
+            }
         }
         if schema["properties"]?.objectValue != nil { return 6 }
         if schema["items"]?.objectValue != nil { return 5 }
@@ -461,13 +609,9 @@ enum MakerSuiteWireEncoder {
         return 0
     }
 
-    private static func schemaTypeIndex(_ raw: String) -> Int {
-        schemaTypes.firstIndex(of: raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) ?? 0
-    }
-
     private static func numeric(_ value: JSONValue) -> JSONValue? {
         switch value {
-        case .int, .double: return value
+        case .int, .uint, .double: return value
         default: return nil
         }
     }

@@ -1,0 +1,1199 @@
+#!/bin/sh
+# GG Gateway Linux installer and manager. Run a downloaded copy, or pipe it to sh.
+set +x
+set -efu
+unset IFS CDPATH password answer info
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+REPO=GoldenglowMeow/GGGateway
+ROOT=/etc/gggateway
+MANAGER=/usr/local/bin/ggg
+BINARY=/usr/local/lib/gggateway/gggateway
+DATA=/var/lib/gggateway
+UNIT=/etc/systemd/system/gggateway.service
+SYSTEMD=/run/systemd/system
+OS_RELEASE=/etc/os-release
+PROJECT=ggg-managed
+ACCOUNT=gggateway
+STATE=$ROOT/deployment.json
+COMPOSE=$ROOT/compose.yaml
+ENV_FILE=$ROOT/.env
+SERVICE=${UNIT##*/}
+TCP_TABLE=/proc/net/tcp
+VERSION_RE='(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
+
+say() { printf '%s\n' "$*"; }
+die() { printf '操作失败 · %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "请先安装 $1。"; }
+
+usage() {
+    cat <<'HELP'
+GG Gateway · Linux 安装与管理
+
+  ggg                                      打开主菜单
+  ggg install [docker|native]              安装 Docker Compose 或原生 systemd 服务
+  ggg status | start | stop | restart      查看状态或管理整个网关
+  ggg api start | api stop                 仅启停 API
+  ggg admin | logs | doctor                管理地址与密码、运行日志、诊断
+  ggg config [--port 端口] [--bind IPv4] [--admin-port 管理端口]
+  ggg update [-y]                          检查并安装正式版更新
+  ggg uninstall [-y]                       卸载并保留配置和数据
+
+安装时自动识别脚本所在目录的本地发布包。
+安装与更新可指定 --version 版本号、--from-dir 本地发布目录。
+安装可指定 --port 端口、--bind 宿主机IPv4、--install-browser、
+--auto-password 或 --password-file 文件。默认交互设置管理密码。
+--bind 仅用于 Docker，--admin-port 仅用于原生双端口模式。
+HELP
+}
+
+valid_version() {
+    case $1 in *[!0-9.]*|'') return 1;; esac
+    printf '%s\n' "$1" | grep -Eq "^$VERSION_RE\$"
+}
+
+last_version() { LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1; }
+
+port_number() {
+    case $1 in ''|*[!0-9]*) return 1;; esac
+    [ "$1" -gt 1024 ] 2>/dev/null && [ "$1" -le 65535 ]
+}
+
+ipv4() {
+    case $1 in *[!0-9.]*|'') return 1;; esac
+    printf '%s\n' "$1" | awk -F '[.]' '
+        NF != 4 { exit 1 }
+        { for (i=1; i<=4; i++) if ($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i>255) exit 1 }'
+}
+
+parse_args() {
+    command_name='' mode='' port='' admin_port='' bind='' version='' directory='' password_file='' api_action=''
+    auto_password=no install_browser=no yes=no
+    case ${1-} in
+        '') ;;
+        docker|native) command_name=install ;;
+        -h|--help|help) usage; exit 0 ;;
+        install|update|uninstall|start|stop|restart|status|admin|doctor|logs|config|api)
+            command_name=$1; shift ;;
+        *) die "未知命令。使用 ggg --help 查看用法。" ;;
+    esac
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            -h|--help) usage; exit 0 ;;
+            --port=*|--admin-port=*|--bind=*|--version=*|--from-dir=*|--password-file=*)
+                opt=${1%%=*}; value=${1#*=}; shift ;;
+            --port|--admin-port|--bind|--version|--from-dir|--password-file)
+                [ "$#" -ge 2 ] || die "$1 缺少参数。"
+                opt=$1 value=$2; shift 2 ;;
+            *) opt=$1 value=; shift ;;
+        esac
+        case $command_name:$opt in
+            install:docker|install:native) [ -z "$mode" ] || die "请选择一种部署方式。"; mode=$opt ;;
+            install:--port|config:--port) port_number "$value" || die "端口应为 1025 到 65535 的整数。"; port=$value ;;
+            config:--admin-port) port_number "$value" || die "管理端口应为 1025 到 65535 的整数。"; admin_port=$value ;;
+            install:--bind|config:--bind) ipv4 "$value" || die "请输入有效的 IPv4 地址。"; bind=$value ;;
+            install:--version|update:--version)
+                valid_version "$value" || die "请输入三段版本号，例如 0.3.0。"; version=$value ;;
+            install:--from-dir|update:--from-dir)
+                [ -d "$value" ] || die "找不到本地发布目录。"
+                case $value in /*) directory=$value;; *) directory=$PWD/$value;; esac ;;
+            install:--password-file)
+                [ -f "$value" ] || die "找不到管理密码文件。"; password_file=$value ;;
+            install:--auto-password) auto_password=yes ;;
+            install:--install-browser) install_browser=yes ;;
+            update:-y|update:--yes|uninstall:-y|uninstall:--yes) yes=yes ;;
+            api:start|api:stop) [ -z "$api_action" ] || die "请指定一种 API 操作。"; api_action=$opt ;;
+            *) die "不支持该参数。使用 ggg --help 查看用法。" ;;
+        esac
+    done
+    [ "$command_name" != api ] || [ -n "$api_action" ] || die "请使用 ggg api start 或 ggg api stop。"
+    [ "$auto_password" = no ] || [ -z "$password_file" ] || die "只能指定一种管理密码设置方式。"
+}
+
+# Read prompts from a terminal even if stdin contains the installer itself.
+open_terminal() {
+    interactive=no
+    if [ -t 0 ]; then
+        exec 3<&0
+    elif [ "$auto_password" = no ] && [ -z "$password_file" ] && ( : </dev/tty ) 2>/dev/null; then
+        exec 3</dev/tty
+    else
+        return 0
+    fi
+    interactive=yes
+}
+prompt() {
+    [ "$interactive" = yes ] || die "请在终端操作或指定非交互参数。"
+    printf '%s' "$1" >&2
+    IFS= read -r answer <&3 || die "已取消。"
+}
+confirm() {
+    prompt "$1 [y/N] "
+    case $answer in [yY]|[yY][eE][sS]) return 0;; *) return 1;; esac
+}
+init_colors() {
+    green='' yellow='' gray='' red='' reset=''
+    if [ -t 1 ] && [ "${TERM-}" != dumb ] && [ -z "${NO_COLOR+x}" ]; then
+        green=$(printf '\033[32m')
+        yellow=$(printf '\033[33m')
+        gray=$(printf '\033[90m')
+        red=$(printf '\033[31m')
+        reset=$(printf '\033[0m')
+    fi
+}
+heading() {
+    say "$1"
+    say "${gray}──────────────────────────────${reset}"
+}
+indicator() {
+    printf '%s  %s● %s%s\n' "$1" "$2" "$3" "$reset"
+}
+invalid_choice() { say "${yellow}请输入菜单中的编号。${reset}"; }
+
+restore_echo() {
+    if [ -n "$tty_mode" ]; then
+        stty "$tty_mode" <&3
+        tty_mode=
+        printf '\n' >&2
+    fi
+}
+read_secret() {
+    if [ "$visible" = no ]; then
+        tty_mode=$(stty -g <&3)
+        stty -echo <&3
+    fi
+    prompt "$1"
+    restore_echo
+}
+valid_password() {
+    # Count UTF-8 code points even on a minimal system with the C locale.
+    printf '%s\n' "$1" | LC_ALL=C awk '
+        NR!=1 || /^[[:space:]]|[[:space:]]$/ || /[[:cntrl:]]|\302[\200-\237]/ {exit 1}
+        {gsub(/[\200-\277]/,""); if (length<12 || length>256) exit 1}'
+}
+
+choose_password() {
+    password=
+    [ "$auto_password" = no ] || return 0
+    if [ -n "$password_file" ]; then
+        # Reject embedded NULs and extra lines before the shell reads the value.
+        LC_ALL=C awk 'NR>1 || /\000/ {exit 1} END {if(NR!=1)exit 1}' <"$password_file" ||
+            die "密码文件需为一行 12 到 256 位的管理密码。"
+        password=$(sed 's/\r$//' <"$password_file")
+        valid_password "$password" || die "密码文件需为一行 12 到 256 位的管理密码。"
+        return 0
+    fi
+    [ "$interactive" = yes ] || die "非交互安装请传入 --auto-password 或 --password-file 路径。"
+    say "设置控制台管理密码（12 到 256 位）。首次输入直接回车会自动生成。"
+    visible=no
+    if confirm "输入时显示密码？"; then visible=yes; fi
+    while :; do
+        read_secret "管理密码："
+        password=$answer
+        [ -n "$password" ] || return 0
+        if ! valid_password "$password"; then
+            say "请输入 12 到 256 位，首尾不能有空格，不能包含控制字符。"
+            continue
+        fi
+        read_secret "再次输入："
+        [ "$answer" != "$password" ] || break
+        say "两次输入不一致，请重新设置。"
+    done
+    unset answer
+}
+
+cpu_arch() {
+    case $(uname -m) in
+        x86_64|amd64) say amd64 ;;
+        aarch64|arm64) say arm64 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Detect an unpacked release next to the file being executed. A piped
+# installer or the installed manager must never pick up files in $PWD.
+find_bundle() {
+    bundle=
+    [ -z "$directory$version" ] || return 0
+    case $0 in
+        "$MANAGER") return 0 ;;
+        */ggg) folder=${0%/*} ;;
+        ggg) folder=. ;;
+        *) return 0 ;;
+    esac
+    folder=$(cd "${folder:-/}" && pwd -P) || return 0
+    if [ "$folder/ggg" = "$MANAGER" ] || [ ! -f "$folder/ggg" ] || [ ! -f "$folder/SHA256SUMS" ]; then
+        return 0
+    fi
+    if [ -f "$folder/compose.yaml" ] || grep -Eq '  GGGateway-Linux-(amd64|arm64)-v' "$folder/SHA256SUMS"; then
+        bundle=$folder
+    fi
+}
+
+fetch() {
+    need curl
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
+        --max-filesize "$3" -A GGGateway-Installer -o "$2" "$1" || die "下载失败，请检查网络及发布版本。"
+    if [ ! -s "$2" ] || [ "$(wc -c <"$2")" -gt "$3" ]; then die "下载的文件大小异常。"; fi
+}
+
+# GitHub mixes all platforms on the same releases page. Track the release
+# and asset object levels, ignoring nested fields, descriptions and dates.
+release_page() {
+    LC_ALL=C awk -v arch="$arch" -v version="$VERSION_RE" '
+    function token(t, s,    role) {
+        role=scope[depth]
+        if (t=="[" || t=="{") {
+            if (!depth && (root++ || t!="[")) exit 2
+            depth++
+            scope[depth]="other"
+            if (depth==1) scope[depth]="page"
+            else if (role=="page" && t=="{") {
+                scope[depth]="release"; count++
+                tag=""; hidden=manager=compose=sums=0
+                for (file in binary) delete binary[file]
+            } else if (role=="release" && key=="assets" && t=="[") scope[depth]="assets"
+            else if (role=="assets" && t=="{") {scope[depth]="asset"; name=state=""; size=0}
+            key=""; reading=0
+        } else if (t=="]" || t=="}") {
+            if (!depth) exit 2
+            if (role=="asset" && state=="uploaded" && size>0) {
+                if (name=="ggg") manager=1
+                if (name=="compose.yaml") compose=1
+                if (name=="SHA256SUMS") sums=1
+                if (name ~ /^GGGateway-Linux-/) binary[name]=1
+            }
+            if (role=="release" && !hidden && manager && compose && sums &&
+                tag ~ ("^go-v" version "$") && binary["GGGateway-Linux-" arch "-v" substr(tag,5)])
+                print substr(tag,5)
+            depth--; key=""; reading=0
+        } else if (t==":") reading=1
+        else if (t==",") { key=""; reading=0 }
+        else if (!reading) key=s
+        else if (role=="release") {
+            if (key=="tag_name") tag=s
+            if ((key=="draft" || key=="prerelease") && s!="false") hidden=1
+        } else if (role=="asset") {
+            if (key=="name") name=s
+            if (key=="state") state=s
+            if (key=="size") size=s+0
+        }
+    }
+    NF {
+        # The fields we use are ASCII. Escaped quotes inside a JSON string
+        # must never be treated as object delimiters.
+        gsub(/\\./,"?")
+        n=split($0,fields,/"/)
+        if (n%2==0) exit 2
+        for (i=1;i<=n;i++) {
+            if (!(i%2)) { token("string",fields[i]); continue }
+            gsub(/[][{}:,]/," & ",fields[i])
+            m=split(fields[i],words," ")
+            for (j=1;j<=m;j++) token(words[j],words[j])
+        }
+    }
+    END { if (depth!=0 || !root) exit 2; if (count>=100) print "more" }
+    ' "$1"
+}
+
+latest_version() {
+    for page in 1 2 3; do
+        fetch "https://api.github.com/repos/$REPO/releases?per_page=100&page=$page" "$work/page" 16777216
+        release_page "$work/page" >"$work/versions" || die "发布列表格式不正确。"
+        version=$(sed '/^more$/d' "$work/versions" | last_version)
+        if [ -n "$version" ]; then return 0; fi
+        grep -qx more "$work/versions" || die "尚未找到支持 ggg 的 Go 正式版。也可以通过 --from-dir 指定本地发布目录。"
+    done
+    die "前 300 条发布中没有适用的安装包，请通过 --version 指定版本。"
+}
+
+read_asset() {
+    if [ -n "$directory" ]; then
+        if [ ! -f "$directory/$1" ] || [ ! -s "$directory/$1" ] || [ "$(wc -c <"$directory/$1")" -gt "$2" ]; then
+            die "本地发布目录中的 $1 缺失或大小异常。"
+        fi
+        cp "$directory/$1" "$work/$1"
+    else
+        fetch "https://github.com/$REPO/releases/download/go-v$version/$1" "$work/$1" "$2"
+    fi
+}
+
+verify_asset() {
+    expected=$(awk -v file="$1" '$2==file {print $1}' "$work/SHA256SUMS")
+    actual=$(sha256sum <"$work/$1")
+    [ "${actual%% *}" = "$expected" ] || die "$1 校验失败，已中止安装。"
+}
+asset() {
+    read_asset "$1" 134217728
+    verify_asset "$1"
+}
+
+release_info() {
+    arch=$(cpu_arch) || die "仅支持 Linux x64 与 ARM64。"
+    need sha256sum
+    if [ -z "$directory$version" ]; then latest_version; fi
+    read_asset SHA256SUMS 65536
+    LC_ALL=C awk '
+        length($1)!=64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ || seen[$2]++ { exit 1 }
+        END {if(!NR)exit 1}
+    ' "$work/SHA256SUMS" || die "发布校验清单格式错误。"
+    if [ -n "$directory" ]; then
+        sed -nE "s/^[0-9a-f]+  GGGateway-Linux-$arch-v($VERSION_RE)\$/\\1/p" "$work/SHA256SUMS" >"$work/local-versions"
+        if [ -z "$version" ] && [ "$(wc -l <"$work/local-versions")" -eq 1 ]; then
+            version=$(cat "$work/local-versions")
+        fi
+        if [ "$mode" = docker ]; then
+            # A Docker-only bundle may not include a Linux executable.
+            asset compose.yaml
+            pinned=$(sed -nE 's/.*[$][{]GG_VERSION:-([0-9.]+)[}].*/\1/p' "$work/compose.yaml" | sort -u)
+            if [ -n "$pinned" ]; then
+                version=${version:-$pinned}
+                [ "$version" = "$pinned" ] || die "版本与本地 compose.yaml 中的镜像版本不符。"
+            fi
+        fi
+        valid_version "$version" || die "无法从本地发布目录确定版本，请使用 --version 指定。"
+        if [ -s "$work/local-versions" ]; then
+            grep -Fxq "$version" "$work/local-versions" || die "指定版本与本地发布目录不符。"
+        fi
+    fi
+    valid_version "$version" || die "无效的发布版本。"
+}
+
+# Use exactly the managed environment, also during init and rollback.
+execute() {
+    if [ -n "${limit-}" ]; then timeout -k 3 "$limit" "$@" </dev/null; else "$@"; fi
+}
+compose() {
+    execute docker compose --project-name "$PROJECT" --project-directory "$ROOT" \
+        --env-file "$ENV_FILE" -f "$compose_file" "$@"
+}
+native() { execute runuser -u "$ACCOUNT" -- "$BINARY" "$@" --data "$DATA"; }
+client() {
+    if [ "$mode" = docker ]; then
+        # -T disables the container TTY but Compose still reads the host's
+        # stdin. Under timeout a terminal read can stop the whole group.
+        compose exec -T gggateway gggateway "$@" </dev/null
+    else
+        native "$@"
+    fi
+}
+probe_running() {
+    if [ "$mode" = docker ]; then
+        ids=$(compose ps --status running -q gggateway) || return 2
+        [ -n "$ids" ]
+    else
+        execute systemctl is-active --quiet "$SERVICE" || case $? in 1|3) return 1 ;; *) return 2 ;; esac
+    fi
+}
+running() {
+    # Callers that make changes must not treat a failed query as a stopped service.
+    probe_running || case $? in 1) return 1 ;; *) die "无法读取网关状态。" ;; esac
+}
+start() {
+    if [ "$mode" = docker ]; then
+        if [ "${1-}" = restart ]; then set -- --force-recreate; else set --; fi
+        compose up -d --pull never "$@"
+    else
+        systemctl "${1:-start}" "$SERVICE"
+    fi
+}
+stop() {
+    if [ "$mode" = docker ]; then compose stop; else systemctl stop "$SERVICE"; fi
+}
+
+ready() {
+    for delay in 1 2 4 8; do
+        sleep "$delay"
+        if line=$(limit=4 client status 2>/dev/null); then return 0; fi
+    done
+    die "控制台未就绪，请用 ggg logs 检查端口和数据目录。"
+}
+
+management_url() {
+    if [ "$mode" = docker ]; then
+        binding=$(compose port gggateway 18080)
+        binding=$(printf '%s\n' "$binding" | head -n 1)
+        host=${binding%:*}; published=${binding##*:}
+        case $host in
+            0.0.0.0|'[::]') say "管理端口 $published 已发布到所有网卡。" >&2; host=127.0.0.1 ;;
+        esac
+        url=http://$host:$published
+    else
+        url=$(printf '%s\n' "$line" | awk '{for(i=1;i<=NF;i++) if($i~/^http:\/\//){print $i;exit}}')
+    fi
+}
+
+show_access() {
+    management_url
+    say "管理地址 $url"
+    case $url in
+        http://127.0.0.1:*)
+            say "远程访问时，在个人电脑上将 user@server 换成实际 SSH 登录地址，保持连接并打开上方网址。"
+            say "ssh -N -L ${url##*:}:127.0.0.1:${url##*:} user@server" ;;
+    esac
+    say "使用 ggg admin 查看管理密码。"
+    if [ "${1-}" = first ]; then say "登录后添加账号并启动 API。"; fi
+}
+
+
+distribution() {
+    distro=
+    if [ -r "$OS_RELEASE" ]; then
+        distro=$(sed -nE "s/^ID=['\"]?([a-zA-Z0-9._-]+)['\"]?$/\1/p" "$OS_RELEASE" | tr '[:upper:]' '[:lower:]')
+    fi
+}
+
+check_docker() {
+    if ! command -v docker >/dev/null; then
+        distribution
+        if [ "$distro" = ubuntu ] && command -v apt-get >/dev/null && [ "$interactive" = yes ] &&
+            confirm "使用 Ubuntu 软件源安装 Docker Engine 和 Compose 插件？"; then
+            apt-get update
+            apt-get install -y --no-remove docker.io docker-compose-v2
+        else
+            die "请先安装 Docker Engine 和 Docker Compose，或选择原生 systemd 部署。"
+        fi
+    fi
+    docker compose version >/dev/null 2>&1 || die "未检测到 Docker Compose 插件，请安装后重试。"
+    docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 || die "无法连接 Docker，请先启动 Docker 服务并检查访问权限。"
+}
+
+check_local_images() {
+    while IFS= read -r image; do
+        if ! docker image inspect --format '{{.Id}}' "$image" >/dev/null 2>&1; then
+            missing_image=$image
+            return 1
+        fi
+    done <"$work/images"
+}
+
+verify_compose() {
+    if grep -Eq '^[[:space:]]*(export[[:space:]]+)?GG_VERSION[[:space:]]*=' "$ENV_FILE"; then
+        die "ggg 自动管理镜像版本，请移除 .env 中的 GG_VERSION。"
+    fi
+    compose config --quiet
+    if [ -n "$directory" ]; then
+        compose config --images >"$work/images"
+        [ -s "$work/images" ] || die "发布文件中没有容器镜像。"
+        if ! check_local_images; then
+            if [ "$interactive" = yes ] && [ -f "$directory/images.tar" ] && grep -q '  images[.]tar$' "$work/SHA256SUMS" &&
+                confirm "本地缺少镜像 $missing_image，是否从安装包导入？"; then
+                say "正在校验并导入本地镜像…"
+                cp "$directory/images.tar" "$work/images.tar"
+                verify_asset images.tar
+                docker load -i "$work/images.tar"
+                check_local_images || die "安装包中缺少镜像 $missing_image。"
+            else
+                die "本地缺少镜像 $missing_image，请先加载对应版本。"
+            fi
+        fi
+    else
+        compose pull
+    fi
+}
+
+check_native() {
+    [ -d "$SYSTEMD" ] || die "未检测到运行中的 systemd，请选择 Docker 或直接运行网关。"
+    for tool in systemctl systemd-run runuser useradd getent; do need "$tool"; done
+}
+
+setup_user() {
+    if ! entry=$(getent passwd "$ACCOUNT"); then
+        useradd --system --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin "$ACCOUNT"
+        entry=$(getent passwd "$ACCOUNT")
+    fi
+    owner=$(printf '%s\n' "$entry" | awk -F: -v home="$DATA" '
+        NF==7 && $3+0>0 && $6==home { print $3 ":" $4 }')
+    [ -n "$owner" ] || die "已有同名用户，无法安全复用。"
+    if [ -L "$DATA" ] || { [ -e "$DATA" ] && [ "$(stat -c %u "$DATA")" != "${owner%:*}" ]; }; then
+        die "请检查 $DATA 的目录所有者。"
+    fi
+    mkdir -p "$DATA"
+    chown "$owner" "$DATA"
+}
+
+# The probe and the installed unit must have the same user, HOME and /tmp.
+service_properties() {
+    printf '%s\n' "User=$ACCOUNT" "WorkingDirectory=$DATA" \
+        "Environment=HOME=$DATA GG_DATA_DIR=$DATA GG_MANAGED=1" "UMask=0077" "PrivateTmp=true"
+}
+probe_browser() {
+    say "正在检查服务账号能否启动浏览器…"
+    set -- systemd-run --quiet --wait --collect --pipe --property=RuntimeMaxSec=45
+    while IFS= read -r property; do set -- "$@" "--property=$property"; done <<PROPERTIES
+$(service_properties)
+PROPERTIES
+    timeout 60 "$@" "$BINARY" init --check-browser </dev/null
+}
+write_unit() {
+    cat >"$work/service" <<UNIT_FILE
+[Unit]
+Description=GG Gateway
+After=network.target
+
+[Service]
+Type=exec
+$(service_properties)
+ExecStart=$BINARY serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT_FILE
+    atomic "$work/service" "$UNIT" 644
+    systemctl daemon-reload
+}
+
+install_chrome() {
+    # Restrict the bootstrap key to the Google repository and let APT check the package.
+    apt_work=$(mktemp -d /var/tmp/ggg-apt.XXXXXXXX)
+    sources=$apt_work/sources.list.d
+    mkdir "$sources"
+    key=$apt_work/google.asc
+    fetch https://dl.google.com/linux/linux_signing_key.pub "$key" 1048576
+    set +f
+    for src in /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+        if [ -f "$src" ] && [ "${src##*/}" != google-chrome.list ]; then ln -s "$src" "$sources/"; fi
+    done
+    set -f
+    fingerprint=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+    say "deb [arch=amd64 signed-by=$key,$fingerprint] https://dl.google.com/linux/chrome/deb/ stable main" >"$sources/google-chrome.list"
+    chmod 755 "$apt_work" "$sources"
+    chmod 644 "$key" "$sources/google-chrome.list"
+    apt-get -o "Dir::Etc::sourceparts=$sources" update
+    apt-get -o "Dir::Etc::sourceparts=$sources" install -y --no-install-recommends google-chrome-stable
+}
+
+ensure_browser() {
+    if probe_browser; then return 0; fi
+    distribution
+    case $distro:$arch in
+        ubuntu:amd64) package="Google Chrome 稳定版（官方 .deb 包，将添加 Google 更新源）" ;;
+        debian:*) package="Chromium Headless Shell" ;;
+        fedora:*|arch:*) package=Chromium ;;
+        *) package= ;;
+    esac
+    if [ -n "$package" ] && { [ "$install_browser" = yes ] ||
+        { [ "$interactive" = yes ] && confirm "安装 $package 并重新检测？"; }; }; then
+        case $distro in
+            ubuntu) need apt-get; install_chrome ;;
+            debian) need apt-get; apt-get update; apt-get install -y chromium-headless-shell ;;
+            fedora) need dnf; dnf install -y chromium ;;
+            arch) need pacman; pacman -S --needed --noconfirm chromium ;;
+        esac
+        if probe_browser; then return 0; fi
+    fi
+    if [ "$install_browser" = yes ] || [ "$interactive" = no ]; then
+        die "浏览器检查未通过。请安装可用的非 Snap 版浏览器，或选择 Docker 部署。"
+    fi
+    say "请安装可用的非 Snap 版浏览器，或选择 Docker 部署。"
+    while :; do
+        prompt "请选择操作
+  1. 重新检测
+  2. 仅安装控制台
+
+  0. 取消安装
+
+请输入编号："
+        case $answer in
+            1) if probe_browser; then return 0; fi ;;
+            2) browser_ready=no; return 0 ;;
+            0|'') say "已取消安装。"; exit 0 ;;
+            *) invalid_choice ;;
+        esac
+    done
+}
+
+setup_password() {
+    if [ "$mode" = docker ]; then
+        check=$(limit=60 compose run --rm --no-deps -T gggateway init --check </dev/null) ||
+            die "无法检查数据卷的初始化状态，请检查挂载设置。"
+        case $check in
+            configured) kept=yes ;;
+            empty) kept=no ;;
+            *) die "无法确认数据卷的初始化状态，请检查挂载设置。" ;;
+        esac
+    elif [ -f "$DATA/admin.key" ]; then
+        kept=yes
+    else
+        kept=no
+    fi
+    password=
+    if [ "$kept" = yes ]; then
+        [ -z "$password_file" ] || die "已有管理密码，请去掉 --password-file 后重试。"
+        say "检测到已有配置，将沿用原管理密码。"
+    else
+        choose_password
+    fi
+}
+initialize() {
+    if [ "$mode" = docker ]; then
+        if [ -n "$password" ]; then
+            printf '%s' "$password" | compose run --rm --no-deps -T gggateway init --password-stdin
+        fi
+    else
+        set -- init
+        if [ -n "$port" ]; then set -- "$@" --port "$port"; fi
+        if [ -n "$password" ]; then
+            printf '%s' "$password" | native "$@" --password-stdin
+        else
+            native "$@" </dev/null
+        fi
+        systemctl enable "$SERVICE"
+    fi
+    unset password
+}
+
+# Write next to the destination so renames stay atomic on split /etc and /usr.
+atomic() {
+    staged=$(mktemp "${2%/*}/.ggg.XXXXXXXX") || return 1
+    cp "$1" "$staged" && chmod "$3" "$staged" && mv -fT "$staged" "$2" || return 1
+    staged=
+}
+
+write_ports() {
+    input=/dev/null
+    if [ -f "$ENV_FILE" ]; then input=$ENV_FILE; fi
+    awk -v port="$port" -v bind="$bind" '
+        port && /^[[:space:]]*(export[[:space:]]+)?GG_PORT[[:space:]]*=/ {next}
+        bind && /^[[:space:]]*(export[[:space:]]+)?GG_BIND[[:space:]]*=/ {next}
+        {print}
+        END {if(port)print "GG_PORT=" port; if(bind)print "GG_BIND=" bind}
+    ' "$input" >"$work/ports"
+    atomic "$work/ports" "$ENV_FILE" 600
+}
+
+# Preflight the common port conflict before pulling images. The actual
+# listener still makes the final check, including races and IPv6 bindings.
+port_in_use() {
+    awk -v host="$1" -v port="$2" '
+        BEGIN {
+            split(host,a,"[.]")
+            ip=sprintf("%02X%02X%02X%02X", a[4],a[3],a[2],a[1])
+            port=sprintf("%04X",port)
+        }
+        $4=="0A" {
+            split($2,b,":")
+            if(b[2]==port && (ip=="00000000" || b[1]=="00000000" || b[1]==ip)) found=1
+        }
+        END {exit !found}' "$TCP_TABLE"
+}
+
+check_port() {
+    if [ -r "$TCP_TABLE" ] && port_in_use "$1" "$2"; then
+        die "无法监听 $1:$2，请检查绑定地址，或用 --port 指定其他端口。"
+    fi
+}
+
+# rollback is armed only once the old state is saved. In particular a
+# signal during systemctl stop must resume the original service.
+recover() {
+    case $rollback in
+        initial)
+            if [ "$mode" = docker ]; then
+                if [ -f "$COMPOSE" ]; then compose down; fi
+            elif [ -f "$UNIT" ]; then
+                systemctl disable --now "$SERVICE"
+                rm -f "$UNIT"
+                systemctl daemon-reload
+            fi
+            rm -f "$target" "$MANAGER" "$STATE" ;;
+        upgrade)
+            atomic "$work/previous" "$target" "$target_mode"
+            atomic "$work/manager" "$MANAGER" 755
+            atomic "$work/state" "$STATE" 600
+            if [ "$mode" = native ]; then
+                atomic "$work/unit" "$UNIT" 644
+                systemctl daemon-reload
+            fi
+            if [ "$active" = yes ]; then start restart; fi ;;
+        ports)
+            atomic "$work/env" "$ENV_FILE" 600
+            if [ "$active" = yes ]; then start; fi ;;
+        resume)
+            if ! running; then start; fi ;;
+    esac
+}
+
+cleanup() {
+    result=$?
+    trap - EXIT
+    trap '' HUP INT TERM PIPE
+    set +e
+    restore_echo
+    if [ -n "$staged" ]; then rm -f "$staged"; fi
+    if [ -n "$rollback" ]; then
+        if [ "$rollback" = upgrade ]; then printf '%s\n' "升级失败，正在恢复旧版本。" >&2; fi
+        # A closed SSH terminal must not interrupt recovery.
+        recover </dev/null >/dev/null 2>&1
+    fi
+    if [ -n "$work" ]; then rm -rf "$work"; fi
+    if [ -n "$apt_work" ]; then rm -rf "$apt_work"; fi
+    exit "$result"
+}
+
+select_target() {
+    if [ "$mode" = docker ]; then
+        target=$COMPOSE target_mode=600 artifact=compose.yaml
+    else
+        target=$BINARY target_mode=755 artifact=GGGateway-Linux-$arch-v$version
+    fi
+}
+
+replace_release() {
+    select_target
+    asset ggg
+    # Local Compose was already copied and verified while resolving its version.
+    if [ ! -f "$work/$artifact" ]; then asset "$artifact"; fi
+    if [ "$mode" = docker ]; then
+        if [ "$command_name" = install ]; then write_ports; fi
+        compose_file=$work/compose.yaml
+        verify_compose
+        if [ "$command_name" = install ]; then setup_password; fi
+        compose_file=$COMPOSE
+    else
+        setup_user
+        (umask 022; mkdir -p "${BINARY%/*}")
+    fi
+    (umask 022; mkdir -p "${MANAGER%/*}")
+    active=no browser_ready=yes
+    if [ "$command_name" = install ]; then
+        rollback=initial
+    else
+        cp "$target" "$work/previous"
+        cp "$MANAGER" "$work/manager"
+        cp "$STATE" "$work/state"
+        if [ "$mode" = native ]; then cp "$UNIT" "$work/unit"; fi
+        if running; then
+            active=yes
+            if [ "$mode" = native ]; then rollback=resume; stop; fi
+        fi
+        rollback=upgrade
+    fi
+    atomic "$work/$artifact" "$target" "$target_mode"
+    if [ "$mode" = native ]; then
+        if [ "$command_name" = install ]; then
+            ensure_browser
+            setup_password
+        fi
+        write_unit
+    fi
+    if [ "$command_name" = install ]; then initialize; fi
+    if [ "$command_name" = install ] || [ "$active" = yes ]; then
+        start
+        ready
+    fi
+    atomic "$work/ggg" "$MANAGER" 755
+    printf '{"mode":"%s","version":"%s"}\n' "$mode" "$version" >"$work/new-state"
+    atomic "$work/new-state" "$STATE" 600
+    rollback=
+    if [ "$command_name" = install ]; then
+        say "GG Gateway v$version 已安装。"
+        if [ "$kept" = no ] && [ "$browser_ready" = yes ]; then show_access first; else show_access; fi
+        if [ "$browser_ready" = no ]; then say "浏览器尚未就绪。安装浏览器后运行 ggg doctor 重新检查。"; fi
+    else
+        say "GG Gateway v$version 已更新。"
+        if [ "$active" = yes ]; then
+            management_url
+            say "管理地址 $url"
+        else
+            say "已保留停止状态。运行 ggg start 启动。"
+        fi
+    fi
+}
+
+install_gateway() {
+    if [ "$mode" = native ] && [ -n "$bind" ]; then die "原生版请在控制台设置局域网访问。"; fi
+    occupied=$(command -v ggg || :)
+    if [ -n "$occupied" ] || [ -e "$MANAGER" ] || [ -L "$MANAGER" ]; then
+        die "命令 ggg 已被占用（${occupied:-$MANAGER}），未覆盖。"
+    fi
+    if [ "$mode" = docker ]; then target=$COMPOSE; else target=$BINARY; fi
+    if [ -e "$target" ] || [ -L "$target" ]; then die "$target 已存在，未覆盖。"; fi
+    if [ "$mode" = docker ]; then
+        check_docker
+        containers=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
+        [ -z "$containers" ] || die "同名 Compose 项目已存在，未接管。"
+    else
+        check_native
+        existing=$(systemctl show -p FragmentPath --value "$SERVICE" || :)
+        if [ -e "$UNIT" ] || [ -L "$UNIT" ] || [ -n "$existing" ]; then die "系统已有 gggateway 服务，未覆盖。"; fi
+    fi
+    if [ ! -f "$ROOT/$mode.kept" ] && ! { [ "$mode" = native ] && [ -e "$DATA/admin.key" ]; } &&
+        ! { [ "$mode" = docker ] && [ -f "$ENV_FILE" ]; }; then
+        check_port "${bind:-127.0.0.1}" "${port:-18080}"
+    fi
+    release_info
+    replace_release
+}
+
+configure() {
+    if [ "$mode" = docker ] && [ -n "$admin_port" ]; then die "管理端口参数仅用于原生双端口模式。"; fi
+    if [ "$mode" = native ] && [ -n "$bind" ]; then die "原生版请在控制台设置局域网访问。"; fi
+    if [ -z "$port$bind$admin_port" ]; then
+        if [ "$mode" = docker ]; then
+            prompt "宿主机 IPv4 地址（回车保留）："
+            bind=$answer
+            [ -z "$bind" ] || ipv4 "$bind" || die "请输入有效的 IPv4 地址。"
+        fi
+        prompt "服务端口（1025–65535，回车保留）："
+        port=$answer
+        [ -z "$port" ] || port_number "$port" || die "端口应为 1025 到 65535 的整数。"
+        if [ "$mode" = native ]; then
+            prompt "管理端口（仅双端口模式，回车保留）："
+            admin_port=$answer
+            [ -z "$admin_port" ] || port_number "$admin_port" || die "管理端口应为 1025 到 65535 的整数。"
+        fi
+        [ -n "$port$bind$admin_port" ] || return 0
+    fi
+    if [ -n "$port" ] && [ -n "$admin_port" ] && [ "$port" -eq "$admin_port" ]; then
+        die "服务端口和管理端口不能相同。"
+    fi
+    active=no
+    if running; then active=yes; fi
+    if [ "$mode" = docker ]; then
+        cp "$ENV_FILE" "$work/env"
+        rollback=ports
+        write_ports
+        compose config --quiet
+        if [ "$active" = yes ]; then start; fi
+    else
+        set -- init
+        if [ -n "$port" ]; then set -- "$@" --port "$port"; fi
+        if [ -n "$admin_port" ]; then set -- "$@" --admin-port "$admin_port"; fi
+        if [ "$active" = yes ]; then rollback=resume; stop; fi
+        native "$@"
+        if [ "$active" = yes ]; then start; fi
+    fi
+    if [ "$active" = yes ]; then ready; fi
+    rollback=
+    if [ "$active" = yes ]; then management_url; say "管理地址 $url"; fi
+}
+
+uninstall() {
+    if [ "$yes" != yes ] && ! confirm "将停止并卸载 GG Gateway，保留数据和配置。继续？"; then return 0; fi
+    if [ "$mode" = docker ]; then
+        compose down
+        rm -f "$COMPOSE"
+    else
+        systemctl disable --now "$SERVICE"
+        rm -f "$UNIT"
+        systemctl daemon-reload
+        rm -f "$BINARY"
+    fi
+    : >"$ROOT/$mode.kept"
+    rm -f "$STATE" "$MANAGER"
+    say "已卸载。重新安装相同部署方式可继续使用保留的数据。"
+}
+
+status() {
+    if [ "$mode" = native ]; then
+        say "GG Gateway v$installed · systemd"
+        if systemctl is-enabled --quiet "$SERVICE"; then say "开机自启 已开启"; else say "开机自启 已关闭"; fi
+    else
+        say "GG Gateway v$installed · Docker Compose"
+        say "容器重启策略  unless-stopped"
+    fi
+    if ! running; then say "网关已停止"; return 0; fi
+    if line=$(limit=8 client status 2>/dev/null); then
+        management_url
+        say "控制台 $url · API${line##*· API}"
+    else
+        say "控制台暂时不可用，可通过 ggg logs 查看启动日志。"
+    fi
+}
+
+check_environment() {
+    heading "安装环境检查"
+    if arch=$(cpu_arch); then indicator "系统架构" "$green" "Linux $arch"
+    else indicator "系统架构" "$yellow" "不支持 $(uname -m)，需要 x64 或 ARM64"; fi
+
+    missing=
+    for tool in awk sed grep sort mktemp flock timeout sha256sum; do
+        if ! command -v "$tool" >/dev/null; then missing="$missing $tool"; fi
+    done
+    if [ -z "$bundle" ] && ! command -v curl >/dev/null; then missing="$missing curl"; fi
+    if [ -z "$missing" ]; then indicator "基础工具" "$green" "已就绪"
+    else indicator "基础工具" "$yellow" "缺少$missing"; fi
+
+    if ! command -v docker >/dev/null; then indicator "Docker" "$gray" "未安装"
+    elif ! timeout 5 docker compose version >/dev/null 2>&1; then indicator "Docker" "$yellow" "缺少 Compose 插件"
+    elif ! timeout 5 docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+        indicator "Docker" "$yellow" "无法连接 Docker 服务"
+    else indicator "Docker" "$green" "Docker Compose 已就绪"; fi
+    if [ ! -d "$SYSTEMD" ]; then indicator "原生服务" "$gray" "未检测到运行中的 systemd"
+    elif (check_native) >/dev/null 2>&1; then indicator "原生服务" "$green" "systemd 已就绪，安装时检测浏览器"
+    else indicator "原生服务" "$yellow" "缺少服务管理工具"; fi
+
+    if [ ! -r "$TCP_TABLE" ]; then indicator "默认端口" "$yellow" "无法检查 18080"
+    elif port_in_use 127.0.0.1 18080; then indicator "默认端口" "$yellow" "18080 已占用，可通过 --port 指定其他端口"
+    else indicator "默认端口" "$green" "18080 未占用"; fi
+    if command -v ggg >/dev/null || [ -e "$MANAGER" ] || [ -L "$MANAGER" ]; then
+        indicator "管理命令" "$yellow" "ggg 已被占用，安装时不会覆盖"
+    else indicator "管理命令" "$green" "ggg 未被占用"; fi
+}
+
+select_install_mode() {
+    [ "$interactive" = yes ] || die "请选择 install docker 或 install native。"
+    default=1
+    if ! command -v docker >/dev/null && [ -d "$SYSTEMD" ]; then default=2; fi
+    docker_label="Docker Compose"
+    native_label="原生 systemd"
+    has_docker=yes has_native=yes
+    if [ -n "$directory" ]; then
+        arch=$(cpu_arch) || die "仅支持 Linux x64 与 ARM64。"
+        [ -f "$directory/SHA256SUMS" ] || die "本地安装包缺少 SHA256SUMS。"
+        [ -f "$directory/compose.yaml" ] || has_docker=no
+        grep -Eq "  GGGateway-Linux-$arch-v" "$directory/SHA256SUMS" || has_native=no
+        if [ "$has_docker" = no ] && [ "$has_native" = no ]; then
+            die "本地安装包缺少 compose.yaml 和适用于 $arch 的原生程序。"
+        elif [ "$has_docker" = no ]; then
+            docker_label="$docker_label（本地包未包含）"
+            default=2
+        elif [ "$has_native" = no ]; then
+            native_label="$native_label（本地包未包含）"
+            default=1
+        fi
+    fi
+    if [ "$default" = 1 ]; then docker_label="$docker_label（推荐）"
+    else native_label="$native_label（推荐）"; fi
+
+    heading "安装 GG Gateway"
+    if [ -n "$directory" ]; then say "安装来源  本地安装包"; else say "安装来源  GitHub Release"; fi
+    say
+    say "请选择安装方式"
+    say "  1. $docker_label"
+    say "  2. $native_label"
+    say
+    if [ "$in_menu" = yes ]; then say "  0. 返回上一级"; else say "  0. 取消安装"; fi
+    say
+    while :; do
+        prompt "请输入编号（直接回车选择 $default）："
+        case ${answer:-$default} in
+            0) return 1 ;;
+            1) mode=docker ;;
+            2) mode=native ;;
+            *) invalid_choice; continue ;;
+        esac
+        if [ "$mode" = docker ] && [ "$has_docker" = no ]; then
+            say "本地安装包缺少 compose.yaml，请选择其他方式或补齐文件。"
+        elif [ "$mode" = native ] && [ "$has_native" = no ]; then
+            say "本地安装包缺少对应架构的原生程序，请选择其他方式或补齐文件。"
+        else
+            return 0
+        fi
+    done
+}
+
+show_service_state() {
+    if [ "$mode" = docker ]; then say "部署方式  Docker Compose"; else say "部署方式  原生 systemd"; fi
+    if limit=5 probe_running 2>/dev/null; then
+        if line=$(limit=8 client status 2>/dev/null); then
+            indicator "网关状态" "$green" "运行中"
+            case $line in
+                *"· API "*) api_state=${line##*· API } ;;
+                *) api_state=未知 ;;
+            esac
+            case $api_state in
+                运行中) color=$green ;;
+                未运行|已停止) color=$gray ;;
+                *) color=$yellow ;;
+            esac
+            indicator "API 状态" "$color" "$api_state"
+        else
+            indicator "网关状态" "$yellow" "控制台暂时不可用"
+            indicator "API 状态" "$yellow" "未知"
+        fi
+    elif [ "$?" = 1 ]; then
+        indicator "网关状态" "$gray" "已停止"
+        indicator "API 状态" "$gray" "未运行"
+    else
+        indicator "网关状态" "$yellow" "无法获取状态"
+        indicator "API 状态" "$yellow" "未知"
+    fi
+}
+
+menu_gap() { if [ "$compact" = no ]; then say; fi; }
+
+# Render each choice and bind its number in the same order. Leave room
+# for the previous command's output even in a 24-line SSH terminal.
+choose_operation() {
+    size=$(stty size <&3 2>/dev/null || :)
+    rows=${size%% *}
+    compact=no
+    if [ "${rows:-0}" -gt 0 ] && [ "$rows" -lt 30 ]; then compact=yes; fi
+    if [ -f "$STATE" ]; then
+        load_state
+        selected=$state
+        heading "GG Gateway v$installed"
+        show_service_state
+        set -- start stop restart admin logs doctor update config uninstall
+    else
+        selected='' mode=''
+        heading "GG Gateway"
+        indicator "安装状态" "$gray" "未安装"
+        set -- install check help
+    fi
+    menu_gap
+    say "请选择操作"
+    menu_gap
+    n=0
+    for action do
+        n=$((n+1))
+        case $action in
+            install) label="安装 GG Gateway" ;;
+            check) label="检查安装环境" ;;
+            help) label="查看命令帮助" ;;
+            start) label="启动网关" ;;
+            stop) label="停止网关" ;;
+            restart) label="重启网关" ;;
+            admin) menu_gap; label="查看管理地址和密码" ;;
+            logs) label="查看运行日志" ;;
+            doctor) label="运行诊断" ;;
+            update) menu_gap; label="检查更新" ;;
+            config) label="修改部署配置" ;;
+            uninstall) label="${red}卸载 GG Gateway${reset}" ;;
+        esac
+        say "  $n. $label"
+    done
+    menu_gap
+    say "  0. 退出"
+    menu_gap
+    while :; do
+        prompt "请输入编号："
+        case $answer in
+            0|'') command_name="exit"; return ;;
+            [1-9]) if [ "$answer" -le "$#" ]; then
+                shift "$((answer-1))"
+                command_name=$1
+                return
+            fi ;;
+        esac
+        invalid_choice
+    done
+}
+
+manage() {
+    case $command_name in
+        status) status ;;
+        start|restart) start "$command_name"; ready; show_access ;;
+        stop) stop; say "网关已停止。" ;;
+        admin)
+            if [ "$mode" = docker ] && ! running; then die "请先用 ggg start 启动容器。"; fi
+            info=$(client admin)
+            line=$(printf '%s\n' "$info" | head -n 1)
+            management_url
+            say "管理地址 $url"
+            printf '%s\n' "$info" | tail -n 1 ;;
+        doctor|api)
+            running || die "请先用 ggg start 启动网关。"
+            client "${api_action:-doctor}" ;;
+        logs)
+            if [ "$in_menu" = yes ]; then say "按 Ctrl+C 返回主菜单。"; fi
+            if [ "$mode" = docker ]; then compose logs --tail 100 -f
+            else journalctl --no-pager -u "$SERVICE" -n 100 -f; fi ;;
+        config) configure ;;
+        update)
+            release_info
+            if [ "$(printf '%s\n' "$installed" "$version" | last_version)" = "$installed" ]; then
+                say "没有可用的新版本。"
+                return 0
+            fi
+            if [ "$yes" = yes ] || confirm "更新到 v$version？"; then replace_release; fi ;;
+        uninstall) uninstall ;;
+        *) die "已安装，请用 ggg update 更新。" ;;
+    esac
+}
+
+# Read only the two fields we wrote. Never source deployment.json or .env.
+load_state() {
+    state=$(cat "$STATE")
+    mode=$(printf '%s\n' "$state" | sed -nE 's/.*"mode"[[:space:]]*:[[:space:]]*"(docker|native)".*/\1/p')
+    installed=$(printf '%s\n' "$state" | sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([0-9.]+)".*/\1/p')
+    case $mode in docker|native) ;; *) die "无法识别已安装的部署方式。";; esac
+    valid_version "$installed" || die "无法识别已安装的版本。"
+}
+
+run_action() {
+    work='' apt_work='' staged='' rollback='' tty_mode=''
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 141' PIPE
+    case $command_name in
+        check) check_environment; return ;;
+        help) usage; return ;;
+        install)
+            [ ! -f "$STATE" ] || die "已安装，请用 ggg update 更新。"
+            directory=${directory:-$bundle}
+            if [ -z "$mode" ]; then select_install_mode || return 0; fi ;;
+    esac
+    case $command_name in
+        status|admin|doctor|logs) ;;
+        *)
+            need flock
+            mkdir -p "$ROOT"
+            exec 9>"$ROOT/manager.lock"
+            flock -n 9 || die "另一个 ggg 操作正在进行，请稍后重试。"
+            work=$(mktemp -d "$ROOT/.ggg.XXXXXXXX") ;;
+    esac
+    if [ -n "$selected" ] && [ ! -f "$STATE" ]; then die "安装信息已变更，请重新打开 ggg。"; fi
+    if [ -f "$STATE" ]; then
+        load_state
+        [ -z "$selected" ] || [ "$selected" = "$state" ] || die "安装信息已变更，请重新打开 ggg。"
+        manage
+    elif [ "$command_name" = install ]; then
+        install_gateway
+    else
+        die "未检测到 ggg 管理的安装，请先运行 ggg install。"
+    fi
+}
+
+menu_loop() {
+    in_menu=yes
+    [ "$interactive" = yes ] || die "请在终端运行 ggg 打开主菜单，或使用 ggg --help 查看命令。"
+    while :; do
+        choose_operation
+        if [ "$command_name" = exit ]; then return 0; fi
+        say
+        # Each operation owns its lock, temporary files and rollback trap.
+        # Keep errexit in the child even when an action fails. Ctrl+C ends
+        # a log stream (or cancels an action) without killing the menu.
+        trap ':' INT
+        set +e
+        ( set -e; run_action )
+        result=$?
+        set -e
+        trap - INT
+        case $result in 129|143) exit "$result" ;; esac
+        say
+    done
+}
+
+main() {
+    parse_args "$@"
+    [ "$(uname -s)" = Linux ] || die "ggg 仅支持 Linux。"
+    if [ "$(id -u)" != 0 ]; then
+        if [ "$0" = "$MANAGER" ] && command -v sudo >/dev/null; then exec sudo -- "$MANAGER" "$@"; fi
+        die "请用 sudo 或 root 运行 ggg。"
+    fi
+    # Keep ad hoc settings from overriding the managed project's .env.
+    for name in $(env | sed -nE 's/^((GG_|COMPOSE_)[A-Za-z0-9_]*)=.*/\1/p'); do unset "$name"; done
+    export GG_MANAGED=1
+    compose_file=$COMPOSE
+    limit='' selected='' in_menu=no
+    open_terminal
+    find_bundle
+    init_colors
+    if [ -z "$command_name" ]; then
+        menu_loop
+    else
+        run_action
+    fi
+}
+
+main "$@"

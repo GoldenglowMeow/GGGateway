@@ -26,6 +26,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -42,6 +43,524 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class LocalGatewayTest {
+    @Test fun unspecifiedGeminiFeedbackKeepsDisconnectWatchUntilStop() = runBlocking {
+        for (feedback in listOf(false, true)) {
+            val unblock = CountDownLatch(1)
+            try {
+                fixture(listOf(Account(label = "fixture", signedIn = true)),
+                    settings = { it.copy(keepReceiving = true) },
+                    onGenerationExchange = { exchange ->
+                        exchange.sendResponseHeaders(200, 0)
+                        runCatching {
+                            exchange.responseBody.use { stream ->
+                                val first = kotlinx.serialization.json.JsonArray(frame("first", null).toMutableList().apply {
+                                    if (feedback) this[1] = wireList(value(0))
+                                })
+                                stream.write((")]}'\n[[" + first + ",").toByteArray())
+                                stream.flush()
+                                unblock.await(12, TimeUnit.SECONDS)
+                                stream.write((frame("tail", 1, Usage(3, 5, 0, 0, 0, 8)).toString() + "]]").toByteArray())
+                            }
+                        }
+                        true
+                    },
+                ) { service ->
+                    val body = """{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"""
+                    Socket("127.0.0.1", service.port).use { peer ->
+                        peer.soTimeout = 5_000
+                        service.sendRaw(peer, "POST", "/v1beta/models/pg-gemini-4-neon:streamGenerateContent?alt=sse",
+                            listOf("Content-Type: application/json", "Content-Length: ${body.length}", "Connection: close"), body)
+                        val reader = peer.getInputStream().bufferedReader()
+                        val line = reader.lineSequence().first { "first" in it }
+                        assertEquals(feedback, "BLOCK_REASON_UNSPECIFIED" in line)
+                        assertFalse("finishReason" in line)
+                    }
+                    withTimeout(4_000) { service.gateway.replay.receiving.first { it.size == 1 } }
+                    unblock.countDown()
+                    val record = service.finishedCall()
+                    assertEquals(499, record.httpStatus)
+                    assertTrue(record.responseSaved)
+                    assertEquals("STOP", record.clientFinishReason)
+                    val playable = assertNotNull(service.captures.detail(record.id)).replayBody()
+                    assertContains(playable, "tail")
+                    assertContains(playable, "STOP")
+                }
+            } finally { unblock.countDown() }
+        }
+    }
+
+    @Test fun disconnectDuringValidationLeavesReplayForNextCall() = runBlocking {
+        fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
+            val replay = service.gateway.replay
+            val endpoint = "/v1/chat/completions"
+            assertEquals(200, service.request(endpoint, chat).statusCode())
+            val original = service.finishedCall()
+            val id = assertNotNull(original.captureId)
+            val body = chat.replace("\"hi\"", "\"" + "x".repeat(2 * 1024 * 1024) + "\"")
+            replay.arm(replay.preview(id))
+            Socket("127.0.0.1", service.port).use { peer ->
+                service.sendRaw(peer, "POST", endpoint, listOf("Content-Type: application/json", "Content-Length: ${body.length}", "Connection: close"), body)
+            }
+            val record = withTimeout(12_000) {
+                service.invocations.visible.first { rows -> rows.values.any { it.id != original.id && it.status != InvocationStatus.ACTIVE } }
+                    .values.single { it.id != original.id && it.status != InvocationStatus.ACTIVE }
+            }
+            assertEquals(499, record.httpStatus)
+            assertNull(record.replayOf)
+            assertEquals(id, replay.pending.value?.source?.id)
+            assertEquals(200, service.request(endpoint, chat).statusCode())
+            assertNull(replay.pending.value)
+            assertEquals(1, service.upstreamRequests.get())
+        }
+    }
+
+    private suspend fun stopAfterDisconnect(stream: Boolean) {
+        val sent = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fixture(listOf(Account(label = "fixture", signedIn = true)),
+            settings = { it.copy(keepReceiving = true) },
+            generationReply = {
+                sent.countDown()
+                release.await(10, TimeUnit.SECONDS)
+                200 to batch(frame("late", 1))
+            }) { service ->
+            val replay = service.gateway.replay
+            try {
+                Socket("127.0.0.1", service.port).use { peer ->
+                    service.sendChat(peer, stream)
+                    assertTrue(sent.await(7, TimeUnit.SECONDS))
+                }
+                withTimeout(3_000) { replay.receiving.first { it.size == 1 } }
+                service.gateway.stop()
+            } finally { release.countDown() }
+            val record = service.finishedCall()
+            assertEquals(499, record.httpStatus)
+            assertEquals(InvocationStatus.CANCELLED, record.status)
+            assertTrue(record.events.any { it.title == "本地服务已停止" })
+            assertFalse(record.responseSaved)
+            assertTrue(replay.receiving.value.isEmpty())
+        }
+    }
+
+    @Test fun stoppingServicePreservesDetachedStatus() = runBlocking {
+        stopAfterDisconnect(stream = true)
+        stopAfterDisconnect(stream = false)
+    }
+
+    @Test fun detachedFailuresNeverCompleteAndStillChargeQuotaAndCooldowns() = runBlocking {
+        val limit = wire(4 to value("GenerateRequestsPerProjectPerUserPerModelPerDay"),
+            5 to wireList(wireList(value("model"), value("gemini-4-neon"))))
+        val detail = wireList(value("type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"),
+            wire(28 to wireList(wireList(limit))))
+        val daily = wireList(value(8), value("Quota exceeded"), wireList(detail))
+        for ((stream, reply) in listOf(
+            true to (500 to """{"error":{"message":"temporary failure"}}"""),
+            true to (200 to (")]}'\n[[" + frame("part-only", null) + ",")),
+            true to (200 to batch(frame("first round", 22), frame(null, null, checkpoint = "checkpoint"))),
+            false to (429 to """{"error":{"message":"rate exceeded"}}"""),
+            true to (200 to wireList(daily).toString()),
+        )) {
+            val sent = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val first = Account(label = "first", signedIn = true)
+            fixture(listOf(first, Account(label = "second", signedIn = true)),
+                settings = { it.copy(keepReceiving = true, autoRetry = true, retryIntervalMs = 0) },
+                generationReply = {
+                    sent.countDown()
+                    release.await(8, TimeUnit.SECONDS)
+                    reply
+                }) { service ->
+                try {
+                    Socket("127.0.0.1", service.port).use { peer ->
+                        service.sendChat(peer, stream)
+                        assertTrue(sent.await(5, TimeUnit.SECONDS))
+                    }
+                    withTimeout(4_000) { service.gateway.replay.receiving.first { it.size == 1 } }
+                } finally { release.countDown() }
+                val record = service.finishedCall()
+                assertEquals(499, record.httpStatus)
+                assertFalse(record.responseSaved)
+                assertEquals(1, service.upstreamRequests.get())
+                val traffic = assertNotNull(service.captures.detail(record.id))
+                assertFalse(traffic.summary.responseSaved)
+                assertFalse("[DONE]" in traffic.clientRawResponse)
+                assertFailsWith<GatewayFailure> { service.gateway.replay.preview(record.id) }
+                if (reply.first == 429 || "Quota exceeded" in reply.second) {
+                    val account = assertNotNull(service.state.account(first.id))
+                    assertEquals(1, account.failures)
+                    assertNotNull(account.cooldown("gemini-4-neon"))
+                    assertContains(record.error.orEmpty(), "429")
+                    if ("Quota exceeded" in reply.second) assertTrue(record.quotaAttempts.orEmpty().any { it.hitRequestLimit })
+                }
+            }
+        }
+    }
+
+    private suspend fun Fixture.finishedCall() = withTimeout(5_000) {
+        invocations.visible.first { rows -> rows.values.any { it.status != InvocationStatus.ACTIVE } }
+            .values.single { it.status != InvocationStatus.ACTIVE }
+    }
+
+    @Test fun queuedCallIsCancelledBeforeAnUpstreamSlotOpens() = runBlocking {
+        val started = CountDownLatch(1)
+        val unblock = CountDownLatch(1)
+        fixture(listOf(Account(label = "fixture", signedIn = true)), settings = { it.copy(keepReceiving = true) },
+            generationReply = {
+                started.countDown()
+                unblock.await(12, TimeUnit.SECONDS)
+                200 to batch(frame("ok", 1))
+            }) { service ->
+            val dispatcher = service.gateway.upstream.http.dispatcher
+            dispatcher.maxRequestsPerHost = 1
+            Socket("127.0.0.1", service.port).use { first ->
+                try {
+                    service.sendChat(first, stream = false)
+                    assertTrue(started.await(5, TimeUnit.SECONDS))
+                    Socket("127.0.0.1", service.port).use { queued ->
+                        service.sendChat(queued, stream = false)
+                        withTimeout(4_000) {
+                            while (dispatcher.queuedCallsCount() == 0) delay(50)
+                        }
+                    }
+                    assertEquals(499, service.finishedCall().httpStatus)
+                    assertTrue(service.gateway.replay.receiving.value.isEmpty())
+                } finally { unblock.countDown() }
+                first.soTimeout = 5_000
+                assertContains(first.getInputStream().bufferedReader().readText(), "ok")
+            }
+            assertEquals(1, service.upstreamRequests.get())
+        }
+    }
+
+    @Test fun oversizedStagedRequestCannotKeepReceiving() = runBlocking {
+        oversizedCapture(chat + " ".repeat(1024 * 1024), 1)
+    }
+
+    @Test fun detachedBudgetIncludesRedactedWire() = runBlocking {
+        val body = chat.replace("\"hi\"", "\"" + "a".repeat(3 * 1024 * 1024) + "\"")
+        oversizedCapture(body, 5)
+    }
+
+    private suspend fun oversizedCapture(body: String, limitMB: Int) {
+        val sent = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fixture(listOf(Account(label = "fixture", signedIn = true)),
+            settings = { it.copy(keepReceiving = true, captureLimitMB = limitMB) },
+            generationReply = {
+                sent.countDown()
+                release.await(10, TimeUnit.SECONDS)
+                200 to batch(frame("late", 1))
+            }) { service ->
+            try {
+                Socket("127.0.0.1", service.port).use { peer ->
+                    service.sendRaw(peer, "POST", "/v1/chat/completions",
+                        listOf("Content-Type: application/json", "Content-Length: ${body.length}", "Connection: close"), body)
+                    assertTrue(sent.await(5, TimeUnit.SECONDS))
+                }
+                val call = service.finishedCall()
+                assertEquals(499, call.httpStatus)
+                assertNull(call.captureId)
+                assertTrue(service.gateway.replay.receiving.value.isEmpty())
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun detachedResponseStopsAtCaptureLimitBeforeUpstreamEof() = runBlocking {
+        for (stream in listOf(true, false)) {
+            val sent = CountDownLatch(1)
+            val write = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            fixture(listOf(Account(label = "fixture", signedIn = true)), settings = { it.copy(keepReceiving = true) },
+                onGenerationExchange = { exchange ->
+                    sent.countDown()
+                    write.await(8, TimeUnit.SECONDS)
+                    exchange.sendResponseHeaders(200, 0)
+                    runCatching {
+                        exchange.responseBody.use { out ->
+                            out.write((")]}'\n[[" + frame("x".repeat(CAPTURE_FIELD_LIMIT + 1), null) + ",").toByteArray())
+                            out.flush()
+                            release.await(10, TimeUnit.SECONDS)
+                        }
+                    }
+                    true
+                }) { service ->
+                try {
+                    Socket("127.0.0.1", service.port).use { peer ->
+                        service.sendChat(peer, stream)
+                        assertTrue(sent.await(5, TimeUnit.SECONDS))
+                    }
+                    withTimeout(4_000) { service.gateway.replay.receiving.first { it.size == 1 } }
+                    write.countDown()
+                    val call = service.finishedCall()
+                    assertEquals(499, call.httpStatus)
+                    assertFalse(call.responseSaved)
+                    assertTrue(service.gateway.replay.receiving.value.isEmpty())
+                } finally { write.countDown(); release.countDown() }
+            }
+        }
+    }
+
+    @Test fun regionPauseKeepsLocalReplayButRefusesOtherGenerations() = runBlocking {
+        fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
+            val replay = service.gateway.replay
+            val endpoint = "/v1/chat/completions"
+            val body = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}]}"""
+            val original = service.request(endpoint, body)
+            val id = assertNotNull(service.finishedCall().captureId)
+            service.state.update { it.copy(regionPause = "region paused") }
+            replay.arm(replay.preview(id))
+            val mismatch = service.request(endpoint, body.dropLast(1) + ""","stream":true}""")
+            assertEquals(403, mismatch.statusCode())
+            assertContains(mismatch.body(), "region paused")
+            assertEquals(id, replay.pending.value?.source?.id)
+            assertEquals(original.body(), service.request(endpoint, body).body())
+            assertNull(replay.pending.value)
+            assertEquals(1, service.upstreamRequests.get())
+        }
+    }
+
+    @Test fun responseStatusControlsReplayForBothDeliveries() = runBlocking {
+        for (stream in listOf(false, true)) for (reason in listOf(10, 2)) {
+            fixture(listOf(Account(label = "fixture", signedIn = true)),
+                generationReply = { 200 to batch(frame("hello", reason)) }) { service ->
+                val body = """{"model":"pg-gemini-4-neon","input":"hi","stream":$stream}"""
+                val result = service.request("/v1/responses", body)
+                assertEquals(200, result.statusCode())
+                val record = service.finishedCall()
+                val source = assertNotNull(service.captures.detail(record.id)).summary
+                assertEquals(reason == 2, source.responseSaved)
+                assertEquals(source.responseSaved, record.responseSaved)
+                if (reason == 10) {
+                    assertContains(result.body(), "\"status\":\"failed\"")
+                    assertFailsWith<GatewayFailure> { service.gateway.replay.preview(record.id) }
+                } else {
+                    val preview = service.gateway.replay.preview(record.id)
+                    assertEquals("hello", preview.excerpt)
+                    service.gateway.replay.arm(preview)
+                    assertEquals(result.body(), service.request("/v1/responses", body).body())
+                    assertEquals(1, service.upstreamRequests.get())
+                }
+            }
+        }
+    }
+
+    @Test fun replayUsesSavedClientBytesOnceAndNeverRecaptures() = runBlocking {
+        fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
+            val replay = service.gateway.replay
+            val chat = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"first"}]}"""
+            val typed = """{"model":"pg-gemini-4-neon","input":"first","stream":true}"""
+            val native = """{"contents":[{"parts":[{"text":"first"}]}]}"""
+            val path = "/v1beta/models/pg-gemini-4-neon:streamGenerateContent"
+            for ((endpoint, payload) in listOf(
+                "/v1/chat/completions" to chat, "/v1/responses" to typed, "/v1beta/interactions" to typed,
+                path to native, "$path?alt=sse" to native,
+            )) {
+                val before = service.captures.summaries.value.map { it.id }.toSet()
+                val original = service.request(endpoint, payload)
+                assertEquals(200, original.statusCode())
+                val source = withTimeout(5000) {
+                    service.captures.summaries.first { list -> list.any { it.id !in before && it.category == CaptureCategory.CHAT } }
+                }.first { it.id !in before && it.category == CaptureCategory.CHAT }
+                val preview = replay.preview(source.id)
+                replay.arm(preview)
+                val count = service.upstreamRequests.get()
+                assertEquals(401, service.request(endpoint, payload, key = "invalid").statusCode())
+                val result = service.request(endpoint, payload.replace("first", "different"))
+                assertEquals(original.body(), result.body())
+                assertEquals(count, service.upstreamRequests.get())
+                assertNull(replay.pending.value)
+                withTimeout(5000) { service.invocations.revision.first {
+                    service.invocations.query(0).any { it.replayOf == source.id && it.status == InvocationStatus.SUCCESS }
+                } }
+                assertEquals(1, service.captures.summaries.value.count { it.id !in before && it.category == CaptureCategory.CHAT })
+            }
+        }
+    }
+
+    @Test fun disconnectedGenerationCanBeRecoveredButIsStillRecordedAs499() = runBlocking {
+        for (stream in listOf(true, false)) {
+            val sent = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            fixture(listOf(Account(label = "fixture", signedIn = true)), settings = { it.copy(keepReceiving = true) },
+                generationReply = {
+                    sent.countDown()
+                    release.await(6, TimeUnit.SECONDS)
+                    200 to batch(frame("late", 1))
+                }) { service ->
+                Socket("127.0.0.1", service.port).use { peer ->
+                    service.sendChat(peer, stream)
+                    assertTrue(sent.await(5, TimeUnit.SECONDS))
+                }
+                val replay = service.gateway.replay
+                try { withTimeout(4000) { replay.receiving.first { it.size == 1 } } } finally { release.countDown() }
+                val record = withTimeout(5000) { service.captures.summaries.first { list ->
+                    list.any { it.category == CaptureCategory.CHAT }
+                } }.first { it.category == CaptureCategory.CHAT }
+                assertEquals(499, record.httpStatus)
+                assertTrue(record.responseSaved)
+                assertContains(replay.preview(record.id).excerpt, "late")
+                assertTrue(replay.receiving.value.isEmpty())
+            }
+        }
+    }
+
+    @Test fun detachInMiddleOfSseAndStopFromDetails() = runBlocking {
+        for ((manual, upstreamInterrupted) in listOf(false to false, true to false, false to true)) {
+            val resume = CountDownLatch(1)
+            try {
+                fixture(listOf(Account(label = "remote", signedIn = true)), settings = { it.copy(keepReceiving = true) },
+                    onGenerationExchange = { exchange ->
+                        exchange.sendResponseHeaders(200, 0)
+                        runCatching {
+                            exchange.responseBody.use { stream ->
+                                stream.write((")]}'\n[[" + frame("part-one", null) + ",").toByteArray())
+                                stream.flush()
+                                resume.await(10, TimeUnit.SECONDS)
+                                if (!upstreamInterrupted) stream.write((frame("part-two", 1).toString() + "]]").toByteArray())
+                            }
+                        }
+                        true
+                    }) { service ->
+                    Socket("127.0.0.1", service.port).use { peer ->
+                        peer.soTimeout = 5_000
+                        service.sendChat(peer, true)
+                        val input = peer.getInputStream().bufferedReader()
+                        assertTrue(input.lineSequence().any { "part-one" in it })
+                    }
+                    val replay = service.gateway.replay
+                    val id = withTimeout(4000) { replay.receiving.first { it.isNotEmpty() } }.single()
+                    if (manual) replay.stopReceiving(id) else resume.countDown()
+                    val record = withTimeout(5000) { service.captures.summaries.first { records -> records.any { it.id == id } } }
+                        .single { it.id == id }
+                    resume.countDown()
+                    assertEquals(499, record.httpStatus)
+                    assertTrue(replay.receiving.value.isEmpty())
+                    if (manual || upstreamInterrupted) {
+                        assertFalse(record.responseSaved)
+                        val partial = assertNotNull(service.captures.detail(id)).clientRawResponse
+                        assertContains(partial, "part-one")
+                        assertFalse("[DONE]" in partial)
+                        assertFailsWith<GatewayFailure> { replay.preview(id) }
+                    } else {
+                        val raw = replay.read(record)
+                        assertContains(raw, "part-one")
+                        assertContains(raw, "part-two")
+                        assertTrue(raw.endsWith("data: [DONE]\n\n"))
+                    }
+                }
+            } finally { resume.countDown() }
+        }
+    }
+
+    @Test fun replayRejectsOldIncompleteAndRevokedKeys() = runBlocking {
+        fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
+            val replay = service.gateway.replay
+            val endpoint = "/v1/chat/completions"
+            val body = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}]}"""
+            assertEquals(200, service.request(endpoint, body).statusCode())
+            val source = withTimeout(5000) { service.captures.summaries.first { list -> list.any { it.category == CaptureCategory.CHAT } } }
+                .first { it.category == CaptureCategory.CHAT }
+            val traffic = assertNotNull(service.captures.detail(source.id))
+            assertFailsWith<GatewayFailure> { traffic.copy(summary = source.copy(keyVersion = null, responseSaved = false)).replayBody() }
+            assertFailsWith<GatewayFailure> { traffic.copy(clientRawResponse = "..." + TRUNCATION).replayBody() }
+            val item = replay.preview(source.id)
+            replay.arm(item)
+            val token = assertNotNull(replay.pending.value).token
+            assertFailsWith<GatewayFailure> { replay.arm(item) }
+            val old = service.state.snapshot.config.accessKeys.single()
+            service.state.update { it.copy(config = it.config.withAccessKeys(listOf(old.copy(name = "renamed")))) }
+            withTimeout(3000) { replay.pending.first { it?.keyName == "renamed" } }
+            assertEquals(token, replay.pending.value?.token)
+            service.state.update { it.copy(config = it.config.withAccessKeys(listOf(old.copy(value = LocalApiKey.generate())))) }
+            withTimeout(3000) { replay.pending.first { it == null } }
+            assertFailsWith<GatewayFailure> { replay.preview(source.id) }
+        }
+    }
+
+    @Test fun largeTypedEventsPreserveJsonAndTheCapture() = runBlocking {
+        val text = "猫🐈\"\n".repeat(8_000)
+        fixture(listOf(Account(label = "fixture", signedIn = true)), generationOutput = text) { service ->
+            val reply = service.request("/v1/responses", """{"model":"pg-gemini-4-neon","input":"hi","stream":true}""")
+            assertEquals(200, reply.statusCode())
+            val events = reply.body().lineSequence().filter { it.startsWith("data: ") }.map { parseJson(it.removePrefix("data: ")) }.toList()
+            assertEquals(text, events.single { it["type"].text == "response.output_text.delta" }["delta"].text)
+            assertEquals(text, events.last()["response"]["output"][0]["content"][0]["text"].text)
+            withTimeout(5000) { service.invocations.revision.first { it >= 1L } }
+            val record = service.invocations.query(0).single()
+            assertEquals(reply.body(), service.captures.detail(assertNotNull(record.captureId))?.clientRawResponse)
+        }
+    }
+
+    @Test fun interactionGenerationErrorsKeepHttpStatusUntilTheFirstOutput() = runBlocking {
+        val attempt = AtomicInteger()
+        fixture(listOf(Account(label = "fixture", signedIn = true)), generationReply = {
+            when (attempt.incrementAndGet()) {
+                1 -> 200 to batch(frame(null, 3))
+                2 -> 200 to batch(frame(null, 10))
+                else -> 200 to batch(frame("partial", null), frame(null, 10))
+            }
+        }) { service ->
+            val body = """{"model":"pg-gemini-4-neon","input":"hi"}"""
+            val stream = body.dropLast(1) + ""","stream":true}"""
+            val blocked = service.request("/v1/interactions", body)
+            assertEquals(400, blocked.statusCode())
+            assertEquals("safety", parseJson(blocked.body())["error"]["code"].text)
+            val malformed = service.request("/v1beta/interactions", stream)
+            assertEquals(502, malformed.statusCode())
+            assertEquals("malformed_function_call", parseJson(malformed.body())["error"]["code"].text)
+            val partial = service.request("/v1/interactions", stream)
+            assertEquals(200, partial.statusCode())
+            assertContains(partial.body(), "event: error\n")
+            assertContains(partial.body(), "malformed_function_call")
+            assertFalse("interaction.completed" in partial.body())
+            assertTrue(partial.body().endsWith("event: done\ndata: [DONE]\n\n"))
+        }
+    }
+
+    @Test fun statelessRoutesShareGatewayDeliveryAndRecords() = runBlocking {
+        fixture(listOf(Account(label = "fixture", signedIn = true))) { service ->
+            val body = """{"model":"models/pg-gemini-4-neon","input":"hi","store":false}"""
+            val stream = body.dropLast(1) + ""","stream":true}"""
+            val blocked = service.request("/v1/interactions", body.replace("false", "true"))
+            assertEquals(400, blocked.statusCode())
+            assertEquals("invalid_request", parseJson(blocked.body())["error"]["code"].text)
+            val legacy = service.request("/v1beta/interactions", body, extraHeaders = mapOf("Api-Revision" to "2026-05-07"))
+            assertEquals(400, legacy.statusCode())
+            assertContains(legacy.body(), "steps")
+            assertEquals(400, service.request("/v1/responses", """{"input":"hi"}""").statusCode())
+            assertEquals(0, service.upstreamRequests.get())
+            val sync = service.request("/v1/responses", body)
+            assertEquals(200, sync.statusCode())
+            assertEquals("fixture output", parseJson(sync.body())["output"][0]["content"][0]["text"].text)
+            val interactions = service.request("/v1beta/interactions", body)
+            assertEquals("fixture output", parseJson(interactions.body())["steps"][0]["content"][0]["text"].text)
+            val events = service.request("/api/v1/responses/", stream).body()
+            assertContains(events, "event: response.output_text.delta\ndata: ")
+            assertContains(events, "event: response.completed\n")
+            assertFalse("[DONE]" in events)
+            val steps = service.request("/v1/interactions", stream).body()
+            assertContains(steps, "event: step.delta\ndata: ")
+            assertTrue(steps.endsWith("event: done\ndata: [DONE]\n\n"))
+            withTimeout(5000) { service.invocations.revision.first { it >= 7L } }
+            val records = service.invocations.query(0).filter { it.httpStatus == 200 }
+            assertEquals(4, records.size)
+            assertEquals(setOf(ApiProtocol.RESPONSES, ApiProtocol.INTERACTIONS), records.map { it.protocol }.toSet())
+            assertTrue(records.all { it.clientFinishReason == "completed" && it.totalTokens == 18L })
+            val sent = service.upstreamRequests.get()
+            for (path in listOf("/v1/responses", "/v1/interactions", "/v1beta/interactions")) {
+                for (response in listOf(service.request("$path/old"), service.request("$path/old/cancel", body))) {
+                    assertEquals(404, response.statusCode(), path)
+                    val error = parseJson(response.body())["error"]
+                    if (path == "/v1/responses") {
+                        assertEquals("invalid_request_error", error["type"].text)
+                        assertEquals(null, error["code"].present)
+                    } else assertEquals("not_found", error["code"].text, path)
+                }
+            }
+            assertEquals(sent, service.upstreamRequests.get())
+        }
+    }
+
     @Test fun uptimeIsClearedWhenServiceStopsAndRecreatedOnRestart() = runBlocking {
         fixture(emptyList()) { service ->
             val firstStart = assertNotNull(service.gateway.runningSince.value)
@@ -109,7 +628,7 @@ class LocalGatewayTest {
                 extraHeaders = mapOf("Access-Control-Request-Private-Network" to "true"),
             )
             assertEquals(204, pnaPreflight.statusCode())
-            assertEquals("https://example.github.io", pnaPreflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+            assertEquals("*", pnaPreflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
             assertEquals("true", pnaPreflight.headers().firstValue("Access-Control-Allow-Private-Network").orElse(""))
             val sameOriginPna = service.request(
                 "/v1/models",
@@ -121,12 +640,11 @@ class LocalGatewayTest {
             assertTrue(sameOriginPna.headers().firstValue("Access-Control-Allow-Private-Network").isEmpty)
             val nullPreflight = service.request("/v1/models", method = "OPTIONS", origin = "null")
             assertEquals(204, nullPreflight.statusCode())
-            assertEquals("null", nullPreflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+            assertEquals("*", nullPreflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
             val nullAuthorized = service.request("/v1/models", origin = "null")
             assertEquals(200, nullAuthorized.statusCode())
-            assertEquals("null", nullAuthorized.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+            assertEquals("*", nullAuthorized.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
             assertEquals(401, service.request("/v1/models", key = null, origin = "null").statusCode())
-            assertEquals(403, service.request("/v1/models", origin = "file:///tmp/test.html").statusCode())
             val missing = service.request("/v1/chat/completions", key = null)
             assertEquals(401, missing.statusCode())
             assertContains(missing.body(), "authentication_error")
@@ -134,6 +652,27 @@ class LocalGatewayTest {
             assertEquals(404, service.request("/__debug/logs").statusCode())
             assertEquals(404, service.request("/__debug/captures").statusCode())
             assertEquals(403, service.requestStatusWithHost("/v1/models", "192.168.1.23:${service.port}"))
+        }
+    }
+
+    @Test fun wildcardCorsAllowsPreflightButStillRequiresApiKey() = runBlocking {
+        fixture(emptyList()) { service ->
+            for (origin in listOf("capacitor://localhost", "ionic://localhost", "custom://app.example:8888", "file:///tmp/test.html")) {
+                val preflight = service.request(
+                    "/v1/chat/completions", method = "OPTIONS", key = null, origin = origin,
+                    extraHeaders = mapOf("Access-Control-Request-Method" to "POST", "Access-Control-Request-Headers" to "authorization,content-type"),
+                )
+                assertEquals(204, preflight.statusCode())
+                assertContains(preflight.headers().firstValue("Access-Control-Allow-Headers").orElse(""), "Authorization")
+                val denied = service.request("/v1/models", key = null, origin = origin)
+                assertEquals(401, denied.statusCode())
+                val authorized = service.request("/v1/models", origin = origin)
+                assertEquals(200, authorized.statusCode())
+                for (response in listOf(preflight, denied, authorized)) {
+                    assertEquals(listOf("*"), response.headers().allValues("Access-Control-Allow-Origin"))
+                    assertTrue(response.headers().firstValue("Access-Control-Allow-Credentials").isEmpty)
+                }
+            }
         }
     }
 
@@ -244,6 +783,9 @@ class LocalGatewayTest {
             assertEquals(body.take(24_000), preview.traffic.clientRequestBody)
             val detail = assertNotNull(service.captures.detail(id))
             assertEquals(id, detail.summary.id)
+            val record = assertNotNull(service.invocations.detail(assertNotNull(detail.summary.invocationId)))
+            assertEquals(detail.summary.durationMs, record.durationMs)
+            assertEquals(record.durationMs, record.events.last().offsetMs)
             assertEquals(body, detail.clientRequestBody)
             assertTrue(-1 in preview.truncatedWireIndices)
             assertContains(detail.upstreamWireBody, image)
@@ -286,14 +828,103 @@ class LocalGatewayTest {
         }
     }
 
-    @Test fun retryBudgetIsSharedAcrossAccounts() = runBlocking {
+    @Test fun rejectedPreludeIsIsolatedFromTheSuccessfulAccount() = runBlocking {
+        val first = Account(label = "first", signedIn = true)
+        val second = Account(label = "next", signedIn = true)
+        for (prefix in listOf("", "[null,null,[900,100,1000]]")) {
+            fixture(listOf(first, second), generationReply = { cookie ->
+                if ("fixture-first" in cookie) 200 to """[[$prefix],[14,"Unavailable"]]"""
+                else 200 to batch(frame("ok", 1, Usage(10, 4, 0, 0, 0, 14)))
+            }) { service ->
+                val reply = service.request("/v1/chat/completions", chat)
+                assertEquals(200, reply.statusCode())
+                assertEquals(14, parseJson(reply.body())["usage"]["total_tokens"].integer)
+                withTimeout(5_000) { service.invocations.revision.first { it > 0 } }
+                val record = service.invocations.query(0).single()
+                val attempts = record.quotaAttempts.orEmpty()
+                assertEquals(2, attempts.size)
+                assertEquals(prefix.isNotEmpty(), attempts[0].countedCall)
+                assertEquals(if (prefix.isEmpty()) 0L else 1_000L, attempts[0].tokens)
+                assertEquals(14L, attempts[1].tokens)
+            }
+        }
+    }
+
+    @Test fun customPolicyCapsAllAttemptsIncludingRefresh() = runBlocking {
+        val accounts = listOf(Account(signedIn = true, label = "a"), Account(signedIn = true, label = "b"))
+        fixture(accounts, settings = { it.copy(autoRetry = true, retryCount = 3, retryIntervalMs = 0,
+            retryPolicy = RetryPolicy(maxAttempts = 2)) },
+            generationReply = { 401 to """{"error":{"message":"unauthorized"}}""" }) { service ->
+            assertEquals(401, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals(2, service.upstreamRequests.get())
+            withTimeout(5_000) { service.invocations.revision.first { it > 0 } }
+            val record = service.invocations.query(0).single()
+            assertEquals(1, record.refreshCount)
+            assertEquals(0, record.retryCount)
+            assertEquals(0, record.switchCount)
+        }
+    }
+
+    @Test fun sharedRetryExchanges() = runBlocking {
+        val cases = checkNotNull(javaClass.getResourceAsStream("/retry-exchanges.json")).bufferedReader().use { parseJson(it.readText()).items }
+        val accounts = listOf("A", "B").map { Account(label = it, signedIn = true) }
+        for (row in cases) {
+            val name = checkNotNull(row["name"].text)
+            val path = checkNotNull(row["accounts"].text)
+            val sent = StringBuffer()
+            val ports = ConcurrentHashMap.newKeySet<Int>()
+            val policy = row["rules"].fields.entries.fold(RetryPolicy(maxAttempts = row["limit"].integer ?: 0)) { policy, (k, v) ->
+                val action = when (v.text) {
+                    "return" -> RetryAction.RETURN
+                    "retry" -> RetryAction.RETRY
+                    "switch" -> RetryAction.SWITCH
+                    "retrySwitch" -> RetryAction.RETRY_SWITCH
+                    else -> error("Unknown test action")
+                }
+                policy.withRule(RetryCause.valueOf(k.uppercase()), action)
+            }
+            fixture(accounts, settings = { it.copy(autoRetry = true, retryCount = 1, retryIntervalMs = 0, retryPolicy = policy) },
+                onGenerationExchange = { exchange ->
+                    val cookie = exchange.requestHeaders.getFirst("Cookie").orEmpty()
+                    sent.append(accounts.first { cookie.contains("fixture-${it.label}") }.label)
+                    ports += exchange.remoteAddress.port
+                    val fail = sent.length <= (row["failures"].integer ?: 1)
+                    val code = if (fail) checkNotNull(row["http"].integer) else 200
+                    if (fail) row["after"].integer?.let { exchange.responseHeaders.add("Retry-After", it.toString()) }
+                    val bytes = (if (fail) row["body"].text.orEmpty() else batch(frame("ok", 1))).toByteArray()
+                    exchange.sendResponseHeaders(code, if (bytes.isEmpty()) -1L else bytes.size.toLong())
+                    exchange.responseBody.use { if (bytes.isNotEmpty()) it.write(bytes) }
+                    true
+                }) { service ->
+                val res = service.request("/v1/chat/completions", chat)
+                assertEquals(path, sent.toString(), name)
+                assertEquals(row["result"].integer, res.statusCode(), name)
+                withTimeout(5_000) { service.invocations.revision.first { it > 0 } }
+                val record = service.invocations.query(0).single()
+                assertEquals(res.statusCode(), record.httpStatus, name)
+                assertEquals(path.count { it == 'A' } - 1, record.retryCount, name)
+                assertEquals(path.count { it == 'B' }, record.switchCount, name)
+                if (res.statusCode() != 200 && (row["after"].integer ?: 0) > 60) {
+                    assertEquals(row["after"].integer.toString(), res.headers().firstValue("Retry-After").orElse(""), name)
+                }
+                val first = checkNotNull(service.state.account(accounts.first().id))
+                if (row["http"].integer == 404) assertTrue(first.cooldowns.isEmpty(), name)
+                if (name == "routing-stop") assertFalse(res.body().contains("model_not_found"), name)
+                if (row["http"].integer == 499) assertEquals(1, Regex("HTTP 499").findAll(res.body()).count(), name)
+                if (name == "421-new-connection") assertEquals(2, ports.size, name)
+                if (name == "verify-stop") assertNotNull(first.verification, name)
+            }
+        }
+    }
+
+    @Test fun retryBudgetResetsForEachAccount() = runBlocking {
         val accounts = listOf(Account(signedIn = true, label = "a"), Account(signedIn = true, label = "b"))
         fixture(accounts, settings = { it.copy(autoRetry = true, retryCount = 1, retryIntervalMs = 0) },
             generationReply = { 429 to """{"error":{"message":"Request limit per minute"}}""" }) { service ->
             assertEquals(429, service.request("/v1/chat/completions", chat).statusCode())
-            assertEquals(3, service.upstreamRequests.get())
+            assertEquals(4, service.upstreamRequests.get())
             withTimeout(5_000) { service.invocations.revision.first { it > 0 } }
-            assertEquals(1, service.invocations.query(0).single().retryCount)
+            assertEquals(2, service.invocations.query(0).single().retryCount)
         }
     }
 
@@ -327,6 +958,32 @@ class LocalGatewayTest {
             assertEquals(403, service.request("/v1/chat/completions", chat).statusCode())
             assertEquals(403, service.request("/v1/chat/completions", chat).statusCode())
             assertEquals(1, service.upstreamRequests.get())
+        }
+    }
+
+    @Test fun authDiagnosticsIdentifyTransportAndRetainBothAttemptsWithoutCaptures() = runBlocking {
+        val account = Account(signedIn = true, label = "private-label", tier = AccountTier.PRO)
+        val message = "Request is missing required authentication credential. private-response"
+        val attempts = AtomicInteger()
+        fixture(listOf(account), settings = { it.copy(saveCaptures = false) }, generationReply = {
+            if (attempts.incrementAndGet() == 1) 401 to """{"error":{"message":"$message"}}"""
+            else 200 to """[,[16,"$message"]]"""
+        }) { service ->
+            assertEquals(401, service.request("/v1/chat/completions", chat).statusCode())
+            assertEquals(2, attempts.get())
+            val filter = RuntimeLogFilter(term = "认证诊断")
+            val entries = service.logs.page(null, filter = filter).filter { "GenerateContent 401" in it.message }.reversed()
+            assertEquals(2, entries.size)
+            assertTrue("来源=HTTP 401" in entries[0].message && "attempt=1 round=1 refresh=false" in entries[0].message)
+            assertTrue("来源=HTTP 200 后收到 RPC 16" in entries[1].message && "attempt=2 round=1 refresh=true" in entries[1].message)
+            assertEquals(entries.first().message.substringBefore("认证诊断"), entries.last().message.substringBefore("认证诊断"))
+            for (entry in entries) {
+                assertEquals(LogLevel.WARN, entry.level)
+                for (field in listOf("类型=missing", "signMs=", "sessionMs=", "sendMs=", "waitMs=", "receiveMs=", "firstReadMs=")) {
+                    assertTrue(field in entry.message, entry.message)
+                }
+                assertFalse("private" in entry.message || "fixture" in entry.message)
+            }
         }
     }
 
@@ -367,30 +1024,93 @@ class LocalGatewayTest {
     }
 
     @Test fun disablingActiveAccountSwitchesWithoutChargingItAFailure() = runBlocking {
-        val first = Account(label = "first", signedIn = true)
-        val second = Account(label = "second", signedIn = true)
-        val upstreamStarted = CompletableDeferred<Unit>()
-        val release = CountDownLatch(1)
-        fixture(listOf(first, second), generationReply = { cookie ->
-            if (cookie.contains("fixture-first")) {
-                upstreamStarted.complete(Unit)
-                release.await(5, TimeUnit.SECONDS)
-                502 to "Fixture first account ended"
-            } else 200 to batch(frame("second account", 1))
-        }) { service ->
-            val pending = async(Dispatchers.IO) { service.request("/v1/chat/completions", chat) }
-            try {
-                withTimeout(5_000) { upstreamStarted.await() }
-                service.state.updateAccount(first.id) { it.copy(enabled = false) }
-                service.gateway.upstream.cancelAccount(first.id)
-            } finally {
-                release.countDown()
+        for (reenable in listOf(false, true)) {
+            val first = Account(label = "first", signedIn = true)
+            val second = Account(label = "second", signedIn = true)
+            val upstreamStarted = CompletableDeferred<Unit>()
+            val nextStarted = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val count = AtomicInteger()
+            fixture(listOf(first, second), beforeSign = {
+                if (upstreamStarted.isCompleted) nextStarted.complete(Unit)
+            }, generationReply = {
+                if (count.incrementAndGet() == 1) {
+                    upstreamStarted.complete(Unit)
+                    release.await(10, TimeUnit.SECONDS)
+                    200 to batch(frame("old response", 1))
+                } else 200 to batch(frame("second account", 1))
+            }) { service ->
+                val pending = async(Dispatchers.IO) { service.request("/v1/chat/completions", chat) }
+                try {
+                    withTimeout(5_000) { upstreamStarted.await() }
+                    service.gateway.upstream.setAccountEnabled(first.id, false)
+                    if (reenable) service.gateway.upstream.setAccountEnabled(first.id, true)
+                    // The fixture only handles one HTTP response at a time.
+                    // B must be selected without waiting for A's first byte.
+                    withTimeout(5_000) { nextStarted.await() }
+                } finally {
+                    release.countDown()
+                }
+                val reply = pending.await()
+                assertEquals(200, reply.statusCode())
+                assertContains(reply.body(), "second account")
+                assertEquals(0, service.state.account(first.id)?.failures)
+                assertEquals(1, service.state.account(second.id)?.successes)
             }
-            val reply = pending.await()
-            assertEquals(200, reply.statusCode())
-            assertContains(reply.body(), "second account")
-            assertEquals(0, service.state.account(first.id)?.failures)
-            assertEquals(1, service.state.account(second.id)?.successes)
+        }
+    }
+
+    @Test fun thinkingSuffixSelectsOnlyCompatibleAccounts() = runBlocking {
+        val a = Account(label = "A", signedIn = true)
+        val b = Account(label = "B", signedIn = true)
+        fixture(listOf(a, b), benefitTierReply = { 200 to "[1]" }) { service ->
+            val model = "gemini-4-neon"
+            val full = CatalogModel(model, minimumTier = AccountTier.PRO, thinkingLevels = listOf("LOW", "HIGH", "XHIGH"))
+            val limited = full.copy(thinkingLevels = listOf("LOW", "HIGH"))
+            val req = chat.replace("neon", "neon-search-xhigh")
+            service.state.updateAccount(a.id) {
+                it.copy(models = listOf(full), cooldowns = mapOf(model to Cooldown(System.currentTimeMillis() + 60_000)))
+            }
+            service.state.updateAccount(b.id) { it.copy(models = listOf(limited)) }
+            assertEquals(429, service.request("/v1/chat/completions", req).statusCode())
+            service.gateway.upstream.setAccountEnabled(a.id, false)
+            assertEquals(404, service.request("/v1/chat/completions", req).statusCode())
+            assertEquals(0, service.upstreamRequests.get())
+            service.state.updateAccount(a.id) { it.copy(enabled = true, cooldowns = emptyMap(), models = listOf(limited)) }
+            service.state.updateAccount(b.id) { it.copy(models = listOf(full)) }
+            assertEquals(200, service.request("/v1/chat/completions", req).statusCode())
+            assertEquals(1, service.upstreamRequests.get())
+            assertEquals(1, service.state.account(b.id)?.successes)
+        }
+    }
+
+    @Test fun recoveredRetryDoesNotDoubleChargeOrLeaveTheDailyLimit() = runBlocking {
+        val model = "gemini-4-neon"
+        val a = Account(label = "A", signedIn = true)
+        val n = AtomicInteger()
+        val quota = wire(4 to value("GenerateRequestsPerProjectPerUserPerModelPerDay"),
+            5 to wireList(wireList(value("model"), value(model))))
+        val details = wireList(wireList(value("type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"),
+            wire(28 to wireList(wireList(quota)))))
+        val denial = wireList(value(8), value("Quota exceeded"), details)
+        val prelude = wireList(wireList(frame(null, 1, Usage(2, 1, total = 3))), wireList(value(14), value("Unavailable")))
+        fixture(listOf(a), benefitTierReply = { 200 to "[1]" }, settings = {
+            it.copy(autoRetry = true, retryCount = 2, retryIntervalMs = 5,
+                retryPolicy = RetryPolicy().withRule(RetryCause.DAILY, RetryAction.RETRY))
+        }, generationReply = {
+            when (n.incrementAndGet()) {
+                1 -> 200 to prelude.toString()
+                2 -> 429 to denial.toString()
+                else -> 200 to batch(frame("ok", 1, Usage(12, 7, total = 19)))
+            }
+        }) { service ->
+            assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())
+            val usage = ModelQuotaStore.aggregateUsage(listOf(service.finishedCall()))[a.id]!![model]!!
+            assertEquals(3, n.get())
+            assertEquals(1, usage.calls)
+            assertEquals(19L, usage.tokens)
+            assertTrue(usage.hitRequestLimit)
+            assertFalse(usage.hasUnrecoveredRequestLimit(0))
         }
     }
 
@@ -455,6 +1175,82 @@ class LocalGatewayTest {
                 assertEquals(503, record.httpStatus)
                 assertEquals(InvocationStatus.ERROR, record.status)
             }
+        }
+    }
+
+    @Test fun streamBufferOverflowBeforeHeadersIsLocal503WithoutRetrySwitchOrCooldown() = runBlocking {
+        val accounts = listOf(Account(label = "first", signedIn = true), Account(label = "second", signedIn = true))
+        fixture(accounts, streamLimitBytes = 1, settings = { it.copy(autoRetry = true, retryCount = 3, retryIntervalMs = 0) }) { service ->
+            val gem = """{"contents":[{"parts":[{"text":"hi"}]}]}"""
+            val openAi = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":true}"""
+            val paths = listOf("/v1/chat/completions" to openAi,
+                "/v1beta/models/pg-gemini-4-neon:streamGenerateContent?alt=sse" to gem,
+                "/v1beta/models/pg-gemini-4-neon:streamGenerateContent" to gem)
+            for ((path, body) in paths) {
+                val response = service.request(path, body)
+                assertEquals(503, response.statusCode(), response.body())
+                assertContains(response.body(), "本地响应缓冲区已满")
+            }
+            withTimeout(5000) { service.invocations.revision.first { it >= paths.size } }
+            assertEquals(paths.size, service.upstreamRequests.get())
+            val records = service.invocations.query(0)
+            assertEquals(paths.size, records.size)
+            for (record in records) {
+                assertEquals(503, record.httpStatus)
+                assertEquals(InvocationStatus.ERROR, record.status)
+                assertEquals(0, record.retryCount)
+                assertEquals(0, record.switchCount)
+                assertEquals(503, service.captures.detail(assertNotNull(record.captureId))?.summary?.httpStatus)
+            }
+            for (account in service.state.snapshot.accounts) {
+                assertEquals(0, account.failures)
+                assertTrue(account.cooldowns.isEmpty())
+                assertFalse(account.loginRequired)
+            }
+            assertEquals(200, service.request("/v1beta/models/pg-gemini-4-neon:generateContent", gem).statusCode())
+        }
+    }
+
+    @Test fun streamOverflowAfterFirstFrameReturnsProtocolErrorAndClosesUpstream() = runBlocking {
+        val allowOversized = CountDownLatch(1)
+        val upstreamClosed = CountDownLatch(1)
+        fixture(listOf(Account(label = "fixture", signedIn = true)), streamLimitBytes = 16_384,
+            onGenerationExchange = { exchange ->
+                exchange.sendResponseHeaders(200, 0)
+                try {
+                    exchange.responseBody.use { out ->
+                        out.write(("[[" + frame("visible-first", null) + ",").toByteArray())
+                        out.flush()
+                        check(allowOversized.await(5, TimeUnit.SECONDS))
+                        out.write((frame("x".repeat(12_000), null).toString() + ",").toByteArray())
+                        out.flush()
+                        val extra = (frame("tail", null).toString() + ",").repeat(500).toByteArray()
+                        repeat(500) { out.write(extra); out.flush() }
+                    }
+                } catch (_: java.io.IOException) {
+                    upstreamClosed.countDown()
+                }
+                true
+            }) { service ->
+            Socket("127.0.0.1", service.port).use { peer ->
+                peer.soTimeout = 7_000
+                service.sendChat(peer, stream = true)
+                val lines = peer.getInputStream().bufferedReader()
+                assertContains(lines.readLine(), "200")
+                while (true) {
+                    val line = lines.readLine() ?: error("stream closed before first content")
+                    if ("visible-first" in line) break
+                }
+                allowOversized.countDown()
+                val remaining = lines.readText()
+                assertContains(remaining, "本地响应缓冲区已满")
+                assertContains(remaining, "[DONE]")
+                assertFalse("tail" in remaining)
+            }
+            assertTrue(upstreamClosed.await(5, TimeUnit.SECONDS))
+            withTimeout(5000) { service.invocations.revision.first { it >= 1 } }
+            assertEquals(503, service.invocations.query(0).single().httpStatus)
+            assertEquals(1, service.upstreamRequests.get())
         }
     }
 
@@ -758,12 +1554,17 @@ class LocalGatewayTest {
             assertEquals(InvocationStatus.SUCCESS, record.status)
         }
 
+        for (keepReceiving in listOf(false, true)) checkGeminiTerminalClose(keepReceiving)
+    }
+
+    private suspend fun checkGeminiTerminalClose(keepReceiving: Boolean) {
         // 3) Gemini SSE client closes right after finishReason:"STOP" while upstream hangs before EOF:
         //    must cancel hanging upstream immediately AND still settle as 200 SUCCESS.
         val releaseUpstreamEof = CountDownLatch(1)
         try {
             fixture(
                 listOf(Account(label = "gemini-stop-close", signedIn = true)),
+                settings = { it.copy(keepReceiving = keepReceiving) },
                 onGenerationExchange = { exchange ->
                     exchange.sendResponseHeaders(200, 0)
                     runCatching {
@@ -807,6 +1608,12 @@ class LocalGatewayTest {
                 assertEquals(200, record.httpStatus, "Unexpected error=${record.error}")
                 assertEquals(InvocationStatus.SUCCESS, record.status)
                 assertEquals("STOP", record.clientFinishReason)
+                assertTrue(service.gateway.replay.receiving.value.isEmpty())
+                val capture = assertNotNull(service.captures.detail(record.id))
+                assertEquals(200, capture.summary.httpStatus)
+                assertFalse(record.responseSaved)
+                assertFalse(capture.summary.responseSaved)
+                assertFailsWith<GatewayFailure> { capture.replayBody() }
                 releaseUpstreamEof.countDown()
             }
         } finally {
@@ -959,13 +1766,20 @@ class LocalGatewayTest {
         }
     }
 
-    @Test fun upstreamTransportFailureEvictsIdlePooledConnectionsBeforeFailover() = runBlocking {
+    @Test fun upstreamTransportFailurePreservesOtherHealthyConnections() = checkTransportFailover(bothStale = false)
+
+    @Test fun upstreamFailoverAvoidsAllStaleConnectionsWithoutExtraAttempts() = checkTransportFailover(bothStale = true)
+
+    private fun checkTransportFailover(bothStale: Boolean) = runBlocking {
         val root = Files.createTempDirectory("android-gateway-pool-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val executor = Executors.newCachedThreadPool()
         val remote = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         remote.executor = executor
         val warmArrived = CountDownLatch(2)
+        val warmSockets = ConcurrentHashMap.newKeySet<Int>()
+        val failoverCalls = AtomicInteger()
+        val recoveredSocket = AtomicInteger()
         val mode = AtomicReference("warm")
         val idleBeforeSecondSign = AtomicInteger(-1)
         lateinit var upstream: PlaygroundClient
@@ -986,6 +1800,7 @@ class LocalGatewayTest {
                     exchange.responseBody.use { it.write(bytes) }
                 }
                 mode.get() == "warm" -> {
+                    warmSockets.add(exchange.remoteAddress.port)
                     warmArrived.countDown()
                     warmArrived.await(5, TimeUnit.SECONDS)
                     val bytes = batch(frame("warm", 1, Usage(5, 1, 1, 0, 0, 6))).toByteArray()
@@ -997,12 +1812,16 @@ class LocalGatewayTest {
                     exchange.sendResponseHeaders(400, bytes.size.toLong())
                     exchange.responseBody.use { it.write(bytes) }
                 }
-                mode.get() == "transport-failover" && cookie.contains("first") -> {
+                mode.get() == "transport-failover" && (cookie.contains("first") ||
+                    (bothStale && exchange.remoteAddress.port in warmSockets)) -> {
+                    failoverCalls.incrementAndGet()
                     // Announce a 100-byte body then close immediately so OkHttp fails with an upstream transport EOF.
                     exchange.sendResponseHeaders(200, 100L)
                     exchange.close()
                 }
                 else -> {
+                    if (mode.get() == "transport-failover") failoverCalls.incrementAndGet()
+                    recoveredSocket.set(exchange.remoteAddress.port)
                     val bytes = batch(frame("recovered output", 1, Usage(5, 2, 1, 0, 0, 7))).toByteArray()
                     exchange.sendResponseHeaders(200, bytes.size.toLong())
                     exchange.responseBody.use { it.write(bytes) }
@@ -1014,7 +1833,8 @@ class LocalGatewayTest {
         val first = Account(id = "acct-first", label = "first", signedIn = true, tier = AccountTier.PRO)
         val second = Account(id = "acct-second", label = "second", signedIn = true, tier = AccountTier.PRO)
         val port = ServerSocket(0).use { it.localPort }
-        val config = GatewayConfig(port = port, ipv6Loopback = false, routing = RoutingStrategy.STICKY, autoRetry = false)
+        val config = GatewayConfig(port = port, ipv6Loopback = false, routing = RoutingStrategy.STICKY, autoRetry = false,
+            retryPolicy = RetryPolicy().withRule(RetryCause.DISCONNECT, RetryAction.SWITCH).withRule(RetryCause.TIMEOUT, RetryAction.SWITCH))
         val state = GatewayState(GatewayPreferences(config, listOf(first, second))) {}
         val logs = RuntimeLogStore(root.resolve("logs"), { state.snapshot.config }, scope)
         val captures = RawTrafficStore(root.resolve("captures")) { state.snapshot.config }
@@ -1054,19 +1874,27 @@ class LocalGatewayTest {
             assertEquals(200, w1.await().statusCode())
             assertEquals(200, w2.await().statusCode())
             assertEquals(2, upstream.http.connectionPool.idleConnectionCount())
+            assertEquals(2, warmSockets.size)
 
             // Application-level HTTP errors (GatewayFailure) must not evict healthy pooled connections.
             mode.set("http400")
             assertEquals(400, postChat().statusCode())
             assertEquals(2, upstream.http.connectionPool.idleConnectionCount())
 
-            // Transport failures must evict idle pooled connections before failing over to the next account.
+            // OkHttp retires the broken connection. The other one should survive for failover.
             mode.set("transport-failover")
             val recovered = postChat()
             assertEquals(200, recovered.statusCode())
             assertContains(recovered.body(), "recovered output")
-            assertEquals(0, idleBeforeSecondSign.get())
+            assertEquals(2, failoverCalls.get())
+            assertFalse(recoveredSocket.get() in warmSockets)
+            assertEquals(1, idleBeforeSecondSign.get())
             assertEquals(1, upstream.http.connectionPool.idleConnectionCount())
+            if (!bothStale) {
+                mode.set("normal")
+                assertEquals(200, postChat().statusCode())
+                assertTrue(recoveredSocket.get() in warmSockets)
+            }
         } finally {
             gateway.stop()
             remote.stop(0)
@@ -1129,7 +1957,7 @@ class LocalGatewayTest {
     }
 
     private class Fixture(val key: String, val upstreamRequests: AtomicInteger, val invocations: InvocationStore,
-        val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState) {
+        val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState, val logs: RuntimeLogStore) {
         val port: Int get() = gateway.boundPort ?: state.snapshot.config.port
         val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build()
         fun sendChat(peer: Socket, stream: Boolean) {
@@ -1195,6 +2023,7 @@ class LocalGatewayTest {
         onGenerationExchange: ((com.sun.net.httpserver.HttpExchange) -> Boolean)? = null,
         generationReply: ((String) -> Pair<Int, String>)? = null, onGenerationTierHeader: (String?) -> Unit = {},
         upstreamSocketFactory: SocketFactory? = null,
+        streamLimitBytes: Long = StreamBufferPool.REQUEST_LIMIT,
         test: suspend (Fixture) -> Unit) {
         val root = Files.createTempDirectory("android-gateway-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -1266,7 +2095,7 @@ class LocalGatewayTest {
             "http://127.0.0.1:${remote.address.port}",
             socketFactory = upstreamSocketFactory,
         )
-        val gateway = LocalGateway(state, upstream, invocations, logs, captures, power)
+        val gateway = LocalGateway(state, upstream, invocations, logs, captures, power, streamBufferLimitBytes = streamLimitBytes)
         try {
             for (attempt in 1..5) {
                 try {
@@ -1278,7 +2107,7 @@ class LocalGatewayTest {
                     state.update { it.copy(config = it.config.copy(port = freshPort)) }
                 }
             }
-            test(Fixture(config.apiKey, calls, invocations, captures, gateway, state))
+            test(Fixture(config.apiKey, calls, invocations, captures, gateway, state, logs))
         } finally {
             gateway.stop()
             remote.stop(0)
@@ -1382,6 +2211,14 @@ class LocalGatewayTest {
     }
 
     @Test fun stoppingGatewaySucceedsPromptlyEvenWhenDefaultIoDispatcherIsFullySaturated() = runBlocking {
+        stopWithSaturatedIo(allowLan = false)
+    }
+
+    @Test fun stoppingLanGatewayReleasesSocketsBeforeWaitingForPublication() = runBlocking {
+        stopWithSaturatedIo(allowLan = true)
+    }
+
+    private suspend fun stopWithSaturatedIo(allowLan: Boolean) = kotlinx.coroutines.coroutineScope {
         val ioParallelism = System.getProperty("kotlinx.coroutines.io.parallelism")?.toIntOrNull()
             ?: maxOf(64, Runtime.getRuntime().availableProcessors())
         val blockerCount = (ioParallelism - 1).coerceAtLeast(0)
@@ -1397,6 +2234,7 @@ class LocalGatewayTest {
         try {
             fixture(
                 listOf(account),
+                settings = { it.copy(allowLan = allowLan, mdnsEnabled = false) },
                 onGenerationExchange = { exchange ->
                     exchange.sendResponseHeaders(200, 0)
                     val out = exchange.responseBody
@@ -1513,6 +2351,27 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun localKeysAreCheckedLiveAndOnlyTheirNamesAndIdsAreRecorded() = runBlocking {
+        val first = LocalAccessKey.create("Desktop", "desktop-test-key")
+        val other = LocalAccessKey.create("Phone", "phone-test-key")
+        fixture(emptyList(), settings = { it.withAccessKeys(listOf(first, other)) }) { service ->
+            assertEquals(200, service.request("/v1/models", key = first.value).statusCode())
+            assertEquals(200, service.request("/v1/models", key = null, bearer = other.value).statusCode())
+            assertEquals(200, service.request("/v1/models?key=" + other.value, key = null).statusCode())
+            assertEquals(200, service.request("/v1/models", key = null, extraHeaders = mapOf("x-goog-api-key" to other.value)).statusCode())
+            service.request("/v1/chat/completions", "{}", key = other.value)
+            val row = service.invocations.visible.value.values.single()
+            assertEquals(other.name, row.apiKeyName)
+            assertEquals(other.id, row.apiKeyId)
+            assertFalse(row.toString().contains(other.value))
+            service.state.update { it.copy(config = it.config.withAccessKeys(listOf(first.copy(enabled = false), other))) }
+            assertEquals(401, service.request("/v1/models", key = first.value).statusCode())
+            service.state.update { it.copy(config = it.config.withAccessKeys(listOf(first))) }
+            assertEquals(401, service.request("/v1/models", key = other.value).statusCode())
+            assertEquals(200, service.request("/v1/models", key = first.value).statusCode())
+        }
+    }
+
     @Test fun emptyApiKeyAllowsLoopbackOnlyBlocksCrossOriginAndAutoGeneratesWhenLanOrTunnelEnabled() = runBlocking {
         // 1. normalized() preserves empty key when LAN & tunnel are off, and auto-generates when either turns on.
         val localOnly = GatewayConfig(apiKey = "", allowLan = false, cloudflareTunnelEnabled = false).normalized()
@@ -1529,6 +2388,13 @@ class LocalGatewayTest {
             assertEquals(403, service.request("/v1/models", key = null, origin = "https://example.com").statusCode())
             assertEquals(403, service.request("/v1/models", key = null, origin = "null").statusCode())
             assertEquals(403, service.request("/v1/models", method = "OPTIONS", key = null, origin = "https://example.com").statusCode())
+            for (origin in listOf("capacitor://localhost", "ionic://localhost", "custom://app.example:8888")) {
+                for (method in listOf("GET", "OPTIONS")) {
+                    val denied = service.request("/v1/models", method = method, key = null, origin = origin)
+                    assertEquals(403, denied.statusCode())
+                    assertTrue(denied.headers().firstValue("Access-Control-Allow-Origin").isEmpty)
+                }
+            }
         }
     }
 

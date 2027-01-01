@@ -18,10 +18,10 @@ android {
 
     defaultConfig {
         applicationId = "com.gggateway.app"
-        minSdk = 29
+        minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.2.4"
+        versionCode = 13
+        versionName = "0.3.0"
         resValue("string", "gg_release_repository", releaseRepository.get())
     }
 
@@ -104,11 +104,11 @@ tasks.named("preBuild") { dependsOn(prepareGatewayAssets, prepareLauncherIcon) }
 
 dependencies {
     implementation(project(":gateway"))
+    testImplementation(kotlin("test"))
     implementation(platform("androidx.compose:compose-bom:2025.10.00"))
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-core:1.7.8")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")

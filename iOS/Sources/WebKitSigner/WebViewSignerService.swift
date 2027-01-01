@@ -65,6 +65,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
 
     private let logger = DiagnosticLogger.shared
     private var session: StoredSession
+    fileprivate var loginRevision: UUID?
     private let workQueue = SignerWorkQueue()
     private var initializationTask: Task<Void, Error>?
     private var navigationTask: Task<Void, Error>?
@@ -79,9 +80,11 @@ final class AccountSignerInstance: NSObject, ObservableObject {
     private var cookieReadRevision = UUID()
     private var pageCalls: [UUID: PendingCallback<JavaScriptReply>] = [:]
     private var waaShellLoaded = false
+    // A transient failure in one WebView must not change another account's mode.
+    private enum ShellSource { case untested, archive, network }
+    private var shellSource = ShellSource.untested
     private var waaScriptDigest: String?
     private var waaExpiresAt: Date?
-    private var waaVisitID: String = WAAProtocol.makeVisitToken()
 
     private struct JavaScriptReply: @unchecked Sendable {
         // WebKit creates the reply on the main actor, where it is also consumed.
@@ -99,9 +102,10 @@ final class AccountSignerInstance: NSObject, ObservableObject {
     init(profile: AccountProfile, signerMode: SignerMode = .waaBridge, refreshRevision: UUID? = nil) {
         self.refresh = SignerRefresh(value: refreshRevision)
         self.accountID = profile.id
+        self.loginRevision = profile.modelCatalogRevision
         self.signerMode = signerMode
         self.session = profile.session
-        let dataStore = WKWebsiteDataStore(forIdentifier: profile.id)
+        let dataStore = WKWebsiteDataStore(forIdentifier: profile.websiteIdentifier)
         self.dataStore = dataStore
 
         let userContentController = WKUserContentController()
@@ -335,16 +339,8 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         return try await reply.value(deadline: .now + .seconds(10), timeoutError: SignerError.pageTimeout)
     }
 
-    static func storeCookies(_ records: [AuthCookieRecord], in dataStore: WKWebsiteDataStore) async {
-        do {
-            try await updateCookieStore(records.compactMap { $0.toHTTPCookie() }, in: dataStore, deleting: false)
-        } catch {
-            if !Task.isCancelled { DiagnosticLogger.shared.warn("Session", error.localizedDescription) }
-        }
-    }
-
     static func updateCookieStore(
-        _ cookies: [HTTPCookie], in dataStore: WKWebsiteDataStore, deleting: Bool,
+        _ cookies: [HTTPCookie], in dataStore: WKWebsiteDataStore,
         isCurrent: () -> Bool = { true }
     ) async throws {
         let deadline = ContinuousClock.now + .seconds(10)
@@ -354,11 +350,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             guard isCurrent() else { throw CancellationError() }
             guard .now < deadline else { throw SignerError.pageTimeout }
             let reply = PendingCallback<Void>()
-            if deleting {
-                store.delete(cookie) { reply.resolve(.success(())) }
-            } else {
-                store.setCookie(cookie) { reply.resolve(.success(())) }
-            }
+            store.setCookie(cookie) { reply.resolve(.success(())) }
             try await reply.value(deadline: deadline, timeoutError: SignerError.pageTimeout)
         }
     }
@@ -368,10 +360,10 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         let readRevision = UUID()
         cookieReadRevision = readRevision
         let records = await Self.googleCookies(from: dataStore)
-        if !Task.isCancelled, cookieReadRevision == readRevision { applyCookies(records) }
+        if !Task.isCancelled, cookieReadRevision == readRevision { applyCookies(records, source: "WebKit 同步") }
     }
 
-    func applyCookies(_ records: [AuthCookieRecord]) {
+    func applyCookies(_ records: [AuthCookieRecord], source: String?) {
         cookieReadRevision = UUID()
         guard !records.isEmpty, records != session.cookies else { return }
         guard let accepted = session.acceptingSyncedCookies(records) else {
@@ -386,25 +378,13 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         if updated.authUserIndex.isEmpty {
             updated.authUserIndex = "0"
         }
+        LoginCookies.change(source, accountID: accountID, from: session, to: updated)
         session = updated
         onSessionUpdated?(updated)
     }
 
-    func setCredentialSession(_ updated: StoredSession) {
-        cookieReadRevision = UUID()
-        session = updated
-        lastStatusMessage = updated.hasSAPISID ? "等待初始化" : "未登录"
-    }
-
     func drainPendingWork() async throws {
         if hasPendingWork { try await workQueue.run { try Task.checkCancellation() } }
-    }
-
-    static func deleteGoogleCookies(from dataStore: WKWebsiteDataStore) async throws {
-        let cookies = try await Self.readCookies(from: dataStore)
-        try await Self.updateCookieStore(
-            cookies.filter { $0.domain.lowercased().contains("google") }, in: dataStore, deleting: true
-        )
     }
 
     func bootstrapSigner(forceReset: Bool = false, reloadPage: Bool = false) async throws {
@@ -415,7 +395,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 switch signerMode {
                 case .waaBridge:
                     let expired = waaExpiresAt.map { Date() >= $0 } ?? true
-                    if !isSignerReady || expired {
+                    if !isSignerReady || expired || session.needsWAAMetadata() {
                         try await prepareWAABridge(forceReset: false, reloadShell: false)
                     }
                 case .fullPage:
@@ -460,7 +440,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             case .waaBridge:
                 let expired = waaExpiresAt.map { Date() >= $0 } ?? true
                 do {
-                    if !isSignerReady || expired {
+                    if !isSignerReady || expired || session.needsWAAMetadata() {
                         try await prepareWAABridge(forceReset: false, reloadShell: false, reason: .beforeSigning, requestID: requestID)
                     }
                     return try await signWAABridge(digest, promptSample: promptSample, requestID: requestID)
@@ -498,11 +478,43 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         }
     }
 
-    private func loadWAAShell() throws {
+    private func loadWAAShell() async throws {
         try requireNetworking()
         let authIdx = session.authUserIndex.isEmpty ? "0" : session.authUserIndex
         let baseURL = PlaygroundHookScript.temporaryChatURL(authUserIndex: authIdx)
             ?? URL(string: "https://aistudio.google.com/prompts/new_chat")!
+        if shellSource != .network {
+            do {
+                let data = try WAAShellArchive.data(for: baseURL)
+                try await navigateWAAShell(baseURL: baseURL, archive: data)
+                if shellSource == .archive { return }
+                let result = try await callPage(
+                    WAAShellArchive.probe, arguments: ["frameURL": WAAShellArchive.frameURL], timeout: .seconds(3)
+                )
+                try requireNetworking()
+                if result as? Bool == true {
+                    // WebKit consumes an archived subframe on first use.
+                    try await navigateWAAShell(baseURL: baseURL, archive: data)
+                    shellSource = .archive
+                    return
+                }
+                logger.warn("Session", "WebKit 未载入 WAA 本地子页面，沿用网络加载")
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch SignerError.webContentTerminated {
+                throw SignerError.webContentTerminated
+            } catch {
+                try requireNetworking()
+                logger.warn("Session", "WAA 本地空壳加载失败，沿用网络加载")
+            }
+            shellSource = .network
+        }
+        try await navigateWAAShell(baseURL: baseURL, archive: nil)
+    }
+
+    private func navigateWAAShell(baseURL: URL, archive: Data?) async throws {
+        try requireNetworking()
+        guard let webView else { throw SignerError.serviceNotRunning }
         cancelNavigationWork()
         waaShellLoaded = false
         waaScriptDigest = nil
@@ -512,13 +524,21 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         currentNavigation = nil
         navigationCompletion?.resolve(.failure(CancellationError()))
         navigationCompletion = nil
-        guard let navigation = webView?.loadHTMLString(WAAShellBridge.shellHTML, baseURL: baseURL) else {
+        let started: WKNavigation?
+        if let archive {
+            started = webView.load(archive, mimeType: WAAShellArchive.mimeType, characterEncodingName: "UTF-8", baseURL: baseURL)
+        } else {
+            started = webView.loadHTMLString(WAAShellBridge.shellHTML, baseURL: baseURL)
+        }
+        guard let navigation = started else {
             let error = SignerError.bootstrapping("无法初始化 WAA 空壳页面。")
             invalidatePage(with: error)
             throw error
         }
         currentURLString = baseURL.absoluteString
         trackNavigation(navigation)
+        if let navigationCompletion { try await waitForNavigation(navigationCompletion) }
+        waaShellLoaded = true
     }
 
     private func recordWAACreateExchange(_ exchange: WAANetworkClient.WAARawExchange) {
@@ -550,9 +570,9 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         let parsed = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
             .filter { StoredSession.isGoogleCookieDomain($0.domain) }
         guard !parsed.isEmpty, let update = session.mergingResponseCookies(parsed) else { return }
-        applyCookies(update.merged)
+        applyCookies(update.merged, source: LoginCookies.responseSource(url, applied: update.applied))
         try? await Self.updateCookieStore(
-            update.applied, in: dataStore, deleting: false, isCurrent: { [self] in self.isNetworkingEnabled }
+            update.applied, in: dataStore, isCurrent: { [self] in self.isNetworkingEnabled }
         )
     }
 
@@ -563,6 +583,37 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         case rebuild = "异常重建"
     }
 
+    /// Optional metadata failures are recoverable. A cancellation or a specific
+    /// account refusal must reach the caller without committing any candidate.
+    private func metadataFailure(_ error: Error) throws -> String {
+        try requireNetworking()
+        if error is CancellationError { throw error }
+        if let network = error as? URLError {
+            if network.code == .cancelled { throw network }
+            return "URLError \(network.code.rawValue)"
+        }
+        guard let failure = error as? WAAError else { return "请求异常" }
+        switch failure {
+        case .unsupportedRegion(let message):
+            onRegionPaused?(message)
+            lastStatusMessage = message
+            throw SignerError.regionUnsupported(message)
+        case .verificationRequired(let message):
+            onVerificationRequired?(message)
+            lastStatusMessage = message
+            throw SignerError.verificationRequired(message)
+        case .authRequired(let message):
+            lastStatusMessage = message
+            throw SignerError.authRequired(message)
+        case .notSignedIn:
+            throw SignerError.notLoggedIn
+        case .httpFailure(_, let code, _):
+            return "HTTP \(code)"
+        default:
+            return "响应格式异常"
+        }
+    }
+
     private func prepareWAABridge(
         forceReset: Bool, reloadShell: Bool, reason: WAAPreparation = .refresh, requestID: String? = nil
     ) async throws {
@@ -570,13 +621,15 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         guard session.hasSAPISID else { throw SignerError.notLoggedIn }
         isBootstrapping = true
         defer { isBootstrapping = false }
-        lastStatusMessage = "正在初始化 WAA 桥接..."
+        var reuseVM = !forceReset && !reloadShell && isSignerReady && waaShellLoaded &&
+            !needsPageReload && (waaExpiresAt ?? .distantPast) > Date()
+        if !reuseVM { lastStatusMessage = "正在初始化 WAA 桥接..." }
 
-        let diagnostics = UpstreamDiagnostics(accountID: accountID, requestID: requestID)
+        let diagnostics = UpstreamDiagnostics(accountID: accountID, requestID: requestID, revision: loginRevision)
         let network = WAANetworkClient(diagnostics: diagnostics)
         logger.debug("Session", "\(diagnostics.prefix) 开始准备 WAA 桥接（\(reason.rawValue)）")
         var refreshMaterial: (hash: String, previousSnapshot: String)?
-        if !forceReset, !reloadShell, waaShellLoaded, isSignerReady, let currentDigest = waaScriptDigest {
+        if !reuseVM, !forceReset, !reloadShell, waaShellLoaded, isSignerReady, let currentDigest = waaScriptDigest {
             if let raw = try? await callWAAScript(
                 .renew, diagnostics: diagnostics, arguments: ["digest": "", "promptSample": ""]
             ), let snap = raw as? String, !snap.isEmpty {
@@ -584,82 +637,108 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             }
         }
 
-        let needShell = reloadShell || !waaShellLoaded || needsPageReload
-        if needShell {
-            try loadWAAShell()
-            if let navigationCompletion {
-                try await waitForNavigation(navigationCompletion)
-            }
-            waaShellLoaded = true
-        }
-
-        let needsMetadata = forceReset || reloadShell
-            || session.apiKey.isEmpty
-            || session.templateHeaders["x-goog-ext-519733851-bin"] == nil
-            || session.templateHeaders["x-aistudio-visit-id"] == nil
-
+        if forceReset || reloadShell { isSignerReady = false }
+        let needsMetadata = forceReset || reloadShell || session.needsWAAMetadata()
         let onResponseCookies: @Sendable (WAACookieBatch) async -> Void = { [weak self] batch in
             await self?.ingestResponseCookies(batch.headers, url: batch.url)
         }
 
-        var pendingTerms: WAAPendingTermsAcceptance?
-        var pendingTermsAPIKey = session.apiKey.isEmpty ? PlaygroundHookScript.defaultAPIKey : session.apiKey
-        var pendingLoggingHeaders: [String: Any]?
-
+        var pending: (terms: WAAPendingTermsAcceptance, id: String, context: String, pageMissing: Bool)?
         if needsMetadata {
-            if forceReset || reloadShell {
-                waaVisitID = WAAProtocol.makeVisitToken()
-            }
+            let visitID = WAAProtocol.makeVisitToken()
+            var pageMissing = true
             do {
                 let pageMeta = try await network.fetchPageMetadata(
                     session: session, userAgent: Self.safariUserAgent, onResponseCookies: onResponseCookies
                 )
                 try requireNetworking()
 
-                var metaDict: [String: Any] = [:]
-                if !pageMeta.apiKey.isEmpty { metaDict["apiKey"] = pageMeta.apiKey }
-                if !pageMeta.email.isEmpty { metaDict["email"] = pageMeta.email }
-                if let auth = pageMeta.authUserIndex, !auth.isEmpty {
-                    metaDict["authuser"] = auth
+                var updated = session
+                if updated.applyWAAPage(pageMeta) {
+                    reuseVM = false
+                    refreshMaterial = nil
+                    isSignerReady = false
+                    waaShellLoaded = false
                 }
-                if !metaDict.isEmpty { applySignMetadata(metaDict) }
-            } catch let error as WAAError {
-                switch error {
-                case .unsupportedRegion(let msg):
-                    onRegionPaused?(msg)
-                    lastStatusMessage = msg
-                    throw SignerError.regionUnsupported(msg)
-                case .verificationRequired(let msg):
-                    onVerificationRequired?(msg)
-                    lastStatusMessage = msg
-                    throw SignerError.verificationRequired(msg)
-                case .authRequired(let msg):
-                    lastStatusMessage = msg
-                    throw SignerError.authRequired(msg)
-                default:
-                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] 读取 AI Studio 页面元数据失败，将沿用默认参数：\(error.localizedDescription)")
-                }
+                pageMissing = updated.apiKey.isEmpty
+                commitMetadata(updated)
             } catch {
-                try requireNetworking()
-                logger.warn("Session", "[\(accountID.uuidString.prefix(6))] 读取 AI Studio 页面元数据异常：\(error.localizedDescription)")
+                let reason = try metadataFailure(error)
+                logger.warn("Session", "\(diagnostics.prefix) 读取 AI Studio 页面元数据失败（\(reason)），60 秒后下次调用再获取")
             }
 
             let effectiveAPIKey = session.apiKey.isEmpty ? PlaygroundHookScript.defaultAPIKey : session.apiKey
-            pendingTermsAPIKey = effectiveAPIKey
-            var loggingHeaders: [String: Any] = ["x-aistudio-visit-id": waaVisitID]
+            var contextFailure = "上下文为空"
+            var result: WAALoggingContextResult?
             do {
-                let logCtx = try await network.fetchLoggingContext(
+                result = try await network.fetchLoggingContext(
                     session: session,
                     apiKey: effectiveAPIKey,
-                    visitID: waaVisitID,
+                    visitID: visitID,
+                    userAgent: Self.safariUserAgent,
+                    onResponseCookies: onResponseCookies
+                )
+            } catch {
+                contextFailure = try metadataFailure(error)
+            }
+
+            try requireNetworking()
+            var updated = session
+            if let result, let terms = result.pendingTerms {
+                // Commit neither header until the terms call succeeds.
+                isSignerReady = false
+                updated.clearWAAContext()
+                pending = (terms, visitID, result.extensionHeader, pageMissing)
+            } else {
+                updated.applyWAAContext(visitID: visitID, context: result?.extensionHeader, pageMissing: pageMissing)
+                if result?.extensionHeader.isEmpty != false {
+                    let fallback = updated.hasWAAContext ? "沿用上一组访问上下文" : "暂不附带上下文"
+                    logger.warn("Session", "\(diagnostics.prefix) GetLoggingContext 失败（\(contextFailure)），\(fallback)，条款状态未知，60 秒后下次调用再获取")
+                }
+            }
+            commitMetadata(updated)
+        }
+
+        let challenge: WAASessionChallenge?
+        if reuseVM && !needsPageReload && waaShellLoaded && (waaExpiresAt ?? .distantPast) > Date() {
+            challenge = nil
+        } else {
+            if reloadShell || !waaShellLoaded || needsPageReload || shellSource == .archive {
+                try await loadWAAShell()
+            }
+            challenge = try await initializeWAAVM(
+                network: network, diagnostics: diagnostics,
+                refreshMaterial: refreshMaterial, onResponseCookies: onResponseCookies
+            )
+        }
+
+        if let pending {
+            let pendingTerms = pending.terms
+            do {
+                let rawProof = try await callWAAScript(
+                    .sign, diagnostics: diagnostics,
+                    arguments: ["digest": pendingTerms.signingDigest, "promptSample": ""]
+                )
+                try requireNetworking()
+                if let pageFailure { throw pageFailure }
+                guard let termsProof = rawProof as? String, termsProof.hasPrefix("!"),
+                      let acceptBody = pendingTerms.payloadData(proof: termsProof) else {
+                    throw SignerError.jsFailure("WAA 签名结果无效")
+                }
+                _ = try await network.submitAcceptTerms(
+                    session: session,
+                    apiKey: session.apiKey.isEmpty ? PlaygroundHookScript.defaultAPIKey : session.apiKey,
+                    visitID: pending.id,
+                    loggingExtensionHeader: pending.context,
+                    body: acceptBody,
                     userAgent: Self.safariUserAgent,
                     onResponseCookies: onResponseCookies
                 )
                 try requireNetworking()
-                if !logCtx.extensionHeader.isEmpty {
-                    loggingHeaders["x-goog-ext-519733851-bin"] = logCtx.extensionHeader
-                }
-                pendingTerms = logCtx.pendingTerms
+                var updated = session
+                updated.applyWAAContext(visitID: pending.id, context: pending.context, pageMissing: pending.pageMissing)
+                commitMetadata(updated)
+                logger.info("Session", "[\(accountID.uuidString.prefix(6))] 已自动确认 AI Studio 使用条款")
             } catch let error as WAAError {
                 switch error {
                 case .unsupportedRegion(let msg):
@@ -674,28 +753,56 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                     lastStatusMessage = msg
                     throw SignerError.authRequired(msg)
                 default:
-                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] GetLoggingContext 失败：\(error.localizedDescription)")
+                    let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
+                    lastStatusMessage = detail
+                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
+                    throw SignerError.bootstrapping(detail)
                 }
+            } catch let error as SignerError {
+                switch error {
+                case .serviceNotRunning, .notLoggedIn, .authRequired, .verificationRequired, .regionUnsupported, .webContentTerminated:
+                    throw error
+                default:
+                    let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
+                    lastStatusMessage = detail
+                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
+                    throw SignerError.bootstrapping(detail)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 try requireNetworking()
-                logger.warn("Session", "[\(accountID.uuidString.prefix(6))] GetLoggingContext 异常：\(error.localizedDescription)")
-            }
-
-            if pendingTerms != nil {
-                isSignerReady = false
-                if session.templateHeaders["x-aistudio-visit-id"] != nil || session.templateHeaders["x-goog-ext-519733851-bin"] != nil {
-                    var cleared = session
-                    cleared.templateHeaders.removeValue(forKey: "x-aistudio-visit-id")
-                    cleared.templateHeaders.removeValue(forKey: "x-goog-ext-519733851-bin")
-                    session = cleared
-                    onSessionUpdated?(cleared)
-                }
-                pendingLoggingHeaders = loggingHeaders
-            } else {
-                applySignMetadata(["templateHeaders": loggingHeaders])
+                let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
+                lastStatusMessage = detail
+                logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
+                throw SignerError.bootstrapping(detail)
             }
         }
 
+        try requireNetworking()
+        if let pageFailure { throw pageFailure }
+        guard waaShellLoaded else { throw SignerError.webContentTerminated }
+
+        if let challenge {
+            waaScriptDigest = challenge.scriptDigest
+            waaExpiresAt = Date().addingTimeInterval(WAAProtocol.vmLifetime)
+            let frameSource = shellSource == .archive ? "本地" : "网络"
+            logger.info("Session", "\(diagnostics.prefix) WAA 桥接已就绪（解释器 \(challenge.scriptDigest.prefix(8))，progLen=\(challenge.bytecode.count)，子页面=\(frameSource)）")
+        }
+        isSignerReady = true
+        lastStatusMessage = "WAA 桥接已就绪"
+
+        if forceReset || reloadShell {
+            let revision = refresh.didRefresh()
+            onRefresh?(revision)
+        }
+    }
+
+    private func initializeWAAVM(
+        network: WAANetworkClient, diagnostics: UpstreamDiagnostics,
+        refreshMaterial: (hash: String, previousSnapshot: String)?,
+        onResponseCookies: @escaping @Sendable (WAACookieBatch) async -> Void
+    ) async throws -> WAASessionChallenge {
         func fetchChallengeAndInterpreter(
             refresh: (hash: String, previousSnapshot: String)?
         ) async throws -> (challenge: WAASessionChallenge, interpreterSource: String) {
@@ -782,6 +889,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
 
         let flags = WAAProtocol.decodeBootstrapFlags(challenge.bootstrapPayload)
         let initArgs: [String: Any] = [
+            "frameURL": WAAShellArchive.frameURL,
             "scriptDigest": challenge.scriptDigest,
             "interpreterSource": interpreterSource,
             "entryGlobal": challenge.entryGlobal,
@@ -790,90 +898,31 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             "flagBuckets": flags.buckets,
             "persistedToken": flags.persistedToken ?? ""
         ]
-        _ = try await callWAAScript(.initialize, diagnostics: diagnostics, arguments: initArgs)
-        try requireNetworking()
-        if let pageFailure { throw pageFailure }
-
-        if let pendingTerms {
+        if shellSource == .archive {
             do {
-                let rawProof = try await callWAAScript(
-                    .sign, diagnostics: diagnostics,
-                    arguments: ["digest": pendingTerms.signingDigest, "promptSample": ""]
-                )
+                let response = try await callWAAScript(.initialize, diagnostics: diagnostics, arguments: initArgs)
                 try requireNetworking()
                 if let pageFailure { throw pageFailure }
-                guard let termsProof = rawProof as? String, termsProof.hasPrefix("!"),
-                      let acceptBody = pendingTerms.payloadData(proof: termsProof) else {
-                    throw SignerError.jsFailure("WAA 签名结果无效")
-                }
-                _ = try await network.submitAcceptTerms(
-                    session: session,
-                    apiKey: pendingTermsAPIKey,
-                    visitID: waaVisitID,
-                    loggingExtensionHeader: pendingLoggingHeaders?["x-goog-ext-519733851-bin"] as? String,
-                    body: acceptBody,
-                    userAgent: Self.safariUserAgent,
-                    onResponseCookies: onResponseCookies
-                )
-                try requireNetworking()
-                if let pendingLoggingHeaders {
-                    applySignMetadata(["templateHeaders": pendingLoggingHeaders])
-                }
-                logger.info("Session", "[\(accountID.uuidString.prefix(6))] 已自动确认 AI Studio 使用条款")
-            } catch let error as WAAError {
-                switch error {
-                case .unsupportedRegion(let msg):
-                    onRegionPaused?(msg)
-                    lastStatusMessage = msg
-                    throw SignerError.regionUnsupported(msg)
-                case .verificationRequired(let msg):
-                    onVerificationRequired?(msg)
-                    lastStatusMessage = msg
-                    throw SignerError.verificationRequired(msg)
-                case .authRequired(let msg):
-                    lastStatusMessage = msg
-                    throw SignerError.authRequired(msg)
-                default:
-                    let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
-                    lastStatusMessage = detail
-                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
-                    throw SignerError.bootstrapping(detail)
-                }
-            } catch let error as SignerError {
-                switch error {
-                case .serviceNotRunning, .notLoggedIn, .authRequired, .verificationRequired, .regionUnsupported, .webContentTerminated:
-                    throw error
-                default:
-                    let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
-                    lastStatusMessage = detail
-                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
-                    throw SignerError.bootstrapping(detail)
+                if (response as? [String: Any])?["localFrame"] as? Bool == true {
+                    return challenge
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch SignerError.webContentTerminated {
+                throw SignerError.webContentTerminated
             } catch {
                 try requireNetworking()
-                let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
-                lastStatusMessage = detail
-                logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
-                throw SignerError.bootstrapping(detail)
             }
+            // Reuse the already loaded challenge. Never issue an extra generation
+            // request or leave a local-only failure stuck across later attempts.
+            shellSource = .network
+            logger.warn("Session", "\(diagnostics.prefix) WAA 本地子页面未就绪，切回网络加载")
+            try await loadWAAShell()
         }
-
+        _ = try await callWAAScript(.initialize, diagnostics: diagnostics, arguments: initArgs)
         try requireNetworking()
         if let pageFailure { throw pageFailure }
-        guard waaShellLoaded else { throw SignerError.webContentTerminated }
-
-        waaScriptDigest = challenge.scriptDigest
-        waaExpiresAt = Date().addingTimeInterval(WAAProtocol.vmLifetime)
-        isSignerReady = true
-        lastStatusMessage = "WAA 桥接已就绪"
-        logger.info("Session", "[\(accountID.uuidString.prefix(6))] WAA 桥接已就绪（解释器 \(challenge.scriptDigest.prefix(8))，progLen=\(challenge.bytecode.count)）")
-
-        if forceReset || reloadShell {
-            let revision = refresh.didRefresh()
-            onRefresh?(revision)
-        }
+        return challenge
     }
 
     private static var applicationState: String {
@@ -974,6 +1023,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             if reloadPage && !session.templateHeaders.isEmpty {
                 var cleared = session
                 cleared.templateHeaders = [:]
+                cleared.waaMetadata = nil
                 session = cleared
                 onSessionUpdated?(cleared)
             }
@@ -1038,7 +1088,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         var live = StoredSession()
         live.cookies = storeCookies.map(AuthCookieRecord.init(httpCookie:))
         guard !live.hasSAPISID, session.hasSAPISID else { return }
-        try await Self.updateCookieStore(session.cookies.compactMap { $0.toHTTPCookie() }, in: dataStore, deleting: false)
+        try await Self.updateCookieStore(session.cookies.compactMap { $0.toHTTPCookie() }, in: dataStore)
     }
 
     private func applyJSStatus(_ dict: [String: Any]) {
@@ -1052,48 +1102,24 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         }
     }
 
+    private func commitMetadata(_ updated: StoredSession) {
+        guard updated != session else { return }
+        var committed = updated
+        committed.updatedAt = Date()
+        session = committed
+        onSessionUpdated?(committed)
+    }
+
     private func applySignMetadata(_ dict: [String: Any]) {
         var updated = session
-        var changed = false
-        if let apiKey = dict["apiKey"] as? String, !apiKey.isEmpty, updated.apiKey != apiKey {
-            updated.apiKey = apiKey
-            changed = true
+        if let apiKey = dict["apiKey"] as? String, !apiKey.isEmpty { updated.apiKey = apiKey }
+        updated.updatePageIdentity(index: dict["authuser"] as? String, email: dict["email"] as? String)
+        if let headers = dict["templateHeaders"] as? [String: Any] {
+            updated.applyPageTemplate(headers)
         }
-        if let auth = dict["authuser"] as? String, !auth.isEmpty, updated.authUserIndex != auth {
-            updated.authUserIndex = auth
-            changed = true
-        }
-        if let mail = dict["email"] as? String {
-            let trimmed = mail.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && updated.email != trimmed {
-                updated.email = trimmed
-                changed = true
-            }
-        }
-        if let hdrs = dict["templateHeaders"] as? [String: Any] {
-            var clean = updated.templateHeaders
-            for (k, v) in hdrs {
-                if let str = v as? String, !str.isEmpty {
-                    if k.lowercased() == "x-aistudio-g1-tier" {
-                        let t = AccountTier(headerValue: str)
-                        if t != .unknown { updated.accountTier = updated.accountTier.mergingHeaderTier(t) }
-                        if str.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "TIER0" {
-                            clean.removeValue(forKey: "x-aistudio-g1-tier")
-                            continue
-                        }
-                    }
-                    clean[k.lowercased()] = str
-                }
-            }
-            if clean != updated.templateHeaders {
-                updated.templateHeaders = clean
-                changed = true
-            }
-        }
-        if changed {
-            updated.updatedAt = Date()
-            session = updated
-            onSessionUpdated?(updated)
+        if updated != session {
+            updated.waaMetadata = nil
+            commitMetadata(updated)
         }
     }
 }
@@ -1194,6 +1220,7 @@ final class WebViewSignerPool: ObservableObject {
     var onAccountSessionInvalidated: ((UUID?) -> Void)?
 
     private let store = SessionStore.shared
+    private let poolWriter: AccountPoolWriter
     private let logger = DiagnosticLogger.shared
     private var config: ProxyConfig
     private var instances: [UUID: AccountSignerInstance] = [:]
@@ -1206,7 +1233,13 @@ final class WebViewSignerPool: ObservableObject {
     private var cooldownExpiry: Date?
     private var cooldownTask: Task<Void, Never>?
     private var refreshRevisions: [UUID: UUID] = [:]
-    private var credentialEdits: [UUID: UUID] = [:]
+    @Published private var credentialEdits: [UUID: UUID] = [:]
+    var editingAccountIDs: AnyPublisher<Set<UUID>, Never> {
+        $credentialEdits.map { Set($0.keys) }.eraseToAnyPublisher()
+    }
+    private var committingEdits: Set<UUID> = []
+    private var deferredEditEnds: Set<UUID> = []
+    private var websiteDeletesInProgress: Set<UUID> = []
     private var cookieWriteQueues: [UUID: SignerWorkQueue] = [:]
 
     private static let waaBridgeMaxActiveWebViews = 6
@@ -1222,6 +1255,10 @@ final class WebViewSignerPool: ObservableObject {
 
     init(config: ProxyConfig) {
         self.config = config
+        self.poolWriter = AccountPoolWriter(
+            write: { try await SessionStore.shared.saveAccountPoolAndWait($0) },
+            enqueue: { SessionStore.shared.saveAccountPool($0) }
+        )
         let savedPool = store.loadAccountPool()
         var loaded = savedPool ?? AccountPoolState()
         let now = Date()
@@ -1232,11 +1269,15 @@ final class WebViewSignerPool: ObservableObject {
         self.isAccountStorageUnavailable = savedPool == nil
         self.roundRobinCursor = max(0, store.loadRoundRobinCursor())
         scheduleCooldownExpiration()
+        retryWebsiteDeletes()
     }
 
     @discardableResult
     func recoverAccountStorageIfNeeded(recoverCorruptData: Bool = false) -> Bool {
-        guard isAccountStorageUnavailable else { return true }
+        guard isAccountStorageUnavailable else {
+            retryWebsiteDeletes()
+            return true
+        }
         guard var loaded = store.loadAccountPool(recoverCorruptData: recoverCorruptData) else { return false }
         let now = Date()
         for index in loaded.accounts.indices {
@@ -1246,6 +1287,7 @@ final class WebViewSignerPool: ObservableObject {
         poolState = loaded
         isAccountStorageUnavailable = false
         scheduleCooldownExpiration()
+        retryWebsiteDeletes()
         if isUpstreamNetworkingAllowed { warmFirstAccount() }
         logger.info("Session", "已恢复读取保存的账号。")
         return true
@@ -1282,7 +1324,19 @@ final class WebViewSignerPool: ObservableObject {
     func updateConfig(_ newConfig: ProxyConfig) {
         let oldLimit = webViewLimit
         let oldMode = config.signerMode
+        let removeDaily = config.retryPolicy.dailyCooldown && !newConfig.retryPolicy.dailyCooldown
         self.config = newConfig
+        if removeDaily {
+            let now = Date()
+            var accounts = poolState.accounts
+            for index in accounts.indices {
+                accounts[index].cooldowns = accounts[index].cooldowns.filter { !$0.value.daily }
+                accounts[index].cooldownClearedAt = now
+            }
+            poolState.accounts = accounts
+            scheduleCooldownExpiration()
+            persistPool()
+        }
         if oldMode != newConfig.signerMode {
             logger.info("Session", "签名模式已切换为：\(newConfig.signerMode.displayName)")
             let detached = Array(instances.values)
@@ -1306,7 +1360,7 @@ final class WebViewSignerPool: ObservableObject {
     }
 
     func dataStore(for id: UUID) -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: id)
+        WKWebsiteDataStore(forIdentifier: profile(for: id)?.websiteIdentifier ?? id)
     }
 
     func isEditingCredentials(for id: UUID) -> Bool {
@@ -1347,15 +1401,18 @@ final class WebViewSignerPool: ObservableObject {
                 // reading back from a cold/unattached WKWebsiteDataStore(forIdentifier:), which on iOS
                 // may have dropped login cookies like SAPISID before any WKWebView attaches.
                 guard let update = poolState.accounts[idx].session.mergingResponseCookies(parsed) else { return }
+                let source = LoginCookies.responseSource(url, applied: update.applied)
                 if let signer = instances[id] {
-                    signer.applyCookies(update.merged)
+                    signer.applyCookies(update.merged, source: source)
                 } else if poolState.accounts[idx].session.cookies != update.merged {
+                    let before = poolState.accounts[idx].session
                     poolState.accounts[idx].session.cookies = update.merged
                     poolState.accounts[idx].session.updatedAt = Date()
+                    LoginCookies.change(source, accountID: id, from: before, to: poolState.accounts[idx].session)
                     persistPool()
                 }
                 let dataStore = dataStore(for: id)
-                try await AccountSignerInstance.updateCookieStore(update.applied, in: dataStore, deleting: false, isCurrent: isCurrent)
+                try await AccountSignerInstance.updateCookieStore(update.applied, in: dataStore, isCurrent: isCurrent)
             }
         } catch is CancellationError {
             return
@@ -1378,7 +1435,7 @@ final class WebViewSignerPool: ObservableObject {
 
         let inst = AccountSignerInstance(profile: profile, signerMode: config.signerMode, refreshRevision: refreshRevisions[id])
         inst.onSessionUpdated = { [weak self, weak inst] newSession in
-            guard let self, let inst, self.instances[id] === inst else { return }
+            guard let self, let inst, self.instances[id] === inst, !self.isEditingCredentials(for: id) else { return }
             self.updateSession(for: id, session: newSession)
         }
         inst.onRefresh = { [weak self, weak inst] revision in
@@ -1470,7 +1527,6 @@ final class WebViewSignerPool: ObservableObject {
             throw SessionStore.AccountStorageError.unavailable
         }
         let id = UUID()
-        await AccountSignerInstance.storeCookies(session.cookies, in: dataStore(for: id))
         let nextIndex = poolState.accounts.count + 1
         let cleanLabel = DiagnosticRedaction.looksLikeCookie(label) ? "" : DiagnosticRedaction.sanitizeAccountLabel(label)
         let effectiveLabel = cleanLabel.isEmpty ? "账号 \(nextIndex)" : cleanLabel
@@ -1480,8 +1536,8 @@ final class WebViewSignerPool: ObservableObject {
             isEnabled: true,
             session: session
         )
-        poolState.accounts.append(profile)
-        persistPool()
+        // A fresh store is initialized from the committed snapshot on first use.
+        try await commitPool { $0.accounts.append(profile) }
         logger.info("Pool", "已添加账号：\(profile.label)")
         return profile
     }
@@ -1494,21 +1550,35 @@ final class WebViewSignerPool: ObservableObject {
         guard session.hasSAPISID else {
             throw CookieImport.ImportError.missingSAPISID
         }
-        return try await addAccount(label: label, session: session)
+        let account = try await addAccount(label: label, session: session)
+        LoginCookies.log("手动导入", accountID: account.id, session: session)
+        return account
     }
 
-    func deleteAccount(id: UUID) async {
-        guard profile(for: id) != nil, let edit = try? await beginCredentialEdit(for: id, clearPage: false) else { return }
+    func deleteAccount(id: UUID) async throws {
+        guard profile(for: id) != nil else { return }
+        let edit = try await beginCredentialEdit(for: id, clearPage: false)
         defer { endCredentialEdit(for: id, edit: edit) }
         let signerIDs = autoreleasepool {
             liveSigners.allObjects.filter { $0.accountID == id }.map { ObjectIdentifier($0) }
         }
         // Credential editing blocks new signing leases while existing leases are draining.
         while signerIDs.contains(where: { signingPins[$0] != nil }) {
-            guard !Task.isCancelled else { return }
+            try Task.checkCancellation()
             await waitForSigningStateChange()
         }
-        guard !Task.isCancelled else { return }
+        try await commitPool { $0.removeAccount(id: id) }
+        discardAccountPages(id)
+        if poolState.accounts.isEmpty {
+            roundRobinCursor = 0
+            store.saveRoundRobinCursor(0)
+        }
+        scheduleCooldownExpiration()
+        retryWebsiteDeletes()
+        logger.info("Pool", "已移除账号")
+    }
+
+    private func discardAccountPages(_ id: UUID) {
         autoreleasepool {
             for signer in liveSigners.allObjects where signer.accountID == id {
                 signer.discardPage()
@@ -1518,34 +1588,39 @@ final class WebViewSignerPool: ObservableObject {
         }
         lruOrder.removeAll { $0 == id }
         refreshRevisions.removeValue(forKey: id)
-        credentialEdits.removeValue(forKey: id)
         cookieWriteQueues.removeValue(forKey: id)
         onAccountSessionInvalidated?(id)
         wakeSigningWaiters()
-        poolState.accounts.removeAll { $0.id == id }
-        if poolState.accounts.isEmpty {
-            roundRobinCursor = 0
-        }
-        scheduleCooldownExpiration()
-        persistPool()
         rebuildHostWebViews()
-
-        await Task.yield()
-        do {
-            try await WKWebsiteDataStore.remove(forIdentifier: id)
-        } catch {
-            logger.warn("Session", "清理已删除账号的网页数据失败：\(error.localizedDescription)")
-        }
-        logger.info("Pool", "已移除账号")
     }
 
-    func renameAccount(id: UUID, label: String) {
+    private func retryWebsiteDeletes() {
+        guard !isAccountStorageUnavailable, !poolState.pendingWebsiteDeletes.isEmpty else { return }
+        for id in poolState.unusedWebsiteStores where websiteDeletesInProgress.insert(id).inserted {
+            Task { [weak self] in
+                await Task.yield()
+                guard let self else { return }
+                defer { self.websiteDeletesInProgress.remove(id) }
+                guard self.poolState.unusedWebsiteStores.contains(id) else { return }
+                do {
+                    try await WKWebsiteDataStore.remove(forIdentifier: id)
+                    self.poolState.pendingWebsiteDeletes.remove(id)
+                    self.persistPool()
+                } catch {
+                    self.logger.warn("Session", "网页数据清理失败，将在下次启动或回到前台时重试。")
+                }
+            }
+        }
+    }
+
+    func renameAccount(id: UUID, label: String) async throws {
         guard !DiagnosticRedaction.looksLikeCookie(label) else { return }
         let trimmed = DiagnosticRedaction.sanitizeAccountLabel(label)
-        guard !trimmed.isEmpty,
-              let idx = poolState.accounts.firstIndex(where: { $0.id == id }) else { return }
-        poolState.accounts[idx].label = trimmed
-        persistPool()
+        guard !trimmed.isEmpty else { return }
+        try await commitPool { state in
+            guard let idx = state.accounts.firstIndex(where: { $0.id == id }) else { return }
+            state.accounts[idx].label = trimmed
+        }
     }
 
     func setAccountEnabled(id: UUID, enabled: Bool) {
@@ -1573,27 +1648,24 @@ final class WebViewSignerPool: ObservableObject {
         let parsed = try CookieImport.parse(rawInput)
         let edit = try await beginCredentialEdit(for: id)
         defer { endCredentialEdit(for: id, edit: edit) }
-        let dataStore = dataStore(for: id)
-        try await AccountSignerInstance.deleteGoogleCookies(from: dataStore)
-        try await AccountSignerInstance.updateCookieStore(parsed.compactMap { $0.toHTTPCookie() }, in: dataStore, deleting: false)
         try Task.checkCancellation()
         guard let profile = profile(for: id), credentialEdits[id] == edit else { throw CancellationError() }
         var session = profile.session
         session.replaceLoginCookies(parsed, authUserIndex: authUserIndex)
-        commitCredentialSession(session, for: id)
-        endCredentialEdit(for: id, edit: edit, signedIn: true)
+        try await commitCredentialSession(session, for: id, edit: edit)
+        LoginCookies.log("手动导入", accountID: id, session: session)
     }
 
     func beginCredentialEdit(for id: UUID, clearPage: Bool = true) async throws -> UUID {
-        guard !isEditingCredentials(for: id), let idx = poolState.accounts.firstIndex(where: { $0.id == id }) else {
+        guard !isEditingCredentials(for: id), profile(for: id) != nil else {
             throw AccountSignerInstance.SignerError.bootstrapping("该账号暂时无法更新登录。")
         }
         let edit = UUID()
         credentialEdits[id] = edit
         onAccountSessionInvalidated?(id)
-        instances[id]?.disableNetworking(clearPage: clearPage)
-        poolState.accounts[idx].modelCatalogRevision = UUID()
-        persistPool()
+        for signer in liveSigners.allObjects where signer.accountID == id {
+            signer.disableNetworking(clearPage: clearPage)
+        }
         do {
             // Finish any cookie write already sent to WebKit before changing the login.
             try await cookieWriteQueue(for: id).run { try Task.checkCancellation() }
@@ -1609,50 +1681,53 @@ final class WebViewSignerPool: ObservableObject {
         }
     }
 
-    func endCredentialEdit(for id: UUID, edit: UUID, signedIn: Bool = false) {
+    func endCredentialEdit(for id: UUID, edit: UUID) {
         guard credentialEdits[id] == edit else { return }
-        credentialEdits.removeValue(forKey: id)
-        guard let idx = poolState.accounts.firstIndex(where: { $0.id == id }) else { return }
-        if signedIn {
-            poolState.accounts[idx].resetLoginRestrictions()
-            scheduleCooldownExpiration()
+        if committingEdits.contains(edit) {
+            deferredEditEnds.insert(edit)
+            return
         }
-        poolState.accounts[idx].modelCatalogRevision = UUID()
-        persistPool()
+        credentialEdits.removeValue(forKey: id)
         if isUpstreamNetworkingAllowed { instances[id]?.enableNetworking() }
         trimLRUIfNeeded()
     }
 
-    func finishInteractiveLogin(for id: UUID, edit: UUID, authUserIndex: UInt?, email: String?) async -> Bool {
-        var browserSession = StoredSession()
-        browserSession.cookies = await AccountSignerInstance.googleCookies(from: dataStore(for: id))
-        guard !Task.isCancelled, credentialEdits[id] == edit, browserSession.hasSAPISID,
+    func finishInteractiveLogin(for id: UUID, edit: UUID, draft: StoredSession, authUserIndex: UInt?) async throws -> Bool {
+        guard !Task.isCancelled, credentialEdits[id] == edit, draft.hasSAPISID,
               let profile = profile(for: id) else {
             return false
         }
         var session = profile.session
-        session.replaceLoginCookies(browserSession.cookies, authUserIndex: authUserIndex, email: email)
-        commitCredentialSession(session, for: id)
-        endCredentialEdit(for: id, edit: edit, signedIn: true)
+        session.replaceLoginCookies(draft.cookies, authUserIndex: authUserIndex, email: draft.email)
+        try await commitCredentialSession(session, for: id, edit: edit)
+        LoginCookies.log("网页登录保存", accountID: id, session: session)
+        endCredentialEdit(for: id, edit: edit)
         return true
     }
 
-    func clearAccountSession(for id: UUID) async {
-        guard let edit = try? await beginCredentialEdit(for: id) else { return }
+    func clearAccountSession(for id: UUID) async throws {
+        let edit = try await beginCredentialEdit(for: id)
         defer { endCredentialEdit(for: id, edit: edit) }
-        do {
-            try await AccountSignerInstance.deleteGoogleCookies(from: dataStore(for: id))
-            guard credentialEdits[id] == edit else { return }
-            commitCredentialSession(StoredSession(), for: id)
-            endCredentialEdit(for: id, edit: edit, signedIn: true)
-        } catch {
-            if !Task.isCancelled { logger.warn("Session", error.localizedDescription) }
-        }
+        try await commitCredentialSession(StoredSession(), for: id, edit: edit)
     }
 
-    private func commitCredentialSession(_ session: StoredSession, for id: UUID) {
-        instances[id]?.setCredentialSession(session)
-        updateSession(for: id, session: session)
+    private func commitCredentialSession(_ session: StoredSession, for id: UUID, edit: UUID) async throws {
+        guard credentialEdits[id] == edit, committingEdits.insert(edit).inserted else { throw CancellationError() }
+        defer {
+            committingEdits.remove(edit)
+            if deferredEditEnds.remove(edit) != nil { endCredentialEdit(for: id, edit: edit) }
+        }
+        let revision = UUID()
+        let website = UUID()
+        let now = Date()
+        // The current WebKit store remains untouched until the new session and
+        // old store's pending deletion have been committed in one snapshot.
+        try await commitPool {
+            $0.replaceSession(for: id, with: session, revision: revision, store: website, at: now)
+        }
+        discardAccountPages(id)
+        scheduleCooldownExpiration()
+        retryWebsiteDeletes()
     }
 
     func clearCooldowns(for id: UUID) {
@@ -1833,10 +1908,15 @@ final class WebViewSignerPool: ObservableObject {
             return .allInCooldown(retryAfterSeconds: secs)
         }
 
-        let listed = healthy.filter { spec.catalogAccountIDs.contains($0.id) }
-        let basePool = listed.isEmpty ? healthy : listed
-        let listedIDs = Set(listed.map(\.id))
-        let fallback = listed.isEmpty ? [] : healthy.filter { !listedIDs.contains($0.id) }
+        var listed: [AccountProfile] = [], unknown: [AccountProfile] = [], unlisted: [AccountProfile] = []
+        for account in healthy {
+            if spec.catalogAccountIDs.contains(account.id) { listed.append(account) }
+            else if spec.knownCatalogIDs.contains(account.id) { unlisted.append(account) }
+            else { unknown.append(account) }
+        }
+        let groups = [listed, unknown, unlisted].filter { !$0.isEmpty }
+        let basePool = groups[0]
+        let fallback = groups.dropFirst().flatMap { $0 }
 
         switch config.routingStrategy {
         case .fillFirst:
@@ -1851,14 +1931,17 @@ final class WebViewSignerPool: ObservableObject {
         }
     }
 
-    func markCooldown(accountID: UUID, revision: UUID?, scopeKey: String, until: Date, reason: String) {
-        guard matchesSession(for: accountID, revision: revision), let idx = poolState.accounts.firstIndex(where: { $0.id == accountID }) else { return }
-        if let existing = poolState.accounts[idx].cooldowns[scopeKey], existing.until >= until { return }
+    @discardableResult
+    func markCooldown(accountID: UUID, revision: UUID?, scopeKey: String, until: Date, reason: String) -> Bool {
+        guard matchesSession(for: accountID, revision: revision), let idx = poolState.accounts.firstIndex(where: { $0.id == accountID }) else { return false }
+        guard config.retryPolicy.dailyCooldown || !CooldownEntry(until: until, reason: reason).daily else { return false }
+        if let existing = poolState.accounts[idx].cooldowns[scopeKey], existing.until >= until { return false }
         poolState.accounts[idx].cooldowns[scopeKey] = CooldownEntry(until: until, reason: reason)
         scheduleCooldownExpiration()
         persistPool()
         let duration = max(0, until.timeIntervalSinceNow)
         logger.warn("Pool", "[\(poolState.accounts[idx].label)] 进入冷却 \(Int(duration))s (\(scopeKey)): \(reason)")
+        return true
     }
 
     func recordOutcome(accountID: UUID, revision: UUID?, success: Bool) {
@@ -1949,6 +2032,7 @@ final class WebViewSignerPool: ObservableObject {
         guard let idx = poolState.accounts.firstIndex(where: { $0.id == id }) else { return }
         if !isEditingCredentials(for: id), session.invalidatesCredentialRevision(comparedTo: poolState.accounts[idx].session) {
             poolState.accounts[idx].modelCatalogRevision = UUID()
+            instances[id]?.loginRevision = poolState.accounts[idx].modelCatalogRevision
         }
         poolState.accounts[idx].session = session
         persistPool()
@@ -1956,7 +2040,12 @@ final class WebViewSignerPool: ObservableObject {
 
     private func persistPool() {
         guard !isAccountStorageUnavailable else { return }
-        store.saveAccountPool(poolState)
+        poolWriter.save(poolState)
+    }
+
+    private func commitPool(_ change: @escaping AccountPoolWriter.Change) async throws {
+        guard !isAccountStorageUnavailable else { throw SessionStore.AccountStorageError.unavailable }
+        try await poolWriter.commit(read: { self.poolState }, publish: { self.poolState = $0 }, change: change)
     }
 
     private func touchLRU(_ id: UUID) {

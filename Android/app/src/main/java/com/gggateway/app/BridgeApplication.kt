@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.core.content.ContextCompat
 import com.gggateway.gateway.Account
+import com.gggateway.gateway.CaptureSummary
 import com.gggateway.gateway.CloudflareTunnelClient
 import com.gggateway.gateway.DiagnosticRedaction
 import com.gggateway.gateway.GatewayConfig
@@ -22,6 +23,7 @@ import com.gggateway.gateway.LocalGateway
 import com.gggateway.gateway.LogLevel
 import com.gggateway.gateway.ModelQuotaStore
 import com.gggateway.gateway.PlaygroundClient
+import com.gggateway.gateway.QuotaDay
 import com.gggateway.gateway.RawTrafficStore
 import com.gggateway.gateway.RuntimeLogStore
 import com.gggateway.gateway.StreamPower
@@ -32,16 +34,19 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.security.UnrecoverableKeyException
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 
 class BridgeApplication : Application() {
@@ -50,16 +55,29 @@ class BridgeApplication : Application() {
     val runtime: BridgeRuntime by lazy { BridgeRuntime(this) }
 }
 
+// Recovery loads the index before it unblocks settings. Resume the timer even
+// when neither the oldest capture nor the retention period changed.
+internal fun captureExpiryDelays(
+    summaries: Flow<List<CaptureSummary>>,
+    preferences: Flow<GatewayPreferences>,
+    settingsUnreadable: Flow<Boolean>,
+): Flow<Long?> = combine(
+    summaries.map { it.lastOrNull() }.distinctUntilChanged(),
+    preferences.map { it.config.captureHours }.distinctUntilChanged(),
+    settingsUnreadable,
+) { oldest, hours, unavailable ->
+    if (unavailable) null else oldest?.remainingMs(hours)
+}
+
 class BridgeRuntime(val context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     internal val updateChecker = AppUpdateChecker(context, scope)
     val issue = MutableStateFlow<String?>(null)
-    val transitioning = MutableStateFlow(false)
-    val serviceRequested = MutableStateFlow(false)
+    internal val serviceCommands = ServiceCommands(SystemClock.elapsedRealtimeNanos())
+    val transitioning = serviceCommands.transitioning
+    val serviceRequested = serviceCommands.requested.asStateFlow()
     internal val serviceOperations = Mutex()
     internal var serviceOwner: Any? = null
-    private var serviceCommand = 0L
-    private var nextServiceCommand = 0L
     val refreshing = MutableStateFlow<Set<String>>(emptySet())
     private val encrypted = ProtectedSettings(context)
     private val initial = runCatching { encrypted.loadOrCreate() }
@@ -94,7 +112,8 @@ class BridgeRuntime(val context: Context) {
         }
     }
     private val config = { state.snapshot.config }
-    val logs = RuntimeLogStore(context.noBackupFilesDir.resolve("runtime-logs"), config, scope)
+    val logs = RuntimeLogStore(context.noBackupFilesDir.resolve("runtime-logs"), config, scope,
+        policyAvailable = { !settingsUnreadable.value })
     val invocations = InvocationStore(context.noBackupFilesDir.resolve("invocations"), config)
     val captures = RawTrafficStore(context.noBackupFilesDir.resolve("captures"), config)
     val quotas = ModelQuotaStore(context.noBackupFilesDir.resolve("model-quotas.json"))
@@ -115,10 +134,10 @@ class BridgeRuntime(val context: Context) {
         onRegionPaused = { message -> signers.pauseForRegion(message) },
     )
     val gateway = LocalGateway(state, client, invocations, logs, captures, RequestPower(context),
-        elapsedTime = SystemClock::elapsedRealtime)
+        elapsedTime = SystemClock::elapsedRealtime, lanPublisher = androidLanPublisher(context, scope))
     val tunnel = CloudflareTunnelClient(
         localPortProvider = { gateway.boundPort },
-        apiKeyProvider = { state.snapshot.config.apiKey },
+        apiKeysProvider = { state.snapshot.config.accessKeys },
         tunnelOriginToken = gateway.tunnelOriginToken,
         logs = logs,
         clientArch = "android_${android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "arm64" }}",
@@ -131,8 +150,10 @@ class BridgeRuntime(val context: Context) {
             signers.detectWebView()
             signers.supportIssue()
         }
-        captures.load()
-        invocations.prune()
+        if (!settingsUnreadable.value) {
+            captures.load()
+            invocations.prune()
+        }
         runCatching { context.cacheDir.resolve("last_auth_failure_diag.json").delete() }
         if (!settingsUnreadable.value) cleanWebProfiles()
     }
@@ -140,6 +161,22 @@ class BridgeRuntime(val context: Context) {
     init {
         storageProblem.value?.let { logs.log("Storage", it, LogLevel.WARN) }
         logs.log("App", context.getString(R.string.gateway_initialized))
+        // Retention also applies to previously saved calls while new ones are memory-only.
+        scope.launch {
+            while (true) {
+                val now = Instant.now()
+                delay((QuotaDay.next(now).toEpochMilli() - now.toEpochMilli()).coerceAtLeast(1L) + 50L)
+                if (!settingsUnreadable.value) invocations.prune()
+            }
+        }
+        // Expire the oldest capture even while the gateway is idle. No polling or body reads.
+        scope.launch {
+            captureExpiryDelays(captures.summaries, state.state, settingsUnreadable).collectLatest { remaining ->
+                if (remaining == null) return@collectLatest
+                delay(remaining.coerceAtLeast(0) + 1)
+                if (!settingsUnreadable.value) captures.prune()
+            }
+        }
         scope.launch {
             state.state.combine(settingsUnreadable) { preferences, unavailable ->
                 if (unavailable) null
@@ -162,38 +199,32 @@ class BridgeRuntime(val context: Context) {
         }
     }
 
-    suspend fun awaitInitialization() { initialize.await() }
-
-    fun toggle() {
-        val start = !serviceRequested.value
-        if (start && (settingsUnreadable.value || webViewProblem.value != null)) return
-        val previousTransition = transitioning.value
-        val previousCommand = serviceCommand
-        val command = requestService(start)
-        val intent = Intent(context, GatewayService::class.java)
-            .setAction(if (start) GatewayService.START else GatewayService.STOP)
-            .putExtra(GatewayService.COMMAND, command)
-        try {
-            if (start) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
-        } catch (error: Exception) {
-            if (isServiceCommand(command)) {
-                serviceCommand = previousCommand
-                serviceRequested.value = !start
-                transitioning.value = previousTransition
-            }
-            if (start) reportStartupFailure(error) else report(error)
+    fun refreshRetention() {
+        scope.launch {
+            awaitInitialization()
+            if (settingsUnreadable.value) return@launch
+            invocations.prune()
+            logs.prune()
+            captures.prune()
         }
     }
 
-    internal fun requestService(start: Boolean): Long {
-        serviceCommand = ++nextServiceCommand
-        if (start) startProblem.value = null
-        serviceRequested.value = start
-        transitioning.value = start
-        return serviceCommand
-    }
+    suspend fun awaitInitialization() { initialize.await() }
 
-    internal fun isServiceCommand(command: Long): Boolean = serviceCommand == command
+    fun setServiceRequested(start: Boolean) {
+        if (start && (settingsUnreadable.value || webViewProblem.value != null)) return
+        try {
+            serviceCommands.submit(start) { command ->
+                if (start) startProblem.value = null
+                val intent = Intent(context, GatewayService::class.java)
+                    .setAction(if (start) GatewayService.START else GatewayService.STOP)
+                    .putExtra(GatewayService.COMMAND, command)
+                if (start) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
+            }
+        } catch (error: Exception) {
+            if (start) reportStartupFailure(error) else report(error)
+        }
+    }
 
     internal fun reportStartupFailure(error: Throwable) {
         if (error is CancellationException) return
@@ -219,7 +250,12 @@ class BridgeRuntime(val context: Context) {
                     throw GatewayFailure(500, message)
                 }
                 storageProblem.value = null
+                // The recovered policy must be applied before allowing the service
+                // to stage requests. Loading the capture index cleans old staging files.
+                captures.load()
+                invocations.prune()
                 settingsUnreadable.value = false
+                logs.prune()
                 if (reset) updateChecker.resetPreferences()
                 cleanWebProfiles()
             }
@@ -245,6 +281,10 @@ class BridgeRuntime(val context: Context) {
 
     suspend fun saveConfig(change: (GatewayConfig) -> GatewayConfig) {
         state.update { it.copy(config = change(it.config).normalized()) }
+        val config = state.snapshot.config
+        if (!config.keepReceiving || !config.saveCaptures) {
+            gateway.replay.receiving.value.forEach(gateway.replay::stopReceiving)
+        }
         scope.launch { captures.prune(); invocations.prune(); logs.prune() }
     }
 
@@ -340,7 +380,10 @@ class BridgeRuntime(val context: Context) {
                 }
                 if (wireless?.isHeld != true) {
                     wireless = runCatching {
-                        wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "GGGateway:Request")?.apply {
+                        @Suppress("DEPRECATION")
+                        val mode = if (android.os.Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                            else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                        wifi?.createWifiLock(mode, "GGGateway:Request")?.apply {
                             setReferenceCounted(false)
                             acquire()
                         }

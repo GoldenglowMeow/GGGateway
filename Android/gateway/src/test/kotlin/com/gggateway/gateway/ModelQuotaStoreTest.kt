@@ -11,6 +11,41 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ModelQuotaStoreTest {
+    @Test fun importRejectsConflictingOverridesAndUnknownFormats() {
+        val store = ModelQuotaStore()
+        for (invalid in listOf(
+            """{"version":2,"tiers":{"Pro":{"pg-gemini-4-neon":[7,8]}}}""",
+            """{"Pro":{"pg-gemini-4-neon":[7,8],"gemini-4-neon":[8,9]}}""",
+        )) assertFailsWith<IllegalArgumentException> { store.previewImport(invalid) }
+    }
+
+    @Test fun quotaSettingsOnlyListCatalogAndBuiltInsWhilePreservingPastUsageAndCaps() {
+        val store = ModelQuotaStore()
+        val retired = "gemini-4-argon"
+        val current = "gemini-future-new"
+        val account = Account(
+            id = "u", label = "Ultra", signedIn = true, tier = AccountTier.ULTRA,
+            models = listOf(CatalogModel(name = current), CatalogModel(name = "gemini-4-neon")),
+            cooldowns = mapOf(retired to Cooldown(Long.MAX_VALUE, "日请求额度已用尽")),
+        )
+        val catalog = Catalog.merge(listOf(account))
+        store.setCap(ModelQuotaCap(50, 100_000), retired, AccountTier.ULTRA)
+        val models = ModelQuotaStore.quotaSettingsModels(catalog)
+        assertEquals(ModelQuotaCap.UNKNOWN, store.cap(current, AccountTier.ULTRA))
+        assertTrue(current in models)
+        assertTrue("gemini-4-carbon" in models)
+        assertEquals(1, models.count { it == "gemini-4-neon" })
+        assertFalse(retired in models)
+        assertTrue("pg-$retired" in store.exportJson(models))
+
+        val (used, _) = store.computeModelStats(
+            models = models, catalog = catalog, accounts = listOf(account),
+            usageByAccount = mapOf(account.id to mapOf(retired to ModelCycleUsage(calls = 2, tokens = 100))),
+            period = QuotaPeriod.PREVIOUS, scopedAccountId = null,
+        )
+        assertEquals(2, used.single { it.upstreamModel == retired }.calls)
+    }
+
     @Test fun quotaConservationAcrossEarly429CrossMetric429AndOverCap() {
         val store = ModelQuotaStore()
         val now = 1_796_150_000_000L

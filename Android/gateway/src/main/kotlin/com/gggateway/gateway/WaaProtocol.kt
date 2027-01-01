@@ -5,6 +5,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -25,11 +27,12 @@ import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -76,6 +79,32 @@ data class WaaLoggingContextResult(
     val extensionHeader: String,
     val pendingTerms: WaaPendingTermsAcceptance?,
 )
+
+/** One visit and its own context. A missing context is usable only during backoff. */
+class WaaVisit private constructor(val id: String, val context: String?, val retryAt: Long?) {
+    val headers: Map<String, String> = buildMap {
+        put("x-aistudio-visit-id", id)
+        if (context != null) put("x-goog-ext-519733851-bin", context)
+    }
+
+    fun retryDue(now: Long = System.currentTimeMillis()): Boolean =
+        retryAt != null && (now >= retryAt || retryAt - now > RETRY_MS)
+
+    companion object {
+        private const val RETRY_MS = 60_000L
+
+        fun identityChanged(previousIndex: Int, previousEmail: String, page: WaaPageMetadata): Boolean =
+            (page.authUser != null && page.authUser != previousIndex) ||
+                (previousEmail.isNotBlank() && page.email.isNotBlank() && !previousEmail.equals(page.email, ignoreCase = true))
+
+        fun refreshed(previous: WaaVisit?, id: String, context: String?, pageMissing: Boolean,
+                      now: Long = System.currentTimeMillis()): WaaVisit {
+            if (!context.isNullOrBlank()) return WaaVisit(id, context, if (pageMissing) now + RETRY_MS else null)
+            return if (previous?.context != null) WaaVisit(previous.id, previous.context, now + RETRY_MS)
+            else WaaVisit(id, null, now + RETRY_MS)
+        }
+    }
+}
 
 data class WaaRawExchange(
     val statusCode: Int,
@@ -380,7 +409,25 @@ object WaaShellBridge {
         "Content-Security-Policy" to SANDBOX_FRAME_CSP,
     )
 
+    val PROFILE_FRAME_HEADERS: Map<String, String> = mapOf(
+        "Cache-Control" to "no-store",
+        "Content-Security-Policy" to "default-src 'none'; script-src 'unsafe-eval'; require-trusted-types-for 'script'; " +
+            "object-src 'none'; base-uri 'none'; form-action 'none'",
+    )
+
     const val SANDBOX_FRAME_HTML = "<!DOCTYPE html>"
+
+    private val sandboxPath = Regex("""/(?:u/[0-9]+/)?app/_/bscframe/?""")
+
+    // Profile WebViews can also be used for interactive login. Only serve the
+    // embedded document in a WAA shell, never arbitrary HTML or main navigations.
+    fun isSandboxFrame(
+        scheme: String?, host: String?, port: Int, userInfo: String?, path: String?,
+        method: String?, isForMainFrame: Boolean, destination: String?,
+    ): Boolean = !isForMainFrame && method.equals("GET", ignoreCase = true) &&
+        scheme.equals("https", ignoreCase = true) && host.equals("aistudio.google.com", ignoreCase = true) &&
+        (port == -1 || port == 443) && userInfo == null && path != null && sandboxPath.matches(path) &&
+        (destination == null || destination.equals("iframe", ignoreCase = true) || destination.equals("frame", ignoreCase = true))
 
     fun classifyInvalidProof(proof: String): String {
         if (proof.isEmpty()) return "empty"
@@ -600,18 +647,60 @@ object WaaShellBridge {
 }
 
 class WaaInterpreterCache(private val cacheDir: File? = null) {
-    private val memory = ConcurrentHashMap<String, String>()
+    private companion object {
+        const val MEMORY_LIMIT = 4
+        const val DISK_LIMIT = 16
+        val digestPattern = Regex("[A-Za-z0-9_-]{43}")
+    }
+
+    private val memory = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > MEMORY_LIMIT
+        },
+    )
+    private val diskLock = Mutex()
+    private var diskOrder: MutableList<File>? = null
+
+    suspend fun pruneDisk() = withContext(Dispatchers.IO) {
+        diskLock.withLock { trimDisk() }
+    }
+
+    private fun readDiskOrder(): MutableList<File>? {
+        val entries = cacheDir?.listFiles() ?: return null
+        return entries.asSequence().filter {
+            it.extension == "js" && digestPattern.matches(it.nameWithoutExtension) &&
+                Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+        }.map { it to it.lastModified() }
+            .sortedWith(compareBy({ it.second }, { it.first.name }))
+            .map { it.first }.toMutableList()
+    }
+
+    // Reconstruct write order once, then track successful writes even when timestamps tie.
+    private fun trimDisk(written: File? = null) {
+        val files = diskOrder ?: readDiskOrder() ?: return
+        if (written != null) {
+            files.remove(written)
+            files.add(written)
+        }
+        if (files.size > DISK_LIMIT) {
+            files.removeAll { !Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+            val excess = (files.size - DISK_LIMIT).coerceAtLeast(0)
+            files.subList(0, excess).removeAll { it.delete() }
+        }
+        diskOrder = files
+    }
 
     suspend fun load(hash: String): String? {
         memory[hash]?.let { return it }
         val file = fileFor(hash) ?: return null
         return withContext(Dispatchers.IO) {
-            if (!file.isFile) return@withContext null
-            val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withContext null
-            if (WaaProtocol.sha256Base64Url(bytes) != hash) return@withContext null
-            val text = bytes.toString(Charsets.UTF_8)
-            memory[hash] = text
-            text
+            diskLock.withLock {
+                memory[hash]?.let { return@withLock it }
+                if (!file.isFile) return@withLock null
+                val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withLock null
+                if (WaaProtocol.sha256Base64Url(bytes) != hash) return@withLock null
+                bytes.toString(Charsets.UTF_8).also { memory[hash] = it }
+            }
         }
     }
 
@@ -621,12 +710,15 @@ class WaaInterpreterCache(private val cacheDir: File? = null) {
         memory[hash] = source
         val file = fileFor(hash) ?: return
         withContext(Dispatchers.IO) {
-            runCatching {
-                file.parentFile?.mkdirs()
+            diskLock.withLock {
                 val tmp = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.tmp")
-                tmp.writeBytes(bytes)
-                if (!tmp.renameTo(file)) {
-                    file.writeBytes(bytes)
+                try {
+                    file.parentFile?.mkdirs()
+                    tmp.writeBytes(bytes)
+                    atomicReplace(tmp, file)
+                    trimDisk(file)
+                } catch (_: IOException) {
+                    // A failed disk write must not evict an older version.
                     tmp.delete()
                 }
             }
@@ -635,9 +727,8 @@ class WaaInterpreterCache(private val cacheDir: File? = null) {
 
     private fun fileFor(hash: String): File? {
         val dir = cacheDir ?: return null
-        val safe = hash.filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
-        if (safe.isEmpty()) return null
-        return File(dir, "$safe.js")
+        if (!digestPattern.matches(hash)) return null
+        return File(dir, "$hash.js")
     }
 }
 
@@ -959,8 +1050,11 @@ class WaaNetworkClient(
             if (diagnostics != null) eventListener(timing)
         }.build()
         diagnostics?.begin(endpoint, timing)
+        val login = diagnostics?.loginRequest(endpoint, request, timing)
         return try {
-            readResponse(scoped.newCall(request), maxBytes)
+            readResponse(scoped.newCall(request), maxBytes).also { (status, headers, bytes) ->
+                login?.invoke(status, headers, if (status == 401) bytes.decodeToString(0, minOf(4096, bytes.size)) else null, null)
+            }
         } catch (error: IOException) {
             if (currentCoroutineContext().isActive) diagnostics?.failure(endpoint, timing, error)
             throw error

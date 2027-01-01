@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import okhttp3.Call
 import okhttp3.Callback
@@ -52,8 +53,14 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
     fun releaseUrl(version: String): String = "https://github.com/$repository/releases/tag/android-v$version"
 
     suspend fun latestVersion(): String = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(15_000L) { latestVersion { loadPage(it) } }
+            ?: throw IOException("GitHub update check timed out")
+    }
+
+    private suspend fun loadPage(page: Int): String {
         val url = "https://api.github.com/repos/$repository/releases".toHttpUrl().newBuilder()
-            .addQueryParameter("per_page", "30")
+            .addQueryParameter("per_page", PAGE_SIZE.toString())
+            .addQueryParameter("page", page.toString())
             .build()
         val request = Request.Builder()
             .url(url)
@@ -61,14 +68,24 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "GGGateway/${installedVersion.text}")
             .build()
-        client.newCall(request).await().use { response ->
+        return client.newCall(request).await().use { response ->
             if (!response.isSuccessful) throw IOException("GitHub HTTP ${response.code}")
-            val body = response.body?.string() ?: throw IOException("Empty GitHub response")
-            newestVersion(body, installedVersion).text
+            response.body?.string() ?: throw IOException("Empty GitHub response")
         }
     }
 
+    internal suspend fun latestVersion(load: suspend (Int) -> String): String {
+        for (page in 1..10) {
+            val releases = parseJson(load(page)) as? JsonArray ?: throw IOException("Invalid GitHub response")
+            val available = newestVersion(releases)
+            if (available != null) return maxOf(installedVersion, available).text
+            if (releases.size < PAGE_SIZE) return installedVersion.text
+        }
+        throw IOException("Release page limit reached")
+    }
+
     companion object {
+        private const val PAGE_SIZE = 30
         private val repositoryPattern = Regex("[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
         private val client by lazy { OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).build() }
 
@@ -84,14 +101,13 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
             return AppReleaseVersion.parse(installedVersion)?.let { ReleaseUpdates(trimmed, it) }
         }
 
-        internal fun newestVersion(body: String, minimum: AppReleaseVersion): AppReleaseVersion {
-            val releases = parseJson(body) as? JsonArray ?: throw IOException("Invalid GitHub response")
-            var newest = minimum
+        private fun newestVersion(releases: JsonArray): AppReleaseVersion? {
+            var newest: AppReleaseVersion? = null
             for (release in releases) {
                 if (release["draft"].boolean != false || release["prerelease"].boolean != false) continue
                 val tag = release["tag_name"].text?.takeIf { it.startsWith("android-v") } ?: continue
                 val version = AppReleaseVersion.parse(tag.removePrefix("android-v")) ?: continue
-                if (version <= newest) continue
+                if (newest != null && version <= newest) continue
                 val expected = "GGGateway-Android-v${version.text}.apk"
                 if (release["assets"].items.any {
                     it["name"].text == expected && it["state"].text == "uploaded" && (it["size"].long ?: 0) > 0
@@ -158,6 +174,7 @@ class ReleaseUpdateCoordinator(
     }
 
     private var generation = 0L
+    private var failedAt: Long? = null
     private var sessionIgnoredVersion: AppReleaseVersion? = null
     private val mutableAutoCheck = MutableStateFlow(store.getAutoCheck(defaultValue = true))
     private val mutablePrompt = MutableStateFlow<Prompt?>(null)
@@ -211,6 +228,7 @@ class ReleaseUpdateCoordinator(
 
     fun resetPreferences() {
         generation++
+        failedAt = null
         store.clear()
         sessionIgnoredVersion = null
         mutableAutoCheck.value = true
@@ -226,19 +244,21 @@ class ReleaseUpdateCoordinator(
 
         val now = nowMillis()
         val last = store.getLastCheckMillis(source.repository)
-        if (!manual && last > 0L && now >= last && now - last < CHECK_INTERVAL_MILLIS) {
+        val backingOff = failedAt?.let { now >= it && now - it < 15 * 60_000L } == true
+        if (!manual && (backingOff || last > 0L && now >= last && now - last < CHECK_INTERVAL_MILLIS)) {
             presentCachedIfEligible(source)
             return
         }
 
         val requestGeneration = generation
         mutableStatus.value = Status.Checking
-        store.setLastCheckMillis(source.repository, now)
         try {
             val latestText = fetchLatest(source)
             if (requestGeneration != generation) return
             val parsed = AppReleaseVersion.parse(latestText) ?: throw IOException("Invalid release version: $latestText")
             store.setCachedVersion(source.repository, parsed.text)
+            store.setLastCheckMillis(source.repository, now)
+            failedAt = null
             mutableStatus.value = statusFor(parsed, source)
             presentIfEligible(parsed, source, manual)
         } catch (error: CancellationException) {
@@ -248,6 +268,7 @@ class ReleaseUpdateCoordinator(
             throw error
         } catch (_: Exception) {
             if (requestGeneration != generation) return
+            failedAt = now
             if (previous is Status.Available) {
                 mutableStatus.value = previous.copy(checkFailed = manual)
                 if (!manual) presentCachedIfEligible(source)

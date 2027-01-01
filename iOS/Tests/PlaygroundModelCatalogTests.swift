@@ -3,6 +3,20 @@ import XCTest
 @testable import GGGateway
 
 final class PlaygroundModelCatalogTests: XCTestCase {
+    func testMostCompleteDirectoryDefinesOrderAndMissingModelIsNotAnUnknownDirectory() throws {
+        let accounts = (0..<3).map { AccountProfile(id: UUID(), label: "Account \($0)") }
+        let x = PlaygroundCatalogModel(upstreamModel: "gemini-future-x", displayName: "X")
+        let y = PlaygroundCatalogModel(upstreamModel: "gemini-future-y", displayName: "Y")
+        let z = PlaygroundCatalogModel(upstreamModel: "gemini-future-z", displayName: "Z")
+        let merged = PlaygroundCatalogEntry.merged([(accounts[0], [x]), (accounts[1], [z, y])])
+        XCTAssertEqual(merged.map(\.model.upstreamModel), [z.upstreamModel, y.upstreamModel, x.upstreamModel])
+        let spec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-future-x", discoveredEntries: merged))
+        XCTAssertTrue(spec.allows(accounts[0]))
+        XCTAssertFalse(spec.allows(accounts[1]))
+        XCTAssertTrue(spec.allows(accounts[2]))
+        XCTAssertEqual(spec.knownCatalogIDs, Set(accounts.prefix(2).map(\.id)))
+    }
+
     func testCatalogFiltersUseFamilies() {
         XCTAssertEqual(PlaygroundCatalogFilter.allCases, [.all, .gemini3, .gemini4, .gemma])
         let groups: [(String, PlaygroundCatalogFilter)] = [
@@ -117,6 +131,42 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         entry.add(ultraModel, accountID: UUID(), tier: .free)
         entry.add(proModel, accountID: UUID(), tier: .free)
         XCTAssertEqual(entry.requiredTier, .pro)
+    }
+
+    func testListingOptionsExpandSupportedVariantsBeforeGeminiPagination() throws {
+        let base = "pg-gemini-4-neon"
+        let models = [
+            PlaygroundCatalogModel(upstreamModel: "gemini-4-neon", displayName: "Neon", thinkingLevels: ["LOW", "HIGH"]),
+            PlaygroundCatalogModel(upstreamModel: "plain-model", displayName: "Plain", thinkingLevels: [])
+        ]
+        func ids(_ options: ModelListing) throws -> [String] {
+            let response = try PlaygroundCatalogModel.listResponse(models, kind: .openAI, query: [:], options: options)
+            return try XCTUnwrap(response["data"]?.arrayValue).compactMap { $0["id"]?.stringValue }
+        }
+        let plain = models[1].id
+        XCTAssertEqual(try ids(ModelListing()), [base, plain])
+        XCTAssertEqual(try ids(ModelListing(thinking: true, combined: true)), [base, base + "-low", base + "-high", plain])
+        XCTAssertEqual(try ids(ModelListing(search: true, combined: true)), [base, base + "-search", plain, plain + "-search"])
+        var options = ModelListing(thinking: true, search: true)
+        let common = [base, base + "-low", base + "-high", base + "-search"]
+        XCTAssertEqual(try ids(options), common + [plain, plain + "-search"])
+        options.combined = true
+        let expected = common + [base + "-search-low", base + "-search-high", plain, plain + "-search"]
+        XCTAssertEqual(try ids(options), expected)
+        let first = try PlaygroundCatalogModel.listResponse(models, kind: .gemini, query: ["pageSize": "5"], options: options)
+        let token = try XCTUnwrap(first["nextPageToken"]?.stringValue)
+        XCTAssertEqual(token, base + "-search-low")
+        let next = try PlaygroundCatalogModel.listResponse(models, kind: .gemini, query: ["pageToken": token], options: options)
+        let rows = try XCTUnwrap(first["models"]?.arrayValue) + XCTUnwrap(next["models"]?.arrayValue)
+        XCTAssertEqual(rows.compactMap { $0["name"]?.stringValue }, expected.map { "models/" + $0 })
+        XCTAssertEqual(next["models"]?[0]?["baseModelId"]?.stringValue, models[0].upstreamModel)
+        XCTAssertEqual(next["models"]?[0]?["displayName"]?.stringValue, "Neon · Google 搜索 · HIGH")
+        XCTAssertNil(next["nextPageToken"])
+        for id in expected {
+            XCTAssertEqual(PlaygroundModelCatalog.resolve(id, catalogModels: models)?.displayModel, id)
+        }
+        let saved = try JSONDecoder().decode(ProxyConfig.self, from: Data("{}".utf8))
+        XCTAssertEqual(saved.modelListing, ModelListing())
     }
 
     func testListsUseProtocolFieldsAndPageThroughTheSameIDs() throws {
@@ -464,6 +514,7 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[1]"), .pro)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[1,null,1]"), .pro)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[1,null,0]"), .proTrial)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse(#"["1",null,"0"]"#), .proTrial)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[2]"), .ultra)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[2,null,1]"), .ultra)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[2,null,0]"), .ultraTrial)

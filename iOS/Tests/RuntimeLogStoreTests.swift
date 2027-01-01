@@ -221,13 +221,22 @@ final class RuntimeLogStoreTests: XCTestCase {
                 message: "entry \(i)"
             ))
         }
-        let all = await store.exportAll(
-            launchID: store.currentLaunch.id,
-            filter: RuntimeLogFilter(levels: Set(LogLevel.allCases), query: "")
-        )
-        XCTAssertEqual(all.count, total)
-        XCTAssertEqual(all.first?.id, 1)
-        XCTAssertEqual(all.last?.id, Int64(total))
+        let url = dir.appendingPathComponent("export.txt")
+        let live = [1, total, total + 1].map {
+            LogEntry(id: Int64($0), timestamp: Date(), level: .info, category: "Test", message: "entry \($0)")
+        }
+        let count = try await store.export(to: url, launchID: store.currentLaunch.id,
+            filter: RuntimeLogFilter(levels: Set(LogLevel.allCases), query: ""), live: live)
+        let lines = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(count, total + 1)
+        XCTAssertEqual(lines.count, count)
+        XCTAssertTrue(lines.first?.hasSuffix("entry 1") == true)
+        XCTAssertTrue(lines.last?.hasSuffix("entry 351") == true)
+        let empty = dir.appendingPathComponent("empty.txt")
+        let noMatches = try await store.export(to: empty, launchID: store.currentLaunch.id,
+            filter: RuntimeLogFilter(levels: [.error], query: ""), live: live)
+        XCTAssertEqual(noMatches, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: empty.path))
     }
 
     func testHistoryPublishesAccurateTotalEntryCountAcrossReopenAndClear() async throws {

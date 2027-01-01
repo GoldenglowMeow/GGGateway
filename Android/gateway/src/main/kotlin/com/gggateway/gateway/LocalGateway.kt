@@ -25,6 +25,7 @@ import io.ktor.utils.io.jvm.javaio.toOutputStream
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
@@ -32,7 +33,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -41,8 +41,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runInterruptible
-import kotlinx.coroutines.selects.onTimeout
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,11 +53,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.BindException
-import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
-import java.net.NetworkInterface
-import java.net.URI
 import java.util.UUID
 
 private const val REQUEST_BODY_LIMIT = 32 * 1024 * 1024
@@ -80,13 +75,19 @@ class LocalGateway(
     private val elapsedTime: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sseKeepaliveIntervalMs: Long = 25_000L,
     private val ssePreHeaderKeepaliveMs: Long = 100_000L,
+    private val lanPublisher: LanPublisher = LanPublisher(),
+    private val streamBufferLimitBytes: Long = StreamBufferPool.REQUEST_LIMIT,
 ) {
     private val lifecycle = Mutex()
     private val listeners = mutableListOf<EmbeddedServer<GatewayCioEngine, CIOApplicationEngine.Configuration>>()
     private val status = MutableStateFlow(GatewayPhase.STOPPED)
     private val startedAt = MutableStateFlow<Long?>(null)
     private val requests = mutableSetOf<Job>()
+    private var publication: Job? = null
+    val lanNameStatus = lanPublisher.status
+    val lanAddresses = lanPublisher.addresses
     val phase = status.asStateFlow()
+    val replay = ResponseReplay(state, captures, { status.value == GatewayPhase.RUNNING }, elapsedTime)
     val runningSince = startedAt.asStateFlow()
     @Volatile private var generation = 0L
     @Volatile var boundPort: Int? = null
@@ -97,6 +98,7 @@ class LocalGateway(
 
     companion object {
         const val TUNNEL_ORIGIN_HEADER = "X-GG-Tunnel-Origin"
+        internal const val CORS_ORIGIN = "*"
     }
 
     suspend fun start() {
@@ -136,6 +138,9 @@ class LocalGateway(
                 if (session == generation && status.value == GatewayPhase.STARTING) {
                     startedAt.value = elapsedTime()
                     status.value = GatewayPhase.RUNNING
+                    if (state.snapshot.config.allowLan) {
+                        publication = CoroutineScope(lanPublisher.dispatcher).launch { lanPublisher.run(state, logs) }
+                    }
                 }
             }
         } catch (error: Exception) {
@@ -152,8 +157,13 @@ class LocalGateway(
         val active = status.value != GatewayPhase.STOPPED
         generation++
         status.value = GatewayPhase.STOPPED
+        replay.reset()
         startedAt.value = null
         boundPort = null
+        // Release blocked upstream reads before awaiting any publication cleanup.
+        val previousPublication = publication
+        previousPublication?.cancel()
+        publication = null
         val pending = synchronized(requests) { requests.toList().also { requests.clear() } }
         withContext(cleanupDispatcher) {
             pending.forEach { it.cancel() }
@@ -164,6 +174,7 @@ class LocalGateway(
                 upstream.stop()
             }
         }
+        previousPublication?.join()
         if (active) logs.log("HTTP", "本地服务已停止")
     }
 
@@ -224,14 +235,14 @@ class LocalGateway(
                 throw error
             }
             val hasApiKey = LocalApiKey.valid(LocalApiKey.normalize(config.apiKey))
-            val origin = localOrigin(call, port, config.allowLan, config.ipv6Loopback, hasApiKey)
-            if (origin != null) {
-                call.response.header(HttpHeaders.AccessControlAllowOrigin, origin)
+            val cors = allowCrossOrigin(call, port, config.allowLan, config.ipv6Loopback, hasApiKey)
+            if (cors) {
+                call.response.header(HttpHeaders.AccessControlAllowOrigin, CORS_ORIGIN)
                 call.response.header(HttpHeaders.Vary, "Origin")
                 call.response.header(HttpHeaders.AccessControlExposeHeaders, "Retry-After")
             }
             if (method == HttpMethod.Options) {
-                if (origin != null) {
+                if (cors) {
                     call.response.header(HttpHeaders.AccessControlAllowMethods, "GET, POST, OPTIONS")
                     call.response.header(HttpHeaders.AccessControlAllowHeaders, "*, Authorization")
                     if (call.request.headers["Access-Control-Request-Private-Network"]?.trim().equals("true", ignoreCase = true)) {
@@ -242,21 +253,19 @@ class LocalGateway(
                 return
             }
             val query = call.request.queryParameters.entries().mapNotNull { (key, values) -> values.firstOrNull()?.let { key to it } }.toMap()
-            if (!validKey(call, query["key"], config)) {
-                throw GatewayFailure(401, "Invalid API key")
-            }
+            val key = authenticatedKey(call, query["key"], config) ?: throw GatewayFailure(401, "Invalid API key")
             if (status.value != GatewayPhase.RUNNING) throw GatewayFailure(503, "本地服务正在启动，正在加载模型目录。")
             val catalog = upstream.catalog()
             if (method == HttpMethod.Get && path.trimEnd('/') in setOf("/v1/models", "/v1beta/models")) {
-                val payload = try { catalog.list(protocol, query) } catch (error: IllegalArgumentException) { throw GatewayFailure(400, error.message.orEmpty()) }
+                val payload = try { catalog.list(protocol, query, config.modelListing) } catch (error: IllegalArgumentException) { throw GatewayFailure(400, error.message.orEmpty()) }
                 call.json(payload)
                 return
             }
-            if (method == HttpMethod.Post && (path == "/v1/chat/completions" || target(path) != null)) {
-                invoke(call, protocol, path, safePath, query, catalog, id, contentLength)
+            if (method == HttpMethod.Post && (GatewayRoutePath.usesBodyModel(path) || target(path) != null)) {
+                invoke(call, protocol, path, safePath, query, catalog, id, contentLength, key)
                 return
             }
-            throw GatewayFailure(404, "Unsupported route: ${method.value} $safePath")
+            throw UnsupportedRoute("Unsupported route: ${method.value} $safePath")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: ClientDisconnected) {
@@ -282,7 +291,7 @@ class LocalGateway(
     private fun target(path: String): MatchResult? = GatewayRoutePath.parseGeminiAction(path)
 
     private suspend fun invoke(call: ApplicationCall, protocol: ApiProtocol, path: String, safePath: String,
-        query: Map<String, String>, catalog: Catalog, id: Long, contentLength: Long?) {
+        query: Map<String, String>, catalog: Catalog, id: Long, contentLength: Long?, key: LocalAccessKey) {
         val target = target(path)
         val requestedDelivery = target?.let {
             when {
@@ -294,6 +303,7 @@ class LocalGateway(
         val acceptsSse = call.request.headers.getAll(HttpHeaders.Accept).orEmpty()
             .any { header -> header.split(',').any { it.substringBefore(';').trim().equals("text/event-stream", true) } }
         val trace = InvocationTrace(invocations, InvocationRecord(path = safePath, protocol = protocol,
+            apiKeyId = key.id, apiKeyName = key.name,
             model = diagnosticField(target?.groupValues?.get(1).orEmpty(), 256),
             delivery = (requestedDelivery ?: if (acceptsSse) Delivery.SSE else Delivery.ONE).label,
             status = InvocationStatus.ACTIVE))
@@ -304,13 +314,17 @@ class LocalGateway(
         var end = InvocationStatus.SUCCESS
         var errorMessage: String? = null
         var clientResponse: String? = null
+        val requestJob = currentCoroutineContext().job
+        val socketReader = call.attributes[ClientSocketReadJob]
+        val receiver = if (capturesOn && state.snapshot.config.keepReceiving)
+            ReplayReceiver(replay, trace.record.id, requestJob) else null
         fun interrupted() {
-            val stopped = id != generation || status.value == GatewayPhase.STOPPED
+            val stopped = !isLive(id) && receiver?.detached != true
             code = if (stopped) 503 else 499
             end = if (stopped) InvocationStatus.ERROR else InvocationStatus.CANCELLED
             errorMessage = if (stopped) "本地服务已停止。" else "Client disconnected"
         }
-        val requestJob = currentCoroutineContext().job
+        var completed = false
         var disconnect: DisposableHandle? = null
         try {
             try {
@@ -318,19 +332,39 @@ class LocalGateway(
                     val headers = call.request.headers.entries()
                         .filterNot { (key, _) -> key.equals(TUNNEL_ORIGIN_HEADER, ignoreCase = true) }
                         .joinToString("\n") { (key, fields) -> "$key: ${fields.joinToString(", ")}" }
-                    capture = RequestCapture(DiagnosticRedaction.sanitize(headers))
+                    capture = RequestCapture(DiagnosticRedaction.sanitize(headers), protocol, receiver)
                 }
-                val request = readRequest(call, contentLength, trace.record.id.takeIf { capturesOn })
+                val request = readRequest(call, contentLength, trace.record.id.takeIf { capturesOn }, receiver)
+                fun armDisconnect() {
+                    disconnect?.dispose()
+                    disconnect = socketReader.invokeOnCompletion {
+                        if (receiver?.disconnect() != true) requestJob.cancel(CancellationException("Client disconnected"))
+                    }
+                }
+                fun disarmDisconnect() {
+                    disconnect?.dispose()
+                    disconnect = null
+                }
+                armDisconnect()
+                currentCoroutineContext().ensureActive()
+                if (protocol == ApiProtocol.INTERACTIONS && call.request.headers.getAll("Api-Revision")
+                        .orEmpty().any { it.trim() == "2026-05-07" }) {
+                    throw GatewayFailure(400, "Api-Revision 2026-05-07 已停用，请升级 SDK 并使用 steps 格式。")
+                }
                 val name = target?.groupValues?.get(1)
                     ?: request["model"].text?.takeIf(String::isNotBlank)
-                    ?: "pg-${Playground.BOOTSTRAP_MODEL}"
+                    ?: if (protocol.stateless) throw GatewayFailure(400, "model is required") else "pg-${Playground.BOOTSTRAP_MODEL}"
                 val delivery = requestedDelivery ?: if (request["stream"].boolean == true) Delivery.SSE else Delivery.ONE
-                val safeName = diagnosticField(name, 256)
+                val spec = catalog.resolve(name)
+                val safeName = diagnosticField(spec?.requestId ?: name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
-                val spec = catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown model: $safeName")
-                val body = RequestConversion.gemini(protocol, request, spec, signatures)
-                val search = body["tools"].items.any { it["googleSearch"].present != null }
-                val wire = WireEncoder.encode(body, spec.model.name)
+                if (protocol.stateless && spec == null) StatelessRequest.validate(request)
+                if (spec == null) throw GatewayFailure(404, "Unknown model: $safeName")
+                val body = RequestConversion.gemini(protocol, request, spec, signatures) { repaired, discarded ->
+                    logs.log("Request", "[${trace.record.id}] 历史工具参数已修复 $repaired 组，回退为空对象 $discarded 组", LogLevel.DEBUG)
+                }
+                val search = body.hasGroundingTools()
+                val wire = WireEncoder.encode(body, spec.model.name, spec.model.wireCapabilities)
                 val thinkingConfig = body["generationConfig"]["thinkingConfig"]
                 val thinkingLevel = thinkingConfig["thinkingLevel"].text
                 val thinkingDisabled = thinkingLevel == null && thinkingConfig["thinkingBudget"].integer == 0
@@ -341,39 +375,55 @@ class LocalGateway(
                         mime?.startsWith("image/") == true
                     } }) }
                 trace.resolved(safeName, safeUpstreamModel, thinkingLevel ?: spec.thinking, thinkingDisabled)
+                currentCoroutineContext().ensureActive()
+                val original = replay.claim(key, trace.record, socketReader)
+                if (original != null) {
+                    capture = null
+                    trace.update { it.copy(replayOf = original.id, upstreamModel = "") }
+                    trace.event("匹配待回放响应", original.invocationId ?: original.id)
+                    val bodyText = replay.read(original)
+                    ensureLive(id)
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    if (delivery != Delivery.ONE) call.response.header("X-Accel-Buffering", "no")
+                    val mime = if (delivery == Delivery.SSE) ContentType.Text.EventStream else ContentType.Application.Json
+                    disarmDisconnect()
+                    writingResponse { call.respondBytesWriter(mime, HttpStatusCode.OK) { writeFrame(bodyText) } }
+                    trace.event("回放完成", "已返回保存的响应")
+                    return
+                }
                 val conversion = ResponseConversion(protocol, spec, delivery != Delivery.ONE, request["stream_options"]["include_usage"].boolean ?: true,
-                    search, capturesOn, signatures)
+                    search, capturesOn, signatures, request) {
+                    logs.log("HTTP", "[${trace.record.id}] OpenAI 搜索引用超出限制，已省略部分标注。", LogLevel.WARN)
+                }
                 response = conversion
-                fun armDisconnect() {
-                    disconnect?.dispose()
-                    disconnect = call.attributes[ClientSocketReadJob].invokeOnCompletion {
-                        requestJob.cancel(CancellationException("Client disconnected"))
-                    }
-                }
-                fun disarmDisconnect() {
-                    disconnect?.dispose()
-                    disconnect = null
-                }
-                armDisconnect()
                 currentCoroutineContext().ensureActive()
                 streamPower.acquire().use {
                     if (delivery == Delivery.ONE) {
-                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it) {} }
+                        upstream.generate(spec, wire, catalog, trace, capture) {
+                            receiver?.buffered(protocol, it)
+                            conversion.accept(it) {}
+                        }
                         ensureLive(id)
+                        conversion.checkGeneration()
                         val payload = conversion.clientResponse() ?: throw GatewayFailure(502, "上游响应为空。")
-                        if (capturesOn) clientResponse = capturedJson(payload)
+                        if (capturesOn) {
+                            clientResponse = capturedJson(payload)
+                            capture?.replay?.accept(payload)
+                        }
                         trace.returningBufferedResponse()
                         disarmDisconnect()
-                        call.json(payload)
+                        completed = true
+                        if (receiver?.detached != true) call.json(payload)
                         trace.observeClientResponse(payload)
                         ensureLive(id)
                         conversion.commitSignatures()
                     } else {
                         val streaming = streamGeneration(call, id, protocol, delivery, spec, wire, catalog, trace, capture, conversion,
                             armDisconnect = ::armDisconnect, disarmDisconnect = ::disarmDisconnect)
-                        code = streaming.first
-                        errorMessage = streaming.second
+                        code = streaming.status
+                        errorMessage = streaming.message
                         end = if (code == 200) InvocationStatus.SUCCESS else InvocationStatus.ERROR
+                        completed = streaming.complete
                     }
                 }
             } catch (error: Exception) {
@@ -384,7 +434,7 @@ class LocalGateway(
                 code = failure.status
                 end = InvocationStatus.ERROR
                 errorMessage = failure.message
-                if (!call.response.isCommitted) {
+                if (!call.response.isCommitted && receiver?.detached != true) {
                     disconnect?.dispose()
                     if (failure.retryAfter != null) call.response.header(HttpHeaders.RetryAfter, failure.retryAfter.toString())
                     val payload = clientError(protocol, failure)
@@ -399,47 +449,74 @@ class LocalGateway(
         } catch (_: ClientDisconnected) {
             interrupted()
         } finally {
+            val completedMs = trace.durationMs
             disconnect?.dispose()
+            receiver?.finish()
+            if (receiver?.detached == true) {
+                if (!isLive(id)) trace.event("本地服务已停止", "已停止继续接收")
+                val failure = errorMessage?.takeIf { code != 499 && code != 200 }?.let { "HTTP $code $it" }
+                interrupted()
+                if (code == 499 && failure != null) errorMessage = "Client disconnected · $failure"
+            }
+            if (response?.skippedAudio == true) {
+                logs.log("HTTP", "[${trace.record.id}] OpenAI 接口暂不支持音频输出，已略过内联音频。", LogLevel.WARN)
+            }
             val captured = capture
             withContext(NonCancellable) {
+                if (capturesOn && captured == null) captures.discardStage(trace.record.id)
+                val raw = clientResponse ?: captured?.clientRaw?.text().orEmpty()
+                val saved = completed && (code == 200 || code == 499 && receiver != null) &&
+                    captured?.replay?.complete(trace.record.delivery, raw) == true
                 val captureId = if (captured != null) runCatching {
                     val last = captured.lastRound
                     val summary = CaptureSummary(id = trace.record.id, invocationId = trace.record.id, category = CaptureCategory.CHAT,
                         method = "POST", clientPath = safePath, protocolKind = protocol.label, model = trace.record.model,
+                        apiKeyId = key.id, keyVersion = key.version ?: key.id, delivery = trace.record.delivery,
+                        responseSaved = saved, hasTools = captured.replay.hasTools,
+                        responseTruncated = raw.endsWith(TRUNCATION),
                         accountLabel = trace.record.accountLabel, stream = trace.record.stream, httpStatus = code,
-                        durationMs = trace.durationMs, errorMessage = errorMessage?.let(DiagnosticRedaction::sanitize)?.takeUtf16Safe(2048))
+                        durationMs = completedMs, errorMessage = errorMessage?.let(DiagnosticRedaction::sanitize)?.takeUtf16Safe(2048))
                     captures.saveStaged(CapturedTraffic(summary = summary, clientRequestHeaders = captured.headers,
                         upstreamWireBody = last?.wireBody.orEmpty(), upstreamRawResponse = last?.rawResponse.orEmpty(),
                         upstreamRounds = captured.allRounds, upstreamChunks = captured.upstreamChunks,
                         upstreamMergedResponse = capturedJson(response?.mergedGemini()),
-                        clientRawResponse = clientResponse ?: captured.clientRaw.text(), clientChunks = captured.clientChunks,
+                        clientRawResponse = raw, clientChunks = captured.clientChunks,
                         clientMergedResponse = clientResponse ?: capturedJson(response?.clientResponse())), captured.wireBodies)
                 }.onFailure { logs.log("Capture", "请求与响应数据保存失败（${it.javaClass.simpleName}）", LogLevel.WARN) }.getOrNull() else null
-                trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0)
+                if (saved && captureId != null) {
+                    trace.update { it.copy(responseSaved = true) }
+                    if (code == 499) trace.event("响应已保存", "客户端断开后已收全响应")
+                }
+                trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0, completedMs)
                 if (end != InvocationStatus.SUCCESS) logs.log("Request", "[${trace.record.id.take(6)}] HTTP $code $errorMessage", LogLevel.WARN)
             }
         }
     }
 
+    private data class StreamOutcome(val status: Int, val message: String?, val complete: Boolean)
+
     private suspend fun streamGeneration(
         call: ApplicationCall, id: Long, protocol: ApiProtocol, delivery: Delivery, spec: ModelSpec, wire: JsonArray, catalog: Catalog,
         trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion,
         armDisconnect: () -> Unit, disarmDisconnect: () -> Unit,
-    ): Pair<Int, String?> {
+    ): StreamOutcome {
         var failure: GatewayFailure? = null
         var terminalDelivered = false
+        var upstreamComplete = false
+        val messages = StreamBufferPool.shared.Queue(streamBufferLimitBytes)
         try {
             coroutineScope {
-                data class Message(val event: OutputEvent? = null, val failure: GatewayFailure? = null)
-                val messages = Channel<Message>(32)
                 val producer = launch {
-                    suspend fun emit(event: OutputEvent) { messages.send(Message(event = event)) }
                     try {
-                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it, ::emit) }
+                        val emit = messages::send
+                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it, emit) }
+                        conversion.checkGeneration()
                     } catch (error: CancellationException) {
+                        // A cancelled child does not cancel its parent. Never report that as a clean EOF.
+                        messages.close(GatewayFailure(499, error.message ?: "请求已取消"))
                         throw error
                     } catch (error: Exception) {
-                        messages.send(Message(failure = error as? GatewayFailure ?: GatewayFailure(502, error.message ?: "Generation failed")))
+                        messages.close(error as? GatewayFailure ?: GatewayFailure(502, error.message ?: "Generation failed"))
                     } finally {
                         messages.close()
                     }
@@ -448,124 +525,183 @@ class LocalGateway(
                     val config = state.snapshot.config
                     val fromTunnel = isFromLocalTunnel(call)
                     val preHeaderKeepaliveMs =
-                        if (delivery == Delivery.SSE && fromTunnel && config.tunnelPreHeaderKeepalive && ssePreHeaderKeepaliveMs > 0L) {
+                        if (fromTunnel && config.tunnelPreHeaderKeepalive && ssePreHeaderKeepaliveMs > 0L) {
                             ssePreHeaderKeepaliveMs
                         } else 0L
 
-                    // Wait up to preHeaderKeepaliveMs before committing 200 (tunnel SSE only) so normal upstream errors keep their real HTTP status code.
-                    var committedEarly = false
-                    val first: Message? = if (preHeaderKeepaliveMs > 0L) {
-                        val initial = select<kotlinx.coroutines.channels.ChannelResult<Message>?> {
-                            messages.onReceiveCatching { it }
-                            onTimeout(preHeaderKeepaliveMs) { null }
-                        }
-                        if (initial == null) {
-                            committedEarly = true
-                            null
-                        } else {
-                            initial.getOrNull()
-                        }
-                    } else {
-                        messages.receiveCatching().getOrNull()
-                    }
-                    first?.failure?.let { throw it }
-                    val immediateFinish = if (!committedEarly && first == null) {
+                    // Keep the real HTTP error until the first tunnel heartbeat, for SSE and JSON streams.
+                    val first = messages.receive(preHeaderKeepaliveMs)
+                    val committedEarly = first == StreamRead.TimedOut
+                    if (first is StreamRead.Failed) throw first.error
+                    val finishImmediately = first == StreamRead.End
+                    var firstEvent = (first as? StreamRead.Frame)?.event
+                    val immediateFinish = if (finishImmediately) {
                         disarmDisconnect()
                         ensureLive(id)
                         buildList { conversion.finish(::add) }.ifEmpty { throw GatewayFailure(502, "上游响应为空。") }
                     } else emptyList()
                     ensureLive(id)
+                    messages.overflow?.let { throw it }
                     val contentType = if (delivery == Delivery.SSE) ContentType.Text.EventStream else ContentType.Application.Json
                     call.response.header("X-Accel-Buffering", "no")
-                    writingResponse {
-                        call.respondBytesWriter(contentType, HttpStatusCode.OK) {
-                            var any = false
-                            suspend fun framing(frame: String) {
-                                writeFrame(frame)
-                                capture?.clientRaw?.append(frame)
-                            }
-                            if (delivery == Delivery.JSON_ARRAY) framing("[")
-                            suspend fun write(event: OutputEvent) {
-                                ensureLive(id)
-                                val json = event.body.toString()
-                                val payload = if (delivery == Delivery.SSE) "data: $json\n\n"
-                                else (if (any) "," else "") + json
-                                writeFrame(payload)
-                                trace.observeClientResponse(event.body)
-                                any = true
-                                capture?.clientChunk(payload, json)
-                            }
-                            suspend fun writeStreamEvent(event: OutputEvent) {
-                                val terminal = delivery == Delivery.SSE && event.isTerminal(protocol)
-                                val watchRemainingUpstream = terminal && protocol == ApiProtocol.GEMINI
-                                if (terminal) {
-                                    // Pause callback strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
-                                    ensureLive(id)
-                                    disarmDisconnect()
-                                }
-                                write(event)
-                                if (terminal) {
-                                    terminalDelivered = true
-                                    if (watchRemainingUpstream) {
-                                        // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
-                                        armDisconnect()
-                                        ensureLive(id)
-                                    }
-                                }
-                            }
-                            if (committedEarly) {
-                                ensureLive(id)
-                                writeFrame(": keepalive\n\n")
-                            }
-                            if (first != null || committedEarly) {
-                                first?.event?.let { writeStreamEvent(it) }
-                                while (true) {
-                                    // Pre-header keepalive pulses ONLY until the first real event arrives (`!any`);
-                                    // once real output starts, mid-stream heartbeats are governed strictly by `config.sseKeepalive`.
-                                    val waitKeepaliveMs =
-                                        if (delivery == Delivery.SSE && sseKeepaliveIntervalMs > 0L &&
-                                            (config.sseKeepalive || (committedEarly && !any))
-                                        ) sseKeepaliveIntervalMs else 0L
-                                    val received = if (waitKeepaliveMs > 0L) {
-                                        select<kotlinx.coroutines.channels.ChannelResult<Message>?> {
-                                            messages.onReceiveCatching { it }
-                                            onTimeout(waitKeepaliveMs) { null }
-                                        }
-                                    } else {
-                                        messages.receiveCatching()
-                                    }
-                                    if (received == null) {
-                                        ensureLive(id)
-                                        writeFrame(": keepalive\n\n")
-                                        continue
-                                    }
-                                    val message = received.getOrNull() ?: break
-                                    message.failure?.let { failure = it }
-                                    message.event?.let { writeStreamEvent(it) }
-                                }
-                            }
-                            disarmDisconnect()
-                            ensureLive(id)
-                            val error = failure
-                            if (error != null) {
-                                write(OutputEvent(clientError(protocol, error)))
-                            } else if (first != null || committedEarly) {
-                                conversion.finish { writeStreamEvent(it) }
-                                if (committedEarly && !any) {
-                                    val emptyError = GatewayFailure(502, "上游响应为空。")
-                                    failure = emptyError
-                                    write(OutputEvent(clientError(protocol, emptyError)))
-                                }
-                            } else {
-                                for (event in immediateFinish) writeStreamEvent(event)
-                            }
-                            if (delivery == Delivery.JSON_ARRAY) {
-                                framing("]")
-                                if (error == null) terminalDelivered = true
-                            } else if (protocol == ApiProtocol.OPENAI) {
-                                framing("data: [DONE]\n\n")
+                    val receiver = capture?.receiver
+                    val owner = currentCoroutineContext().job
+                    var started = false
+                    var finished = false
+                    suspend fun consume(channel: ByteWriteChannel?) {
+                        started = true
+                        suspend fun deliver(block: suspend ByteWriteChannel.() -> Unit) {
+                            if (channel == null || receiver?.detached == true) return
+                            try { block(channel) } catch (error: Exception) {
+                                currentCoroutineContext().ensureActive()
+                                if (error !is IOException && error !is CancellationException || receiver?.disconnect() != true) throw error
                             }
                         }
+                        var any = false
+                        var arrayStarted = false
+                        suspend fun framing(frame: String) {
+                            deliver { writeFrame(frame) }
+                            capture?.clientRaw?.append(frame)
+                            receiver?.clientProgress(capture.clientRaw)
+                        }
+                        if (delivery == Delivery.JSON_ARRAY) framing("[")
+                        // Heartbeats affect JSON delimiters, never usage, first content or capture samples.
+                        suspend fun keepalive() {
+                            if (receiver?.detached == true) return
+                            if (delivery == Delivery.SSE) {
+                                deliver { writeFrame(": keepalive\n\n") }
+                            } else {
+                                val empty = JSON_PULSE
+                                framing((if (arrayStarted) "," else "") + empty)
+                                arrayStarted = true
+                            }
+                        }
+                        suspend fun write(event: OutputEvent) {
+                            ensureLive(id)
+                            if (event.event != null && retainedJsonBytes(event.body, RESPONSE_WRITE_SLICE.toLong()) > RESPONSE_WRITE_SLICE) {
+                                // A Responses terminal event repeats the complete output. Stream
+                                // large strings directly instead of materializing a second SSE body.
+                                deliver {
+                                    writeWithDeadline {
+                                        runInterruptible(Dispatchers.IO) {
+                                            val output = toOutputStream().writer().buffered(RESPONSE_WRITE_SLICE)
+                                            output.write("event: ${event.event}\ndata: ")
+                                            writeJsonParts(event.body, output::write, largeStrings = true,
+                                                depthLimit = MAX_JSON_NESTING_DEPTH + 32)
+                                            output.write("\n\n")
+                                            output.flush()
+                                        }
+                                    }
+                                }
+                                capture?.typedChunk(event)
+                            } else {
+                                val json = event.body.toString()
+                                val payload = if (delivery == Delivery.SSE) event.sse(json)
+                                else (if (arrayStarted) "," else "") + json
+                                deliver { writeFrame(payload) }
+                                capture?.clientChunk(payload, json)
+                            }
+                            receiver?.clientProgress(capture.clientRaw)
+                            if (capture?.clientRaw?.truncated == false) capture.replay.accept(event.body, event.event)
+                            trace.observeClientResponse(event.body)
+                            any = true
+                            arrayStarted = true
+                        }
+                        suspend fun writeStreamEvent(event: OutputEvent) {
+                            val terminal = delivery == Delivery.SSE && event.isTerminal(protocol)
+                            val watchRemainingUpstream = terminal && protocol == ApiProtocol.GEMINI
+                            if (terminal) {
+                                // Pause callback strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
+                                ensureLive(id)
+                                disarmDisconnect()
+                            }
+                            write(event)
+                            if (terminal && receiver?.detached != true) {
+                                receiver?.endTransport()
+                                terminalDelivered = true
+                                if (watchRemainingUpstream) {
+                                    // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
+                                    armDisconnect()
+                                    ensureLive(id)
+                                }
+                            }
+                        }
+                        if (committedEarly) {
+                            ensureLive(id)
+                            keepalive()
+                        }
+                        if (!finishImmediately) {
+                            firstEvent?.let { writeStreamEvent(it) }
+                            firstEvent = null
+                            while (true) {
+                                // Pre-header keepalive pulses ONLY until the first real event arrives (`!any`);
+                                // once real output starts, mid-stream heartbeats are governed strictly by `config.sseKeepalive`.
+                                val waitKeepaliveMs =
+                                    if (sseKeepaliveIntervalMs > 0L &&
+                                        (config.sseKeepalive || (committedEarly && !any))
+                                    ) sseKeepaliveIntervalMs else 0L
+                                when (val message = messages.receive(waitKeepaliveMs)) {
+                                    StreamRead.TimedOut -> {
+                                        ensureLive(id)
+                                        keepalive()
+                                    }
+                                    StreamRead.End -> break
+                                    is StreamRead.Failed -> {
+                                        failure = message.error
+                                        break
+                                    }
+                                    is StreamRead.Frame -> writeStreamEvent(message.event)
+                                }
+                            }
+                        }
+                        // A Gemini client can close after STOP while usage frames
+                        // are still pending. Keep HTTP 200 without offering a partial replay.
+                        upstreamComplete = failure == null
+                        disarmDisconnect()
+                        ensureLive(id)
+                        val error = failure
+                        if (error != null) {
+                            if (receiver?.detached == true) {
+                                finished = true
+                                return
+                            }
+                            conversion.streamError(error) { write(it) }
+                        } else if (!finishImmediately) {
+                            conversion.finish { writeStreamEvent(it) }
+                            if (committedEarly && !any) {
+                                val emptyError = GatewayFailure(502, "上游响应为空。")
+                                failure = emptyError
+                                conversion.streamError(emptyError) { write(it) }
+                            }
+                        } else {
+                            for (event in immediateFinish) writeStreamEvent(event)
+                        }
+                        if (delivery == Delivery.JSON_ARRAY) {
+                            framing("]")
+                            if (failure == null && receiver?.detached != true) {
+                                receiver?.endTransport()
+                                terminalDelivered = true
+                            }
+                        } else if (protocol == ApiProtocol.OPENAI) {
+                            framing("data: [DONE]\n\n")
+                        } else if (protocol == ApiProtocol.INTERACTIONS) {
+                            framing("event: done\ndata: [DONE]\n\n")
+                        }
+                        finished = true
+                    }
+                    if (receiver?.detached == true) consume(null)
+                    else try {
+                        writingResponse {
+                            call.respondBytesWriter(contentType, HttpStatusCode.OK) {
+                                if (receiver == null) consume(this)
+                                else withContext(owner) { consume(this@respondBytesWriter) }
+                            }
+                        }
+                    } catch (error: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        if (error !is ClientDisconnected && error !is CancellationException ||
+                            started && !finished || receiver?.disconnect() != true) throw error
+                        if (!started) consume(null)
                     }
                 } finally {
                     producer.cancel()
@@ -574,21 +710,28 @@ class LocalGateway(
                 }
             }
         } catch (error: ClientDisconnected) {
+            messages.overflow?.let { throw it }
             if (!terminalDelivered || failure != null || !isLive(id)) throw error
         } catch (cancelled: CancellationException) {
             if (!terminalDelivered || failure != null || !isLive(id)) throw cancelled
+        } finally {
+            messages.overflow?.let {
+                logs.log("HTTP", "[${trace.record.id}] 响应缓冲超限，当前请求 ${it.requestBytes} B，全部请求 ${it.totalBytes} B，新增 ${it.incomingBytes} B", LogLevel.WARN)
+            }
         }
         if (!isLive(id)) throw CancellationException("本地服务已停止。")
         if (!terminalDelivered) currentCoroutineContext().ensureActive()
         if (failure == null) conversion.commitSignatures()
-        return (failure?.status ?: 200) to failure?.message
+        return StreamOutcome(failure?.status ?: 200, failure?.message, upstreamComplete && failure == null)
     }
 
     private fun isLive(id: Long): Boolean = id == generation && status.value != GatewayPhase.STOPPED
 
     private fun OutputEvent.isTerminal(protocol: ApiProtocol): Boolean = when (protocol) {
         ApiProtocol.GEMINI -> !body["candidates"][0]["finishReason"].text.isNullOrBlank() ||
-            !body["promptFeedback"]["blockReason"].text.isNullOrBlank()
+            body["promptFeedback"].promptBlockReason != null
+        ApiProtocol.RESPONSES -> event in setOf("response.completed", "response.incomplete", "response.failed")
+        ApiProtocol.INTERACTIONS -> event == "interaction.completed" || event == "error"
         else -> !body["choices"][0]["finish_reason"].text.isNullOrBlank()
     }
 
@@ -664,12 +807,14 @@ class LocalGateway(
             exceedsJsonNestingDepth(buf, count, maxDepth)
     }
 
-    private suspend fun readRequest(call: ApplicationCall, length: Long?, captureId: String?): JsonObject {
+    private suspend fun readRequest(call: ApplicationCall, length: Long?, captureId: String?, receiver: ReplayReceiver?): JsonObject {
         val body = readBody(call, length)
         if (captureId != null) {
             try {
-                body.open().use { captures.stageRequest(captureId, it) }
+                val staged = body.open().use { captures.stageRequest(captureId, it, body.size()) }
+                if (staged) receiver?.retain(body.size().toLong()) else receiver?.cannotSave()
             } catch (error: IOException) {
+                receiver?.cannotSave()
                 logs.log("Capture", "原始请求保存失败（${error.javaClass.simpleName}）", LogLevel.WARN)
             }
         }
@@ -713,21 +858,23 @@ class LocalGateway(
             method = method, clientPath = path, protocolKind = protocol.label, httpStatus = status), clientRawResponse = response, clientMergedResponse = response))
     }
 
-    private fun validKey(call: ApplicationCall, queryKey: String?, config: GatewayConfig): Boolean {
-        val expected = LocalApiKey.normalize(config.apiKey)
-        if (expected.isEmpty()) {
-            return !config.allowLan &&
-                !config.cloudflareTunnelEnabled &&
-                isLoopbackIpAddress(call.request.local.localAddress) &&
-                isLoopbackIpAddress(call.request.local.remoteAddress) &&
-                !isFromLocalTunnel(call)
+    private fun authenticatedKey(call: ApplicationCall, queryKey: String?, config: GatewayConfig): LocalAccessKey? {
+        val keys = config.accessKeys
+        if (keys.isEmpty()) {
+            if (config.allowLan || config.cloudflareTunnelEnabled ||
+                !isLoopbackIpAddress(call.request.local.localAddress) ||
+                !isLoopbackIpAddress(call.request.local.remoteAddress) || isFromLocalTunnel(call)
+            ) return null
+            return LocalAccessKey(LocalAccessKey.LOCAL, "本机免密", "", false)
         }
         val headers = call.request.headers
-        val bearer = headers.getAll(HttpHeaders.Authorization).orEmpty().mapNotNull { header ->
-            header.takeIf { it.startsWith("Bearer ", true) }?.substring(7)
+        for (header in headers.getAll(HttpHeaders.Authorization).orEmpty()) {
+            if (header.startsWith("Bearer ", true)) keys.matchingKey(header.substring(7))?.let { return it }
         }
-        val candidates = bearer + headers.getAll("x-api-key").orEmpty() + headers.getAll("x-goog-api-key").orEmpty()
-        return candidates.any { LocalApiKey.matches(expected, it) } || LocalApiKey.matches(expected, queryKey)
+        for (name in listOf("x-api-key", "x-goog-api-key")) {
+            for (value in headers.getAll(name).orEmpty()) keys.matchingKey(value)?.let { return it }
+        }
+        return keys.matchingKey(queryKey)
     }
 
     private fun isFromLocalTunnel(call: ApplicationCall): Boolean {
@@ -742,13 +889,13 @@ class LocalGateway(
     private fun diagnosticField(value: String, limit: Int): String = DiagnosticRedaction.sanitize(value.takeUtf16Safe(limit * 2))
         .filterNot(Char::isISOControl).takeUtf16Safe(limit)
 
-    private fun localOrigin(
+    private fun allowCrossOrigin(
         call: ApplicationCall,
         port: Int,
         allowLan: Boolean,
         allowIpv6Loopback: Boolean,
         hasApiKey: Boolean,
-    ): String? {
+    ): Boolean {
         val localIp = call.request.local.localAddress
         val remoteIp = call.request.local.remoteAddress
         val localV6 = parseIPv6Address(localIp)
@@ -763,20 +910,22 @@ class LocalGateway(
             throw GatewayFailure(403, "Only loopback connections are allowed")
         }
         val host = call.request.headers[HttpHeaders.Host]?.lowercase() ?: throw GatewayFailure(400, "Missing Host header")
-        if (!isAllowedLocalHost(host, port, allowLan, allowIpv6Loopback)) {
+        val config = state.snapshot.config
+        val activeName = lanNameStatus.value.hostname?.takeIf {
+            config.mdnsEnabled && it == config.lanHostLabel + ".local" && phase.value == GatewayPhase.RUNNING
+        }
+        if (!isAllowedLocalHost(host, port, allowLan, allowIpv6Loopback, activeName)) {
             throw GatewayFailure(403, if (allowLan) "Host is not allowed" else "Only loopback hosts are allowed")
         }
         val origin = call.request.headers[HttpHeaders.Origin]
         val site = call.request.headers["sec-fetch-site"]?.lowercase()
-        if (origin == null && site !in setOf("same-site", "cross-site")) return null
+        if (origin == null && site !in setOf("same-site", "cross-site")) return false
         val expectedHost = if (port == 80) host.removeSuffix(":80") else host
-        if (origin.equals("http://$expectedHost", true)) return null
-        if (!hasApiKey) throw GatewayFailure(403, "Cross-origin request denied")
-        if (origin == "null") return "null"
-        val uri = origin?.let { runCatching { URI(it) }.getOrNull() }
-        if (uri?.scheme !in setOf("http", "https") || uri?.host.isNullOrBlank() || uri?.userInfo != null ||
-            !uri?.path.isNullOrEmpty() || uri?.query != null || uri?.fragment != null) throw GatewayFailure(403, "Cross-origin request denied")
-        return origin
+        if (origin.equals("http://$expectedHost", true)) return false
+        if (!hasApiKey || origin.isNullOrBlank()) {
+            throw GatewayFailure(403, "Cross-origin request denied")
+        }
+        return true
     }
 
     private suspend fun ApplicationCall.json(value: JsonElement, status: Int = 200) {
@@ -785,7 +934,7 @@ class LocalGateway(
                 writeWithDeadline {
                     runInterruptible(Dispatchers.IO) {
                         val output = toOutputStream().writer().buffered(RESPONSE_WRITE_SLICE)
-                        writeCaptureJson(value, output::write)
+                        writeJsonParts(value, output::write)
                         output.flush()
                     }
                 }
@@ -795,72 +944,6 @@ class LocalGateway(
 }
 
 private fun Throwable.isBindException(): Boolean = generateSequence(this) { it.cause }.take(8).any { it is BindException }
-
-internal object GatewayRoutePath {
-    private val geminiTarget = Regex("^/v1(?:beta)?/models/([^/:]+):(generateContent|streamGenerateContent)$")
-
-    fun parseGeminiAction(path: String): MatchResult? = geminiTarget.matchEntire(path)
-
-    fun canonical(rawPath: String, compatible: Boolean): String {
-        if (!compatible || !rawPath.startsWith("/")) return rawPath
-        val collapsed = collapseSlashes(rawPath)
-        if (collapsed.endsWith("/models")) {
-            return if (isGeminiModelListPath(collapsed)) "/v1beta/models" else "/v1/models"
-        }
-        if (collapsed.endsWith("/chat/completions")) return "/v1/chat/completions"
-        rewriteGeminiAction(collapsed)?.let { return it }
-        return collapsed
-    }
-
-    private fun isGeminiModelListPath(collapsed: String): Boolean {
-        val segments = collapsed.split('/')
-        for (i in segments.lastIndex - 1 downTo 1) {
-            when (segments[i]) {
-                "v1beta" -> return true
-                "v1" -> return false
-            }
-        }
-        return false
-    }
-
-    private fun collapseSlashes(path: String): String {
-        val out = StringBuilder(path.length)
-        var previousSlash = false
-        for (ch in path) {
-            if (ch == '/') {
-                if (!previousSlash) out.append('/')
-                previousSlash = true
-            } else {
-                out.append(ch)
-                previousSlash = false
-            }
-        }
-        if (out.length > 1 && out[out.length - 1] == '/') {
-            out.setLength(out.length - 1)
-        }
-        return out.toString()
-    }
-
-    private fun rewriteGeminiAction(collapsed: String): String? {
-        val action = when {
-            collapsed.endsWith(":streamGenerateContent") -> "streamGenerateContent"
-            collapsed.endsWith(":generateContent") -> "generateContent"
-            else -> return null
-        }
-        val lastSlash = collapsed.lastIndexOf('/')
-        if (lastSlash < 0) return null
-        val tail = collapsed.substring(lastSlash + 1)
-        val model = tail.substring(0, tail.length - action.length - 1)
-        if (model.isEmpty() || ':' in model) return null
-        val prefix = collapsed.substring(0, lastSlash)
-        return when {
-            prefix.endsWith("/v1beta/models") -> "/v1beta/models/$model:$action"
-            prefix.endsWith("/v1/models") -> "/v1/models/$model:$action"
-            prefix.endsWith("/models") -> "/v1beta/models/$model:$action"
-            else -> null
-        }
-    }
-}
 
 private fun parseIPv6Address(raw: String): Inet6Address? {
     val trimmed = raw.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
@@ -890,7 +973,9 @@ internal fun isLoopbackIpAddress(raw: String): Boolean {
     return true
 }
 
-internal fun isAllowedLocalHost(host: String, port: Int, allowLan: Boolean, allowIpv6Loopback: Boolean = true): Boolean {
+internal fun isAllowedLocalHost(
+    host: String, port: Int, allowLan: Boolean, allowIpv6Loopback: Boolean = true, publishedHost: String? = null,
+): Boolean {
     val portSuffix = ":$port"
     val hostname = when {
         host.endsWith(portSuffix) -> host.removeSuffix(portSuffix)
@@ -899,7 +984,10 @@ internal fun isAllowedLocalHost(host: String, port: Int, allowLan: Boolean, allo
     }
     if (hostname == "localhost" || hostname == "127.0.0.1") return true
     if (hostname == "[::1]") return allowIpv6Loopback
-    return allowLan && isPrivateLanIPv4(hostname)
+    if (!allowLan) return false
+    if (publishedHost != null && hostname.all { it.code < 128 } &&
+        hostname.removeSuffix(".").lowercase() == publishedHost) return true
+    return isPrivateLanIPv4(hostname)
 }
 
 fun isPrivateLanIPv4(host: String): Boolean {
@@ -922,30 +1010,3 @@ fun isPrivateLanIPv4(host: String): Boolean {
         (a == 169 && b == 254) ||
         (a == 100 && b in 64..127)
 }
-
-fun preferredLanIPv4(): String? = runCatching {
-    val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-    val candidates = mutableListOf<Triple<Int, String, String>>()
-    while (interfaces.hasMoreElements()) {
-        val iface = interfaces.nextElement()
-        val name = iface.name?.lowercase() ?: continue
-        if (!iface.isUp || iface.isLoopback) continue
-        if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp") ||
-            name.startsWith("wwan") || name.startsWith("dummy")) continue
-        val priority = when {
-            name.startsWith("wlan") -> 0
-            name.startsWith("swlan") || name.startsWith("ap") -> 1
-            name.startsWith("eth") || name.startsWith("rndis") || name.startsWith("usb") -> 2
-            else -> 3
-        }
-        val addresses = iface.inetAddresses
-        while (addresses.hasMoreElements()) {
-            val addr = addresses.nextElement()
-            if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                val ip = addr.hostAddress ?: continue
-                if (isPrivateLanIPv4(ip)) candidates.add(Triple(priority, name, ip))
-            }
-        }
-    }
-    candidates.minWithOrNull(compareBy<Triple<Int, String, String>>({ it.first }, { it.second }, { it.third }))?.third
-}.getOrNull()

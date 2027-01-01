@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The system picker dialogs use the app's selected appearance, including manual overrides. -->
+    <style name="GatewayPickerLight" parent="@android:style/Theme.Material.Light">
+        <item name="android:colorAccent">#DD2E6C</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:dialogCornerRadius">24dp</item>
+    </style>
+    <style name="GatewayPickerDark" parent="@android:style/Theme.Material">
+        <item name="android:colorAccent">#FF87B3</item>
+        <item name="android:colorBackground">#16171B</item>
+        <item name="android:colorBackgroundFloating">#16171B</item>
+        <item name="android:dialogCornerRadius">24dp</item>
+    </style>
+</resources>

@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import com.gggateway.gateway.GatewayPreferences
+import com.gggateway.gateway.LocalAccessKey
 import kotlinx.serialization.json.Json
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -15,6 +16,15 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal class SettingsKeyUnavailable : IOException("本地设置的加密密钥不可用。")
+
+// A reset or a save in v0.2.4 can leave captures from a different key on disk.
+// Persist the identity once, before the service starts recording new calls.
+internal fun GatewayPreferences.preparedForUse(): GatewayPreferences {
+    val normalized = config.normalized()
+    if (normalized.apiKeys.isNotEmpty() || normalized.apiKey.isEmpty()) return copy(config = normalized)
+    val key = LocalAccessKey.create(LocalAccessKey.DEFAULT_NAME, normalized.apiKey)
+    return copy(config = normalized.withAccessKeys(listOf(key)))
+}
 
 class ProtectedSettings(context: Context) {
     private enum class KeySlot(val version: Byte) {
@@ -27,29 +37,38 @@ class ProtectedSettings(context: Context) {
     private val file = AtomicFile(context.noBackupFilesDir.resolve("gateway-settings.bin"))
     private val codec = Json { ignoreUnknownKeys = true; encodeDefaults = true; coerceInputValues = true }
     private var activeSlot = KeySlot.ORIGINAL
+    // Android Keystore handle only. Never cache key material or reuse a cipher/IV.
+    private var writeKey: SecretKey? = null
 
     @Synchronized
     fun loadOrCreate(): GatewayPreferences {
+        writeKey = null
         val stored = readStored()
-        if (stored == null) return GatewayPreferences().also(::save)
+        if (stored == null) return GatewayPreferences().preparedForUse().also(::save)
         val slot = slotFor(stored) ?: throw IOException("无法识别加密设置文件。")
         activeSlot = slot
         val decoded = decode(stored, slot, keyStore())
-        val settings = decoded.copy(config = decoded.config.normalized())
+        val settings = decoded.preparedForUse()
         if (settings != decoded) save(settings)
         return settings
     }
 
     @Synchronized
     fun save(value: GatewayPreferences) {
-        val store = keyStore()
-        val key = store.getKey(activeSlot.alias, null) as? SecretKey
-        if (key == null && file.baseFile.exists()) throw SettingsKeyUnavailable()
-        write(value, activeSlot, key ?: generate(activeSlot))
+        val key = writeKey ?: keyStore().getKey(activeSlot.alias, null) as? SecretKey
+            ?: if (file.baseFile.exists()) throw SettingsKeyUnavailable() else generate(activeSlot)
+        try {
+            write(value, activeSlot, key)
+            writeKey = key
+        } catch (error: Exception) {
+            writeKey = null
+            throw error
+        }
     }
 
     @Synchronized
     fun reset(): GatewayPreferences {
+        writeKey = null
         val previous = try {
             file.openRead().use { input -> slotFor(ByteArray(3) { input.read().toByte() }) } ?: activeSlot
         } catch (error: FileNotFoundException) {
@@ -59,7 +78,7 @@ class ProtectedSettings(context: Context) {
         val replacement = if (previous == KeySlot.ORIGINAL) KeySlot.RECOVERY else KeySlot.ORIGINAL
         val store = keyStore()
         store.deleteEntry(replacement.alias)
-        val fresh = GatewayPreferences()
+        val fresh = GatewayPreferences().preparedForUse()
         write(fresh, replacement, generate(replacement))
         val committed = readStored() ?: throw IOException("未能保存新的本地设置。")
         if (slotFor(committed) != replacement || decode(committed, replacement, store) != fresh) {

@@ -6,6 +6,8 @@ struct MakerSuiteHTTPError: Sendable {
         case verificationRequired
         case unsupportedRegion
         case highDemand
+        case routing
+        case unmappedRPC
         case temporaryRateLimit
         case dailyQuota
         case invalidArgument
@@ -37,8 +39,9 @@ struct MakerSuiteHTTPError: Sendable {
     let rpcStatus: String?
     let kind: Kind
     let dailyQuotas: [DailyQuota]
+    var retryAfterSeconds: Int?
 
-    init(statusCode: Int, rawBody: String) {
+    init(statusCode: Int, rawBody: String, rpcCode: Int? = nil) {
         self.statusCode = statusCode
         self.rawBody = rawBody
         let value = Self.parseBody(rawBody)
@@ -58,7 +61,9 @@ struct MakerSuiteHTTPError: Sendable {
         let dailyQuotas = statusCode == 429 ? Self.parseDailyQuotas(details) : []
         self.dailyQuotas = dailyQuotas
 
-        if (statusCode == 400 || statusCode == 403),
+        if let rpcCode, !(1...16).contains(rpcCode) {
+            kind = .unmappedRPC
+        } else if (statusCode == 400 || statusCode == 403),
            sentence == "region not supported" || sentence == "user location is not supported for the api use" {
             kind = .unsupportedRegion
         } else if statusCode == 403,
@@ -68,9 +73,10 @@ struct MakerSuiteHTTPError: Sendable {
             kind = .invalidArgument
         } else if statusCode == 401 || (statusCode == 403 && sentence == "the caller does not have permission") {
             kind = .authentication
-        } else if (statusCode == 503 && normalized.hasPrefix("this model is currently experiencing high demand"))
-                    || (statusCode == 404 && normalized.hasPrefix("ambiguous request for service")) {
+        } else if statusCode == 503 && normalized.hasPrefix("this model is currently experiencing high demand") {
             kind = .highDemand
+        } else if statusCode == 404 && normalized.hasPrefix("ambiguous request for service") {
+            kind = .routing
         } else if !dailyQuotas.isEmpty {
             kind = .dailyQuota
         } else if statusCode == 429,
@@ -94,11 +100,34 @@ struct MakerSuiteHTTPError: Sendable {
         }
     }
 
-    func modelCooldown(for model: String, now: Date = Date()) -> CooldownEntry? {
+    func retryCause(for model: String) -> RetryCause? {
+        switch kind {
+        case .highDemand: return .demand
+        case .routing: return .service
+        case .unmappedRPC: return .other
+        case .invalidArgument, .unsupportedRegion: return nil
+        case .temporaryRateLimit: return .temporary
+        case .authentication: return .auth
+        case .verificationRequired: return .verify
+        case .dailyQuota: return matchingDailyQuotas(for: model).isEmpty ? .rate : .daily
+        case .other:
+            switch statusCode {
+            case 400, 404, 405, 406, 407, 410...417, 422, 426, 428, 431, 501, 505, 511: return nil
+            case 408: return .timeout
+            case 421: return .disconnect
+            case 429: return .rate
+            case 500...599: return .service
+            default: return .other
+            }
+        }
+    }
+
+    func modelCooldown(for model: String, now: Date = Date(), policy: RetryPolicy = RetryPolicy()) -> CooldownEntry? {
         switch statusCode {
         case 429 where kind != .temporaryRateLimit:
             let matching = matchingDailyQuotas(for: model)
             if !matching.isEmpty {
+                guard policy.dailyCooldown else { return nil }
                 var reasons: [String] = []
                 for q in matching where !reasons.contains(q.reason) {
                     reasons.append(q.reason)
@@ -112,9 +141,11 @@ struct MakerSuiteHTTPError: Sendable {
                 }
                 return CooldownEntry(until: now.addingTimeInterval(60), reason: combinedReason)
             }
-            return CooldownEntry(until: now.addingTimeInterval(60), reason: "配额或速率受限 (HTTP 429)")
-        case 500...599 where kind != .highDemand:
-            return CooldownEntry(until: now.addingTimeInterval(15), reason: "上游服务异常 (HTTP \(statusCode))")
+            guard policy.rateSeconds > 0 else { return nil }
+            return CooldownEntry(until: now.addingTimeInterval(Double(policy.rateSeconds)), reason: "配额或速率受限 (HTTP 429)")
+        case 500...599 where retryCause(for: model) == .service:
+            guard policy.serviceSeconds > 0 else { return nil }
+            return CooldownEntry(until: now.addingTimeInterval(Double(policy.serviceSeconds)), reason: "上游服务异常 (HTTP \(statusCode))")
         default:
             return nil
         }
@@ -154,7 +185,7 @@ struct MakerSuiteHTTPError: Sendable {
     }
 
     static func fromRPCStatus(code: Int, rawBody: String) -> MakerSuiteHTTPError {
-        MakerSuiteHTTPError(statusCode: httpStatus(forRPCCode: code), rawBody: rawBody)
+        MakerSuiteHTTPError(statusCode: httpStatus(forRPCCode: code), rawBody: rawBody, rpcCode: code)
     }
 
     private static func rpcStatusName(_ code: Int?) -> String? {
@@ -220,37 +251,27 @@ struct MakerSuiteHTTPError: Sendable {
 
     private static func parseDailyQuotas(_ details: [JSONValue]) -> [DailyQuota] {
         let type = "type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails"
-        guard let payload = details.first(where: { $0[0]?.stringValue == type })?[1],
-              let slots = payload.arrayValue else { return [] }
-
-        // Protobuf field 29 is at [28] (0-based JSPB) or [29] (1-based JSPB with message_id slot).
-        let candidateIndices = [28, 29] + slots.indices.filter { $0 != 28 && $0 != 29 }
-        guard let violationSlot = candidateIndices.first(where: { idx in
-            guard slots.indices.contains(idx), let arr = slots[idx][0]?.arrayValue else { return false }
-            return arr.contains { parseMetric(from: $0) != nil }
-        }), let violations = slots[violationSlot][0]?.arrayValue else {
-            return []
-        }
-
-        // Protobuf field 33 is at violationSlot + 4 (e.g. [32] or [33]).
-        let resetSlot = violationSlot + 4
-        let resetsAt: Date? = {
-            if slots.indices.contains(resetSlot), let ts = slots[resetSlot][0].flatMap(integer) {
-                return Date(timeIntervalSince1970: TimeInterval(ts))
+        var result: [DailyQuota] = []
+        for detail in details where detail[0]?.stringValue == type {
+            guard let slots = detail[1]?.arrayValue else { continue }
+            // Each group owns its reset. Only use a loose timestamp when unambiguous.
+            let groups = slots.indices.filter { idx in
+                slots[idx][0]?.arrayValue?.contains { parseMetric(from: $0) != nil } == true
             }
-            for idx in (violationSlot + 1)..<slots.count {
-                if let ts = slots[idx][0].flatMap(integer), ts > 1_700_000_000 {
-                    return Date(timeIntervalSince1970: TimeInterval(ts))
+            for idx in groups {
+                var reset = slots.indices.contains(idx + 4) ? slots[idx + 4][0].flatMap(integer) : nil
+                if reset == nil, groups.count == 1 {
+                    reset = slots.dropFirst(idx + 1).lazy.compactMap { $0[0].flatMap(integer) }.first { $0 > 1_700_000_000 }
+                }
+                let resetsAt = reset.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+                for violation in slots[idx][0]?.arrayValue ?? [] {
+                    guard let metric = parseMetric(from: violation) else { continue }
+                    let model = violation[5]?.arrayValue?.first { $0[0]?.stringValue == "model" }?[1]?.stringValue
+                    result.append(DailyQuota(metric: metric, model: model, limit: violation[6].flatMap(integer), resetsAt: resetsAt))
                 }
             }
-            return nil
-        }()
-
-        return violations.compactMap { violation in
-            guard let metric = parseMetric(from: violation) else { return nil }
-            let model = violation[5]?.arrayValue?.first { $0[0]?.stringValue == "model" }?[1]?.stringValue
-            return DailyQuota(metric: metric, model: model, limit: violation[6].flatMap(integer), resetsAt: resetsAt)
         }
+        return result
     }
 
     private static func parseMetric(from violation: JSONValue) -> DailyQuota.Metric? {
@@ -286,22 +307,31 @@ enum MakerSuiteRetryAction: Equatable {
     case requireLogin
     case retrySameAccount
     case tryNextAccount
+    case returnError
 
-    init(failure: MakerSuiteHTTPError?, hasOutput: Bool, authRefreshUsed: Bool, retriesRemaining: Int) {
+    func allowsSwitch(_ action: RetryAction) -> Bool {
+        self == .tryNextAccount || (self == .requireLogin && action.switches)
+    }
+
+    init(failure: MakerSuiteHTTPError?, hasOutput: Bool, authRefreshUsed: Bool, retriesRemaining: Int,
+         action: RetryAction? = nil, allowRefresh: Bool = true) {
+        let selected = action ?? failure?.retryCause(for: "")?.defaultAction ?? .stop
         if let failure, failure.kind == .unsupportedRegion {
             self = .pauseRegion(failure.message)
         } else if hasOutput {
             self = .stopAfterOutput
-        } else if failure?.statusCode == 400 || failure?.kind == .invalidArgument || (failure?.statusCode == 404 && failure?.kind != .highDemand) {
+        } else if let failure, failure.retryCause(for: "") == nil {
             self = .rejectRequest
-        } else if failure?.kind == .authentication, !authRefreshUsed {
+        } else if failure?.kind == .authentication, allowRefresh, !authRefreshUsed {
             self = .refreshSession
         } else if failure?.statusCode == 401 && failure?.kind == .authentication {
             self = .requireLogin
-        } else if retriesRemaining > 0, failure?.kind == .highDemand || failure?.kind == .temporaryRateLimit {
+        } else if retriesRemaining > 0 && selected.retries {
             self = .retrySameAccount
-        } else {
+        } else if selected.switches {
             self = .tryNextAccount
+        } else {
+            self = .returnError
         }
     }
 }

@@ -1,0 +1,21 @@
+[
+  {"name":"complete","protocol":"Responses","raw":": keepalive\n\nevent: response.output_text.delta\ndata: {\"delta\":\"hello\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\n","valid":true},
+  {"name":"length-limit","protocol":"Responses","raw":"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"error\":null}}\n\n","valid":true},
+  {"name":"failed","protocol":"Responses","raw":"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\"}}}\n\n","valid":false},
+  {"name":"status-mismatch","protocol":"Responses","raw":"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"incomplete\",\"error\":null}}\n\n","valid":false},
+  {"name":"failed-inside-completed","protocol":"Responses","raw":"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"failed\",\"error\":null}}\n\n","valid":false},
+  {"name":"embedded-error","protocol":"Responses","raw":"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":{\"code\":\"server_error\"}}}\n\n","valid":false},
+  {"name":"outer-error","protocol":"Responses","raw":"event: response.completed\ndata: {\"error\":{\"code\":\"server_error\"},\"response\":{\"status\":\"completed\"}}\n\n","valid":false},
+  {"name":"missing-result","protocol":"Responses","raw":"event: response.completed\ndata: {}\n\n","valid":false},
+  {"name":"malformed-end","protocol":"Responses","raw":"event: response.completed\ndata: {\"response\":\n\n","valid":false},
+  {"name":"duplicate-end","protocol":"Responses","raw":"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\n","valid":false},
+  {"name":"explicit-error","protocol":"Responses","raw":"event: error\ndata: {\"code\":\"x\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\n","valid":false},
+  {"name":"complete","protocol":"Interactions","raw":"event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"error\":null}}\n\nevent: done\ndata: [DONE]\n\n","valid":true},
+  {"name":"length-limit","protocol":"Interactions","raw":"event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"incomplete\",\"error\":null}}\n\nevent: done\ndata: [DONE]\n\n","valid":true},
+  {"name":"tool-result-pending","protocol":"Interactions","raw":": keepalive\n\nevent: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\",\"error\":null}}\n\nevent: done\ndata: [DONE]\n\n","valid":true},
+  {"name":"failed","protocol":"Interactions","raw":"event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"failed\",\"error\":null}}\n\nevent: done\ndata: [DONE]\n\n","valid":false},
+  {"name":"error","protocol":"Interactions","raw":"event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"error\":{\"code\":\"server_error\"}}}\n\nevent: done\ndata: [DONE]\n\n","valid":false},
+  {"name":"missing-result","protocol":"Interactions","raw":"event: interaction.completed\ndata: {}\n\nevent: done\ndata: [DONE]\n\n","valid":false},
+  {"name":"missing-done","protocol":"Interactions","raw":"event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"error\":null}}\n\n","valid":false},
+  {"name":"duplicate-end","protocol":"Interactions","raw":"event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"error\":null}}\n\nevent: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"error\":null}}\n\nevent: done\ndata: [DONE]\n\n","valid":false}
+]

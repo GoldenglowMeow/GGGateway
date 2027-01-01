@@ -1,14 +1,24 @@
 package com.gggateway.app
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import com.gggateway.gateway.AccountTier
 
 private val DarkBackground = Color(0xFF0A0B0D)
+
+internal val bridgeShapes = Shapes(
+    small = RoundedCornerShape(10.dp), medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp), extraLarge = RoundedCornerShape(21.dp),
+)
+
+internal fun Color.badgeBackground(): Color = copy(alpha = 0.11f)
 
 internal fun bridgeColors(dark: Boolean): ColorScheme {
     val base = if (dark) darkColorScheme() else lightColorScheme()

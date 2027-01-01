@@ -8,11 +8,14 @@ final class SessionStore: @unchecked Sendable {
         case keychain(OSStatus)
         case invalidKeychainData
         case unavailable
+        case saveFailed
 
-        var errorDescription: String? { "暂时无法读取已保存的账号，请重试。" }
+        var errorDescription: String? {
+            if case .saveFailed = self { return "账号更改未保存，请检查设备存储后重试。" }
+            return "暂时无法读取已保存的账号，请重试。"
+        }
     }
 
-    private let configDefaultsKey = "com.gggateway.app.proxyConfig.v1"
     private let roundRobinDefaultsKey = "com.gggateway.app.roundRobinCursor"
     private let keychainService = "com.gggateway.app.session"
     private let poolAccountKey = "primary-pool-v2"
@@ -36,34 +39,6 @@ final class SessionStore: @unchecked Sendable {
     }
 
     private init() {}
-
-    func loadConfig() -> ProxyConfig {
-        storedConfig() ?? .default
-    }
-
-    func loadOrCreateConfig() -> ProxyConfig {
-        if let config = storedConfig() { return config }
-        var config = ProxyConfig.default
-        config.localAPIKey = LocalAPIKey.generate()
-        saveConfig(config)
-        return config
-    }
-
-    private func storedConfig() -> ProxyConfig? {
-        guard let data = UserDefaults.standard.data(forKey: configDefaultsKey) else { return nil }
-        do {
-            return try decoder.decode(ProxyConfig.self, from: data)
-        } catch {
-            DiagnosticLogger.shared.warn("设置", "读取已保存的设置失败（\(String(describing: type(of: error)))）。")
-            return nil
-        }
-    }
-
-    func saveConfig(_ config: ProxyConfig) {
-        if let data = try? encoder.encode(config) {
-            UserDefaults.standard.set(data, forKey: configDefaultsKey)
-        }
-    }
 
     func loadRoundRobinCursor() -> Int {
         UserDefaults.standard.object(forKey: roundRobinDefaultsKey) as? Int ?? 0
@@ -135,6 +110,18 @@ final class SessionStore: @unchecked Sendable {
         poolQueue.async {
             if self.poolReadFailed || !self.persistPool(pool) {
                 DiagnosticLogger.shared.warn("Session", "账号数据保存失败，请检查设备存储。")
+            }
+        }
+    }
+
+    func saveAccountPoolAndWait(_ pool: AccountPoolState) async throws {
+        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+            poolQueue.async {
+                guard !self.poolReadFailed, self.persistPool(pool) else {
+                    reply.resume(throwing: AccountStorageError.saveFailed)
+                    return
+                }
+                reply.resume()
             }
         }
     }

@@ -12,6 +12,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -45,7 +46,10 @@ enum class QuotaPeriod(val label: String) {
 }
 
 enum class QuotaRestrictionKind {
-    NONE, REQUESTS, TOKENS, BOTH
+    NONE, REQUESTS, TOKENS, BOTH, MIXED;
+
+    val restrictsRequests: Boolean get() = this == REQUESTS || this == BOTH
+    val restrictsTokens: Boolean get() = this == TOKENS || this == BOTH
 }
 
 data class QuotaImportDiffItem(
@@ -76,6 +80,7 @@ data class ModelCycleUsage(
     val lastKnownLabel: String = "",
     val lastKnownTier: AccountTier = AccountTier.UNKNOWN,
     val lastTierAt: Long? = null,
+    val lastLabelAt: Long? = null,
 ) {
     fun hasUnrecoveredRequestLimit(afterClearedAt: Long): Boolean {
         val limAt = lastRequestLimitAt ?: return false
@@ -92,39 +97,41 @@ data class ModelCycleUsage(
     }
 
     fun recordLegacy(item: InvocationRecord): ModelCycleUsage {
-        val nextLabel = item.accountLabel.ifEmpty { lastKnownLabel }
+        val updateLabel = item.accountLabel.isNotEmpty() && (lastLabelAt == null || item.startedAt >= lastLabelAt)
+        val nextLabel = if (updateLabel) item.accountLabel else lastKnownLabel
+        val nextLabelAt = if (updateLabel) item.startedAt else lastLabelAt
         val updateTier = item.tier != AccountTier.UNKNOWN && (lastTierAt == null || item.startedAt >= lastTierAt)
         val nextTier = if (updateTier) item.tier else lastKnownTier
         val nextTierAt = if (updateTier) item.startedAt else lastTierAt
         if (item.httpStatus == 429) {
             val msg = item.error.orEmpty().lowercase(Locale.ROOT)
-            if ("per minute" in msg) return copy(lastKnownLabel = nextLabel, lastKnownTier = nextTier, lastTierAt = nextTierAt)
+            if ("per minute" in msg) return copy(lastKnownLabel = nextLabel, lastLabelAt = nextLabelAt, lastKnownTier = nextTier, lastTierAt = nextTierAt)
             return when {
                 "日 token" in msg || ("per day" in msg && "token" in msg) -> copy(
                     hitTokenLimit = true,
                     lastTokenLimitAt = maxOf(lastTokenLimitAt ?: Long.MIN_VALUE, item.startedAt),
-                    lastKnownLabel = nextLabel,
+                    lastKnownLabel = nextLabel, lastLabelAt = nextLabelAt,
                     lastKnownTier = nextTier,
                     lastTierAt = nextTierAt,
                 )
                 "日请求" in msg || ("per day" in msg && "token" !in msg) -> copy(
                     hitRequestLimit = true,
                     lastRequestLimitAt = maxOf(lastRequestLimitAt ?: Long.MIN_VALUE, item.startedAt),
-                    lastKnownLabel = nextLabel,
+                    lastKnownLabel = nextLabel, lastLabelAt = nextLabelAt,
                     lastKnownTier = nextTier,
                     lastTierAt = nextTierAt,
                 )
-                else -> copy(lastKnownLabel = nextLabel, lastKnownTier = nextTier, lastTierAt = nextTierAt)
+                else -> copy(lastKnownLabel = nextLabel, lastLabelAt = nextLabelAt, lastKnownTier = nextTier, lastTierAt = nextTierAt)
             }
         }
         if (item.status != InvocationStatus.SUCCESS && item.inputTotal == null && item.outputTotal == null && item.totalTokens == null) {
-            return copy(lastKnownLabel = nextLabel, lastKnownTier = nextTier, lastTierAt = nextTierAt)
+            return copy(lastKnownLabel = nextLabel, lastLabelAt = nextLabelAt, lastKnownTier = nextTier, lastTierAt = nextTierAt)
         }
         return copy(
             calls = saturatingAddInt(calls, 1),
             tokens = saturatingAddLong(tokens, item.effectiveQuotaTokens),
             lastSuccessAt = maxOf(lastSuccessAt ?: Long.MIN_VALUE, item.startedAt),
-            lastKnownLabel = nextLabel,
+            lastKnownLabel = nextLabel, lastLabelAt = nextLabelAt,
             lastKnownTier = nextTier,
             lastTierAt = nextTierAt,
         )
@@ -253,7 +260,15 @@ class ModelQuotaStore(private val file: File? = null) {
 
     private val lock = Any()
     private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
-    private val updates = MutableStateFlow(loadInitial())
+    private val loadFailed = MutableStateFlow(false)
+    val readFailed = loadFailed.asStateFlow()
+    private val updates = MutableStateFlow(try {
+        readStored()
+    } catch (_: IOException) {
+        loadFailed.value = true
+        // Defaults are for display only until the original file can be read.
+        PersistedState()
+    })
     val state = updates.asStateFlow()
     val snapshot: PersistedState get() = updates.value
 
@@ -329,7 +344,7 @@ class ModelQuotaStore(private val file: File? = null) {
         if (canonical.isEmpty() || Catalog.isExcludedAlias(canonical)) return@synchronized
         val effectiveTier = normalizeTier(tier)
         val clamped = newCap.normalized()
-        val current = snapshot
+        val current = requireReadable()
         val base = baselineCap(canonical, effectiveTier, current)
         val nextImported = current.importedBaseline.mapValues { it.value.toMutableMap() }.toMutableMap()
         nextImported[effectiveTier.name]?.remove(canonical)
@@ -358,7 +373,7 @@ class ModelQuotaStore(private val file: File? = null) {
     fun restoreDefault(upstreamModel: String, tier: AccountTier) = synchronized(lock) {
         val canonical = Catalog.canonicalUpstreamModel(upstreamModel)
         val effectiveTier = normalizeTier(tier)
-        val current = snapshot
+        val current = requireReadable()
         val nextImported = current.importedBaseline.mapValues { it.value.toMutableMap() }.toMutableMap()
         nextImported[effectiveTier.name]?.remove(canonical)
         if (nextImported[effectiveTier.name]?.isEmpty() == true) {
@@ -379,6 +394,7 @@ class ModelQuotaStore(private val file: File? = null) {
     }
 
     fun restoreAllDefaults() = synchronized(lock) {
+        requireReadable()
         saveLocked(PersistedState())
     }
 
@@ -412,11 +428,14 @@ class ModelQuotaStore(private val file: File? = null) {
         return prettyJson.encodeToString(JsonElement.serializer(), root)
     }
 
-    fun previewImport(jsonString: String, current: PersistedState = snapshot): QuotaImportPreview {
+    fun previewImport(jsonString: String, current: PersistedState = requireReadable()): QuotaImportPreview {
         val trimmed = jsonString.trim()
         if (trimmed.isEmpty()) throw QuotaImportException("剪贴板为空")
         val rootObj = runCatching { parseJson(trimmed) as? JsonObject }.getOrNull()
             ?: throw QuotaImportException("剪贴板内容不是有效的配额 JSON")
+        rootObj["version"].present?.let {
+            require(it.text == null && it.wholeInt == 1) { "剪贴板内容不是有效的配额 JSON" }
+        }
         val tiersNode = (rootObj["tiers"] as? JsonObject) ?: rootObj
         val parsedTiers = linkedMapOf<String, MutableMap<String, ModelQuotaCap>>()
         val diffs = mutableListOf<QuotaImportDiffItem>()
@@ -460,7 +479,13 @@ class ModelQuotaStore(private val file: File? = null) {
                 if (!matched) continue
 
                 val newCap = ModelQuotaCap(maxRequests = nextReq, maxTokens = nextTok)
-                parsedTiers.getOrPut(tier.name) { linkedMapOf() }[upstream] = newCap
+                val tierCaps = parsedTiers.getOrPut(tier.name) { linkedMapOf() }
+                val previous = tierCaps[upstream]
+                if (previous != null) {
+                    require(previous == newCap) { "同一模型的配额上限不一致" }
+                    continue
+                }
+                tierCaps[upstream] = newCap
                 val display = Catalog.canonicalDisplayModel(upstream)
                 if (nextReq != existing.maxRequests) {
                     diffs += QuotaImportDiffItem(
@@ -496,7 +521,7 @@ class ModelQuotaStore(private val file: File? = null) {
     }
 
     fun applyImport(preview: QuotaImportPreview) = synchronized(lock) {
-        val current = snapshot
+        val current = requireReadable()
         val nextImported = current.importedBaseline.mapValues { it.value.toMutableMap() }.toMutableMap()
         val nextOverrides = current.overrides.mapValues { it.value.toMutableMap() }.toMutableMap()
         for ((tierKey, modelCaps) in preview.parsedTiers) {
@@ -551,6 +576,9 @@ class ModelQuotaStore(private val file: File? = null) {
             accounts
         }
 
+        // The list needs just the selected account. The detail sheet calls
+        // buildRowStat separately with the full pool for comparisons.
+        val scopedUsage = if (scopedAccountId == null) usageByAccount else usageByAccount.filterKeys { it == scopedAccountId }
         val usedRows = mutableListOf<ModelQuotaRowStat>()
         val unusedRows = mutableListOf<ModelQuotaRowStat>()
 
@@ -558,12 +586,12 @@ class ModelQuotaStore(private val file: File? = null) {
             val row = buildRowStat(
                 upstreamModel = upstream,
                 targetAccounts = targetAccounts,
-                allAccounts = accounts,
+                allAccounts = targetAccounts,
                 catalog = catalog,
                 unsupportedAccountIds = unsupportedAccountIds,
                 accountLabels = accountLabels,
                 accountTiers = accountTiers,
-                usageByAccount = usageByAccount,
+                usageByAccount = scopedUsage,
                 period = period,
                 scopedAccountId = scopedAccountId,
                 isSingleAccount = scopedAccountId != null,
@@ -580,7 +608,7 @@ class ModelQuotaStore(private val file: File? = null) {
         usedRows.sortWith { a, b ->
             when {
                 a.isRestricted != b.isRestricted -> if (a.isRestricted) -1 else 1
-                abs(a.urgency - b.urgency) > 0.0001 -> b.urgency.compareTo(a.urgency)
+                a.urgency != b.urgency -> b.urgency.compareTo(a.urgency)
                 a.calls != b.calls -> b.calls.compareTo(a.calls)
                 else -> a.displayModel.compareTo(b.displayModel)
             }
@@ -603,36 +631,15 @@ class ModelQuotaStore(private val file: File? = null) {
         now: Long = System.currentTimeMillis(),
         current: PersistedState = snapshot,
     ): ModelQuotaRowStat {
-        val detailAccounts = (allAccounts.ifEmpty { targetAccounts }).toMutableList()
-        val historicalIds = hashSetOf<String>()
-        val existingIds = detailAccounts.mapTo(HashSet()) { it.id }
-        for ((accId, modelMap) in usageByAccount) {
-            if (accId !in existingIds && modelMap.isNotEmpty()) {
-                historicalIds += accId
-                val sample = modelMap[upstreamModel] ?: modelMap.values.firstOrNull()
-                val restoredLabel = accountLabels[accId]?.takeIf { it.isNotBlank() }
-                    ?: sample?.lastKnownLabel?.takeIf { it.isNotBlank() }
-                    ?: "历史账号"
-                val restoredTier = ModelCycleUsage.latestTier(modelMap)
-                    ?: accountTiers[accId]?.takeIf { it != AccountTier.UNKNOWN }
-                    ?: AccountTier.UNKNOWN
-                detailAccounts += Account(
-                    id = accId,
-                    label = restoredLabel,
-                    enabled = false,
-                    signedIn = false,
-                    tier = restoredTier,
-                )
-            }
-        }
-
+        val source = allAccounts.ifEmpty { targetAccounts }
+        val detailAccounts = cycleAccounts(source, usageByAccount, accountLabels, accountTiers, period)
+        val historicalIds = detailAccounts.drop(source.size).map { it.id }
         val allPerAccount = detailAccounts.map { account ->
-            val cycleAccountTier = ModelCycleUsage.latestTier(usageByAccount[account.id])
             accountStat(
                 account = account,
                 upstreamModel = upstreamModel,
                 usage = usageByAccount[account.id]?.get(upstreamModel),
-                historicalCycleTier = cycleAccountTier,
+                historicalCycleTier = account.tier,
                 period = period,
                 catalog = catalog,
                 unsupportedAccountIds = unsupportedAccountIds,
@@ -644,7 +651,7 @@ class ModelQuotaStore(private val file: File? = null) {
             val ub = maxOf(b.rawRequestRatio, b.rawTokenRatio * 0.85)
             when {
                 a.isRestricted != b.isRestricted -> if (a.isRestricted) -1 else 1
-                abs(ua - ub) > 0.0001 -> ub.compareTo(ua)
+                ua != ub -> ub.compareTo(ua)
                 else -> b.calls.compareTo(a.calls)
             }
         }
@@ -710,70 +717,24 @@ class ModelQuotaStore(private val file: File? = null) {
         var rem = 0
         var activeEligibleCount = 0
         var restrictedActiveCount = 0
-        var retryableRestrictedCount = 0
+        var hasRestrictedInScope = false
+        var hasRequestOnlyLimit = false
+        var hasTokenOnlyLimit = false
+        var hasRetryableLimit = false
         var hasUnknownCapReq = false
         var hasUnknownCapTok = false
         var hasUnknownRemReq = false
 
+        val currentCycle = !period.isPrevious
         for (item in scopedPerAccount) {
             calls = saturatingAddInt(calls, item.calls)
             tokens = saturatingAddLong(tokens, item.tokens)
             exactCalls += item.calls.toDouble()
             exactTokens += item.tokens.toDouble()
-            if (period.isPrevious) {
-                if (item.capRequests < 0) {
-                    hasUnknownCapReq = true
-                } else {
-                    capR = saturatingAddInt(capR, item.capRequests)
-                    solidR = saturatingAddInt(solidR, item.solidRequests)
-                    lockedR = saturatingAddInt(lockedR, item.lockedRequests)
-                    exactCapR += item.capRequests.toDouble()
-                    exactSolidR += item.solidRequests.toDouble()
-                    exactLockedR += item.lockedRequests.toDouble()
-                }
-                if (item.capTokens < 0L) {
-                    hasUnknownCapTok = true
-                } else {
-                    capT = saturatingAddLong(capT, item.capTokens)
-                    solidT = saturatingAddLong(solidT, item.solidTokens)
-                    lockedT = saturatingAddLong(lockedT, item.lockedTokens)
-                    exactCapT += item.capTokens.toDouble()
-                    exactSolidT += item.solidTokens.toDouble()
-                    exactLockedT += item.lockedTokens.toDouble()
-                }
-                if (item.capRequests != 0 || item.calls > 0 || item.isRestricted) {
-                    activeEligibleCount += 1
-                    if (item.isRestricted) restrictedActiveCount += 1
-                }
-            } else if (item.isSchedulable && item.isEligible) {
-                if (item.capRequests < 0) {
-                    hasUnknownCapReq = true
-                    if (!item.isRestricted) hasUnknownRemReq = true
-                } else {
-                    capR = saturatingAddInt(capR, item.capRequests)
-                    solidR = saturatingAddInt(solidR, item.solidRequests)
-                    lockedR = saturatingAddInt(lockedR, item.lockedRequests)
-                    exactCapR += item.capRequests.toDouble()
-                    exactSolidR += item.solidRequests.toDouble()
-                    exactLockedR += item.lockedRequests.toDouble()
-                    rem = saturatingAddInt(rem, item.remainingRequests)
-                }
-                if (item.capTokens < 0L) {
-                    hasUnknownCapTok = true
-                } else {
-                    capT = saturatingAddLong(capT, item.capTokens)
-                    solidT = saturatingAddLong(solidT, item.solidTokens)
-                    lockedT = saturatingAddLong(lockedT, item.lockedTokens)
-                    exactCapT += item.capTokens.toDouble()
-                    exactSolidT += item.solidTokens.toDouble()
-                    exactLockedT += item.lockedTokens.toDouble()
-                }
-                activeEligibleCount += 1
-                if (item.isRestricted) {
-                    restrictedActiveCount += 1
-                    if (item.retryableAfterLimit) retryableRestrictedCount += 1
-                }
-            } else if (item.calls > 0 || item.tokens > 0L) {
+            if (item.isRestricted) hasRestrictedInScope = true
+            // An inactive account still contributes what it used, but adds no spare capacity.
+            if (currentCycle && (!item.isSchedulable || !item.isEligible)) {
+                if (item.calls <= 0 && item.tokens <= 0L) continue
                 capR = saturatingAddInt(capR, item.calls)
                 capT = saturatingAddLong(capT, item.tokens)
                 solidR = saturatingAddInt(solidR, item.calls)
@@ -782,13 +743,49 @@ class ModelQuotaStore(private val file: File? = null) {
                 exactCapT += item.tokens.toDouble()
                 exactSolidR += item.calls.toDouble()
                 exactSolidT += item.tokens.toDouble()
+                continue
+            }
+            if (item.capRequests < 0) {
+                hasUnknownCapReq = true
+                if (currentCycle && !item.isRestricted) hasUnknownRemReq = true
+            } else {
+                capR = saturatingAddInt(capR, item.capRequests)
+                solidR = saturatingAddInt(solidR, item.solidRequests)
+                lockedR = saturatingAddInt(lockedR, item.lockedRequests)
+                exactCapR += item.capRequests.toDouble()
+                exactSolidR += item.solidRequests.toDouble()
+                exactLockedR += item.lockedRequests.toDouble()
+                if (currentCycle) rem = saturatingAddInt(rem, item.remainingRequests)
+            }
+            if (item.capTokens < 0L) {
+                hasUnknownCapTok = true
+            } else {
+                capT = saturatingAddLong(capT, item.capTokens)
+                solidT = saturatingAddLong(solidT, item.solidTokens)
+                lockedT = saturatingAddLong(lockedT, item.lockedTokens)
+                exactCapT += item.capTokens.toDouble()
+                exactSolidT += item.solidTokens.toDouble()
+                exactLockedT += item.lockedTokens.toDouble()
+            }
+            if (!currentCycle && item.capRequests == 0 && item.calls <= 0 && !item.isRestricted) continue
+            activeEligibleCount += 1
+            if (item.isRestricted) {
+                restrictedActiveCount += 1
+                if (item.restriction == QuotaRestrictionKind.REQUESTS) hasRequestOnlyLimit = true
+                if (item.restriction == QuotaRestrictionKind.TOKENS) hasTokenOnlyLimit = true
+                if (currentCycle && item.retryableAfterLimit) hasRetryableLimit = true
             }
         }
 
         val allRestricted = activeEligibleCount > 0 && restrictedActiveCount == activeEligibleCount
-        val hasRestrictedInScope = scopedPerAccount.any { it.isRestricted }
-        val restriction = if (allRestricted) QuotaRestrictionKind.BOTH else QuotaRestrictionKind.NONE
-        val poolRetryable = allRestricted && retryableRestrictedCount > 0
+        val restriction = when {
+            !allRestricted -> QuotaRestrictionKind.NONE
+            hasRequestOnlyLimit && hasTokenOnlyLimit -> QuotaRestrictionKind.MIXED
+            hasRequestOnlyLimit -> QuotaRestrictionKind.REQUESTS
+            hasTokenOnlyLimit -> QuotaRestrictionKind.TOKENS
+            else -> QuotaRestrictionKind.BOTH
+        }
+        val poolRetryable = allRestricted && hasRetryableLimit
         val finalCapR = if (hasUnknownCapReq) -1 else capR
         val finalCapT = if (hasUnknownCapTok) -1L else capT
         val finalExactCapR = if (hasUnknownCapReq) -1.0 else exactCapR
@@ -889,64 +886,20 @@ class ModelQuotaStore(private val file: File? = null) {
         }
 
         val isRestricted = restriction != QuotaRestrictionKind.NONE
-        if (!eligible && calls == 0 && tokens == 0L && !isRestricted) {
-            return AccountModelQuotaStat(
-                accountId = account.id,
-                accountLabel = account.label,
-                accountTier = effectiveTier,
-                isSchedulable = schedulable,
-                isEligible = false,
-                calls = 0,
-                tokens = 0L,
-                capRequests = 0,
-                capTokens = 0L,
-                solidRequests = 0,
-                lockedRequests = 0,
-                solidTokens = 0L,
-                lockedTokens = 0L,
-                remainingRequests = 0,
-                restriction = QuotaRestrictionKind.NONE,
-                overCapWithoutRestriction = false,
-                retryableAfterLimit = false,
-            )
-        }
-
-        val modelCap = cap(canonical, effectiveTier, current)
+        val hasUsageOrRestriction = calls != 0 || tokens != 0L || isRestricted
+        val modelCap = if (eligible || hasUsageOrRestriction) cap(canonical, effectiveTier, current) else ModelQuotaCap.UNAVAILABLE
         val solidR = if (modelCap.maxRequests < 0) 0 else minOf(modelCap.maxRequests, calls)
         val solidT = if (modelCap.maxTokens < 0L) 0L else minOf(modelCap.maxTokens, tokens)
 
-        if (!period.isPrevious && (!schedulable || !eligible)) {
-            val lockedR = if (isRestricted && modelCap.maxRequests >= 0) maxOf(0, modelCap.maxRequests - solidR) else 0
-            val lockedT = if (isRestricted && modelCap.maxTokens >= 0L) maxOf(0L, modelCap.maxTokens - solidT) else 0L
-            return AccountModelQuotaStat(
-                accountId = account.id,
-                accountLabel = account.label,
-                accountTier = effectiveTier,
-                isSchedulable = schedulable,
-                isEligible = eligible,
-                calls = calls,
-                tokens = tokens,
-                capRequests = modelCap.maxRequests,
-                capTokens = modelCap.maxTokens,
-                solidRequests = solidR,
-                lockedRequests = lockedR,
-                solidTokens = solidT,
-                lockedTokens = lockedT,
-                remainingRequests = 0,
-                restriction = restriction,
-                overCapWithoutRestriction = false,
-                retryableAfterLimit = retryableAfterLimit,
-            )
-        }
-
         val lockedR = if (isRestricted && modelCap.maxRequests >= 0) maxOf(0, modelCap.maxRequests - solidR) else 0
         val lockedT = if (isRestricted && modelCap.maxTokens >= 0L) maxOf(0L, modelCap.maxTokens - solidT) else 0L
+        val canUseRemaining = !period.isPrevious && schedulable && eligible && !isRestricted
         val rem = when {
-            period.isPrevious || isRestricted -> 0
+            !canUseRemaining -> 0
             modelCap.maxRequests < 0 -> -1
             else -> maxOf(0, modelCap.maxRequests - calls)
         }
-        val overCap = !period.isPrevious && !isRestricted && (
+        val overCap = canUseRemaining && (
             (modelCap.maxRequests > 0 && calls >= modelCap.maxRequests) ||
                 (modelCap.maxTokens > 0L && tokens >= modelCap.maxTokens)
         )
@@ -975,17 +928,26 @@ class ModelQuotaStore(private val file: File? = null) {
     private fun isAccountEligible(account: Account, upstreamModel: String, catalog: Catalog?): Boolean {
         if (Catalog.isExcludedAlias(upstreamModel)) return false
         if (catalog != null) return catalog.accepts(account, upstreamModel)
-        val directory = account.models?.filterNot { Catalog.isExcludedAlias(it.name) }
-        if (!directory.isNullOrEmpty()) {
-            return directory.any { it.name == upstreamModel && it.availableTo(account.tier) }
-        }
+        account.models?.firstOrNull { it.name == upstreamModel }?.let { return it.availableTo(account.tier) }
         return Catalog.isKnownBuiltInModel(upstreamModel) && Catalog.builtInTierAllows(upstreamModel, account.tier)
     }
 
-    private fun loadInitial(): PersistedState {
-        val src = file?.takeIf { it.isFile } ?: return PersistedState()
-        return runCatching { gatewayJson.decodeFromString<PersistedState>(src.readText()) }
-            .getOrDefault(PersistedState())
+    private fun readStored(): PersistedState {
+        val src = file ?: return PersistedState()
+        try {
+            if (Files.notExists(src.toPath())) return PersistedState()
+            return prettyJson.decodeFromString<PersistedState>(src.readText())
+        } catch (error: Exception) {
+            throw IOException("配额配置读取失败，原配置已保留，请重试。", error)
+        }
+    }
+
+    fun requireReadable(): PersistedState = synchronized(lock) {
+        if (loadFailed.value) {
+            updates.value = readStored()
+            loadFailed.value = false
+        }
+        snapshot
     }
 
     private fun saveLocked(next: PersistedState) {
@@ -1011,6 +973,27 @@ class ModelQuotaStore(private val file: File? = null) {
 
     companion object {
         fun normalizeTier(tier: AccountTier): AccountTier = tier.quotaTier
+
+        fun cycleAccounts(
+            accounts: List<Account>, usage: Map<String, Map<String, ModelCycleUsage>>,
+            labels: Map<String, String>, tiers: Map<String, AccountTier>, period: QuotaPeriod,
+        ): List<Account> {
+            val existing = accounts.mapTo(HashSet()) { it.id }
+            val current = if (!period.isPrevious) accounts else accounts.map { account ->
+                val tier = ModelCycleUsage.latestTier(usage[account.id])
+                if (tier == null || tier == account.tier) account else account.copy(tier = tier)
+            }
+            val historical = usage.asSequence().filter { (id, models) -> id !in existing && models.isNotEmpty() }
+                .map { (id, models) ->
+                    Account(
+                        id = id, enabled = false, signedIn = false,
+                        label = labels[id]?.takeIf { it.isNotBlank() }
+                            ?: models.values.firstOrNull { it.lastKnownLabel.isNotBlank() }?.lastKnownLabel ?: "历史账号",
+                        tier = ModelCycleUsage.latestTier(models) ?: tiers[id] ?: AccountTier.UNKNOWN,
+                    )
+                }.sortedBy { it.label }
+            return current + historical
+        }
 
         fun builtInCap(upstreamModel: String, tier: AccountTier): ModelQuotaCap {
             val m = Catalog.canonicalUpstreamModel(upstreamModel).lowercase(Locale.ROOT)
@@ -1054,8 +1037,10 @@ class ModelQuotaStore(private val file: File? = null) {
             records: List<InvocationRecord>,
             since: Long = Long.MIN_VALUE,
             untilExclusive: Long = Long.MAX_VALUE,
+            initial: Map<String, Map<String, ModelCycleUsage>> = emptyMap(),
         ): Map<String, Map<String, ModelCycleUsage>> {
-            val out = linkedMapOf<String, MutableMap<String, ModelCycleUsage>>()
+            if (records.isEmpty()) return initial
+            val out = initial.mapValuesTo(linkedMapOf()) { it.value.toMutableMap() }
             for (record in records.sortedBy { it.startedAt }) {
                 val attempts = record.quotaAttempts
                 if (attempts != null) {
@@ -1070,7 +1055,8 @@ class ModelQuotaStore(private val file: File? = null) {
                         val prev = map[upstream] ?: ModelCycleUsage()
                         val label = attempt.accountLabel.ifEmpty {
                             if (record.accountId == attempt.accountId) record.accountLabel else ""
-                        }.ifEmpty { prev.lastKnownLabel }
+                        }
+                        val updateLabel = label.isNotEmpty() && (prev.lastLabelAt == null || record.startedAt >= prev.lastLabelAt)
                         val candidateTier = when {
                             attempt.tier != AccountTier.UNKNOWN -> attempt.tier
                             record.accountId == attempt.accountId && record.tier != AccountTier.UNKNOWN -> record.tier
@@ -1079,7 +1065,7 @@ class ModelQuotaStore(private val file: File? = null) {
                         val updateTier = candidateTier != AccountTier.UNKNOWN && (prev.lastTierAt == null || ts >= prev.lastTierAt)
                         val tier = if (updateTier) candidateTier else prev.lastKnownTier
                         val nextTierAt = if (updateTier) ts else prev.lastTierAt
-                        val nextSuccAt = if (attempt.countedCall) maxOf(prev.lastSuccessAt ?: Long.MIN_VALUE, ts) else prev.lastSuccessAt
+                        val nextSuccAt = if (attempt.countedCall || attempt.recovered) maxOf(prev.lastSuccessAt ?: Long.MIN_VALUE, ts) else prev.lastSuccessAt
                         val nextReqLimAt = if (attempt.hitRequestLimit) maxOf(prev.lastRequestLimitAt ?: Long.MIN_VALUE, ts) else prev.lastRequestLimitAt
                         val nextTokLimAt = if (attempt.hitTokenLimit) maxOf(prev.lastTokenLimitAt ?: Long.MIN_VALUE, ts) else prev.lastTokenLimitAt
                         map[upstream] = prev.copy(
@@ -1090,7 +1076,8 @@ class ModelQuotaStore(private val file: File? = null) {
                             lastSuccessAt = nextSuccAt,
                             lastRequestLimitAt = nextReqLimAt,
                             lastTokenLimitAt = nextTokLimAt,
-                            lastKnownLabel = label,
+                            lastKnownLabel = if (updateLabel) label else prev.lastKnownLabel,
+                            lastLabelAt = if (updateLabel) record.startedAt else prev.lastLabelAt,
                             lastKnownTier = tier,
                             lastTierAt = nextTierAt,
                         )
@@ -1107,6 +1094,12 @@ class ModelQuotaStore(private val file: File? = null) {
             }
             return out
         }
+
+        // 配额设置只列目录和内置模型。历史用量和冷却记录仍参与额度统计。
+        fun quotaSettingsModels(catalog: Catalog): List<String> =
+            orderedUniqueUpstreamModels(
+                catalog.entries.map { it.model.name }, usageByAccount = emptyMap(), accounts = emptyList(),
+            )
 
         fun orderedUniqueUpstreamModels(
             catalogModels: List<String>,

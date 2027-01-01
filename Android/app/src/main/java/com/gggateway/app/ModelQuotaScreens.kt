@@ -1,17 +1,18 @@
 package com.gggateway.app
 
 import android.content.ClipboardManager
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,20 +26,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.outlined.List
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.KeyboardArrowUp
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -47,22 +36,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -74,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
@@ -81,11 +65,11 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -259,12 +243,12 @@ internal fun QuotaDualRow(
     val effTokRatio = if (effCapTok > 0.0) (effSolidTok + effLockedTok) / effCapTok else 0.0
 
     val reqValueTone: Color? = when {
-        isRestricted -> if (restriction == QuotaRestrictionKind.REQUESTS || restriction == QuotaRestrictionKind.BOTH) colors.error else null
+        isRestricted -> if (restriction.restrictsRequests) colors.error else null
         rawReqRatio >= 0.8 || effReqRatio >= 0.8 -> colors.tertiary
         else -> null
     }
     val tokValueTone: Color? = when {
-        isRestricted -> if (restriction == QuotaRestrictionKind.TOKENS || restriction == QuotaRestrictionKind.BOTH) colors.error else null
+        isRestricted -> if (restriction.restrictsTokens) colors.error else null
         rawTokRatio >= 0.8 || effTokRatio >= 0.8 -> colors.tertiary
         else -> null
     }
@@ -286,10 +270,12 @@ internal fun QuotaDualRow(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Row(
+            FlowRow(
                 Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                itemVerticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.3f) 1 else 2,
             ) {
                 Row(
                     Modifier.weight(1f),
@@ -299,12 +285,13 @@ internal fun QuotaDualRow(
                     Text(
                         title,
                         style = if (isModelTitle) {
-                            MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                            MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, lineBreak = LineBreak.Heading)
                         } else {
                             MaterialTheme.typography.bodyMedium
                         },
                         fontWeight = FontWeight.SemiBold,
                         color = colors.onSurface,
+                        autoSize = if (isModelTitle) FitSingleLine(preferred = 12, minimum = 10) else null,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
@@ -326,7 +313,7 @@ internal fun QuotaDualRow(
 
             Row(
                 Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(11.dp),
             ) {
                 QuotaGaugeColumn(
@@ -338,7 +325,7 @@ internal fun QuotaDualRow(
                     locked = effLockedReq,
                     cap = effCapReq,
                     rawRatio = rawReqRatio,
-                    isRestricted = isRestricted,
+                    isRestricted = restriction.restrictsRequests,
                     modifier = Modifier.weight(1f),
                 )
                 Box(
@@ -356,7 +343,7 @@ internal fun QuotaDualRow(
                     locked = effLockedTok,
                     cap = effCapTok,
                     rawRatio = rawTokRatio,
-                    isRestricted = isRestricted,
+                    isRestricted = restriction.restrictsTokens,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -364,7 +351,7 @@ internal fun QuotaDualRow(
 
         if (showsChevron) {
             Icon(
-                Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                BridgeIcons.Chevron,
                 contentDescription = null,
                 modifier = Modifier.size(16.dp),
                 tint = colors.outline,
@@ -446,13 +433,13 @@ private fun QuotaGaugeColumn(
 ) {
     val colors = MaterialTheme.colorScheme
     Column(modifier, verticalArrangement = Arrangement.spacedBy(if (isLarge) 5.dp else 4.dp)) {
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.2f) 1 else 2,
         ) {
-            Text(label, style = MaterialTheme.typography.labelSmall, color = colors.outline)
-            Spacer(Modifier.weight(1f))
+            Text(label, style = MaterialTheme.typography.labelSmall, color = colors.outline,
+                modifier = Modifier.padding(end = 4.dp))
             val ratioString = buildAnnotatedString {
                 withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = tone ?: colors.onSurface)) {
                     append(usedText)
@@ -464,8 +451,6 @@ private fun QuotaGaugeColumn(
             Text(
                 ratioString,
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
         QuotaHatchProgressBar(
@@ -516,51 +501,28 @@ internal fun ModelQuotaListContent(
     val windowEndExclusive = if (period.isPrevious) currentStart else Long.MAX_VALUE
 
     val records = historyRange(
-        runtime,
+        runtime, nav,
         since = windowStart,
         untilExclusive = windowEndExclusive,
+        includeUsage = true,
     )
-    val usageMap: Map<String, Map<String, ModelCycleUsage>> = remember(records, windowStart, windowEndExclusive) {
-        ModelQuotaStore.aggregateUsage(records, since = windowStart, untilExclusive = windowEndExclusive)
+    val usageMap = remember(records, windowStart, windowEndExclusive) {
+        ModelQuotaStore.aggregateUsage(records.additions, windowStart, windowEndExclusive, initial = records.archive.usage)
     }
     val accountLabels = remember(records, accounts) {
         buildMap {
-            records.forEach { rec ->
-                rec.accountId?.let { if (rec.accountLabel.isNotBlank()) putIfAbsent(it, rec.accountLabel) }
-                rec.quotaAttempts?.forEach { att ->
-                    if (att.accountId.isNotBlank() && att.accountLabel.isNotBlank()) putIfAbsent(att.accountId, att.accountLabel)
-                }
-            }
+            putAll(records.archive.labelsWith(records.additions))
             accounts.forEach { put(it.id, it.label) }
         }
     }
     val accountTiers = remember(records, accounts) {
         buildMap {
-            records.sortedBy { it.startedAt }.forEach { rec ->
-                rec.accountId?.let { if (rec.tier != AccountTier.UNKNOWN) put(it, rec.tier) }
-                rec.quotaAttempts?.forEach { att ->
-                    if (att.accountId.isNotBlank() && att.tier != AccountTier.UNKNOWN) put(att.accountId, att.tier)
-                }
-            }
+            putAll(records.archive.tiersWith(records.additions))
             accounts.forEach { if (it.tier != AccountTier.UNKNOWN) put(it.id, it.tier) }
         }
     }
-    val selectableAccounts = remember(accounts, usageMap, accountLabels, accountTiers) {
-        val existingIds = accounts.mapTo(HashSet()) { it.id }
-        val extra = usageMap.keys.filter { it !in existingIds && usageMap[it]?.isNotEmpty() == true }
-            .sortedBy { accountLabels[it].orEmpty() }
-            .map { id ->
-                val modelMap = usageMap[id]
-                val sample = modelMap?.values?.firstOrNull()
-                Account(
-                    id = id,
-                    label = accountLabels[id] ?: sample?.lastKnownLabel?.takeIf { it.isNotBlank() } ?: "历史账号",
-                    enabled = false,
-                    signedIn = false,
-                    tier = ModelCycleUsage.latestTier(modelMap) ?: accountTiers[id] ?: AccountTier.UNKNOWN,
-                )
-            }
-        accounts + extra
+    val selectableAccounts = remember(accounts, usageMap, accountLabels, accountTiers, period) {
+        ModelQuotaStore.cycleAccounts(accounts, usageMap, accountLabels, accountTiers, period)
     }
     val mergedCatalog = remember(catalogAccounts) {
         Catalog.merge(catalogAccounts)
@@ -596,12 +558,12 @@ internal fun ModelQuotaListContent(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        contentPadding = tabListPadding(top = 2.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
             QuotaScopeControls(
-                poolCount = accounts.size,
+                poolCount = selectableAccounts.size,
                 selectableAccounts = selectableAccounts,
                 scopedAccount = scopedAccount,
                 period = period,
@@ -639,7 +601,7 @@ internal fun ModelQuotaListContent(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
-                        Modifier.fillMaxWidth().padding(end = 24.dp),
+                        Modifier.fillMaxWidth().padding(start = 13.dp, end = 33.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -652,7 +614,7 @@ internal fun ModelQuotaListContent(
                     }
 
                     Surface(
-                        modifier = Modifier.fillMaxWidth().animateContentSize(),
+                        modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.large,
                         color = colors.surface,
                         border = BorderStroke(1.dp, colors.outlineVariant),
@@ -660,39 +622,14 @@ internal fun ModelQuotaListContent(
                         Column(Modifier.fillMaxWidth()) {
                             usedRows.forEachIndexed { idx, row ->
                                 if (idx > 0) {
-                                    HorizontalDivider(Modifier.padding(start = 13.dp), color = colors.outlineVariant)
+                                    HorizontalDivider(Modifier.padding(horizontal = 13.dp), thickness = 0.5.dp, color = colors.outlineVariant)
                                 }
-                                QuotaDualRow(
-                                    title = row.displayModel,
-                                    isModelTitle = true,
-                                    calls = row.calls,
-                                    tokens = row.tokens,
-                                    capRequests = row.capRequests,
-                                    capTokens = row.capTokens,
-                                    solidRequests = row.solidRequests,
-                                    lockedRequests = row.lockedRequests,
-                                    solidTokens = row.solidTokens,
-                                    lockedTokens = row.lockedTokens,
-                                    exactCalls = row.exactCalls,
-                                    exactTokens = row.exactTokens,
-                                    exactCapRequests = row.exactCapRequests,
-                                    exactCapTokens = row.exactCapTokens,
-                                    exactSolidRequests = row.exactSolidRequests,
-                                    exactLockedRequests = row.exactLockedRequests,
-                                    exactSolidTokens = row.exactSolidTokens,
-                                    exactLockedTokens = row.exactLockedTokens,
-                                    remainingRequests = row.remainingRequests,
-                                    restriction = row.restriction,
-                                    overCapWithoutRestriction = row.overCapWithoutRestriction,
-                                    retryableAfterLimit = row.retryableAfterLimit,
-                                    isPreviousPeriod = period.isPrevious,
-                                    onClick = { selectedModel = row.upstreamModel },
-                                )
+                                QuotaModelRow(row, period, unused = false) { selectedModel = it }
                             }
 
                             if (unusedRows.isNotEmpty()) {
                                 if (usedRows.isNotEmpty()) {
-                                    HorizontalDivider(Modifier.padding(start = 13.dp), color = colors.outlineVariant)
+                                    HorizontalDivider(Modifier.padding(horizontal = 13.dp), thickness = 0.5.dp, color = colors.outlineVariant)
                                 }
                                 val prefix = if (usedRows.isEmpty()) "" else "其余 "
                                 val cycleWord = if (period.isPrevious) "上一周期" else "本周期"
@@ -711,49 +648,25 @@ internal fun ModelQuotaListContent(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        toggleLabel,
+                                        toggleLabel, modifier = Modifier.weight(1f, fill = false),
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Medium,
                                         color = colors.onSurfaceVariant,
                                     )
                                     Icon(
-                                        if (showsUnused) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                                        if (showsUnused) BridgeIcons.Up else BridgeIcons.Down,
                                         contentDescription = null,
                                         modifier = Modifier.size(18.dp),
                                         tint = colors.outline,
                                     )
                                 }
 
-                                if (showsUnused) {
-                                    unusedRows.forEach { row ->
-                                        HorizontalDivider(Modifier.padding(start = 13.dp), color = colors.outlineVariant)
-                                        QuotaDualRow(
-                                            title = row.displayModel,
-                                            isModelTitle = true,
-                                            calls = row.calls,
-                                            tokens = row.tokens,
-                                            capRequests = row.capRequests,
-                                            capTokens = row.capTokens,
-                                            solidRequests = row.solidRequests,
-                                            lockedRequests = row.lockedRequests,
-                                            solidTokens = row.solidTokens,
-                                            lockedTokens = row.lockedTokens,
-                                            exactCalls = row.exactCalls,
-                                            exactTokens = row.exactTokens,
-                                            exactCapRequests = row.exactCapRequests,
-                                            exactCapTokens = row.exactCapTokens,
-                                            exactSolidRequests = row.exactSolidRequests,
-                                            exactLockedRequests = row.exactLockedRequests,
-                                            exactSolidTokens = row.exactSolidTokens,
-                                            exactLockedTokens = row.exactLockedTokens,
-                                            remainingRequests = row.remainingRequests,
-                                            restriction = row.restriction,
-                                            overCapWithoutRestriction = row.overCapWithoutRestriction,
-                                            retryableAfterLimit = row.retryableAfterLimit,
-                                            isPreviousPeriod = period.isPrevious,
-                                            showsUnusedHint = true,
-                                            onClick = { selectedModel = row.upstreamModel },
-                                        )
+                                AnimatedVisibility(visible = showsUnused) {
+                                    Column {
+                                        unusedRows.forEach { row ->
+                                            HorizontalDivider(Modifier.padding(horizontal = 13.dp), thickness = 0.5.dp, color = colors.outlineVariant)
+                                            QuotaModelRow(row, period, unused = true) { selectedModel = it }
+                                        }
                                     }
                                 }
                             }
@@ -809,6 +722,37 @@ internal fun ModelQuotaListContent(
 }
 
 @Composable
+private fun QuotaModelRow(row: ModelQuotaRowStat, period: QuotaPeriod, unused: Boolean, select: (String) -> Unit) {
+    QuotaDualRow(
+        title = row.displayModel,
+        isModelTitle = true,
+        calls = row.calls,
+        tokens = row.tokens,
+        capRequests = row.capRequests,
+        capTokens = row.capTokens,
+        solidRequests = row.solidRequests,
+        lockedRequests = row.lockedRequests,
+        solidTokens = row.solidTokens,
+        lockedTokens = row.lockedTokens,
+        exactCalls = row.exactCalls,
+        exactTokens = row.exactTokens,
+        exactCapRequests = row.exactCapRequests,
+        exactCapTokens = row.exactCapTokens,
+        exactSolidRequests = row.exactSolidRequests,
+        exactLockedRequests = row.exactLockedRequests,
+        exactSolidTokens = row.exactSolidTokens,
+        exactLockedTokens = row.exactLockedTokens,
+        remainingRequests = row.remainingRequests,
+        restriction = row.restriction,
+        overCapWithoutRestriction = row.overCapWithoutRestriction,
+        retryableAfterLimit = row.retryableAfterLimit,
+        isPreviousPeriod = period.isPrevious,
+        showsUnusedHint = unused,
+        onClick = { select(row.upstreamModel) },
+    )
+}
+
+@Composable
 private fun QuotaScopeControls(
     poolCount: Int,
     selectableAccounts: List<Account>,
@@ -820,12 +764,8 @@ private fun QuotaScopeControls(
     val colors = MaterialTheme.colorScheme
     var menuOpen by remember { mutableStateOf(false) }
 
-    Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Box(Modifier.weight(1f)) {
+    val accountPicker: @Composable (Modifier) -> Unit = { modifier ->
+        Box(modifier) {
             Surface(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
                 shape = RoundedCornerShape(9.dp),
@@ -834,39 +774,44 @@ private fun QuotaScopeControls(
                 onClick = { menuOpen = true },
             ) {
                 Row(
-                    Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(Icons.Outlined.Person, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-                    Text(
-                        scopedAccount?.label ?: "全部账号",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (scopedAccount != null && scopedAccount.tier != AccountTier.UNKNOWN) {
-                        Badge(scopedAccount.tier.label, tierColor(scopedAccount.tier))
-                    } else if (scopedAccount == null) {
+                    Icon(BridgeIcons.Person, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    Row(
+                        Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         Text(
-                            number(poolCount),
-                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                            color = colors.outline,
+                            scopedAccount?.label ?: "全部账号",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (scopedAccount != null && scopedAccount.tier != AccountTier.UNKNOWN) {
+                            Badge(scopedAccount.tier.label, tierColor(scopedAccount.tier))
+                        } else if (scopedAccount == null) {
+                            Text(
+                                number(poolCount),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = colors.outline,
+                            )
+                        }
                     }
-                    Spacer(Modifier.weight(1f))
-                    Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.outline)
+                    Icon(BridgeIcons.Down, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.outline)
                 }
             }
 
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            GatewayMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                 DropdownMenuItem(
                     text = { Text("全部账号（${number(poolCount)}）") },
                     onClick = { menuOpen = false; onSelectAccount(null) },
-                    trailingIcon = if (scopedAccount == null) ({ Icon(Icons.Outlined.Check, null, Modifier.size(16.dp)) }) else null,
+                    trailingIcon = if (scopedAccount == null) ({ Icon(BridgeIcons.Check, null, Modifier.size(16.dp)) }) else null,
                 )
                 if (selectableAccounts.isNotEmpty()) {
                     HorizontalDivider()
@@ -875,56 +820,28 @@ private fun QuotaScopeControls(
                         DropdownMenuItem(
                             text = { Text(title) },
                             onClick = { menuOpen = false; onSelectAccount(acc.id) },
-                            trailingIcon = if (scopedAccount?.id == acc.id) ({ Icon(Icons.Outlined.Check, null, Modifier.size(16.dp)) }) else null,
+                            trailingIcon = if (scopedAccount?.id == acc.id) ({ Icon(BridgeIcons.Check, null, Modifier.size(16.dp)) }) else null,
                         )
                     }
                 }
             }
         }
-
-        CompactSegmentedPill(
-            options = QuotaPeriod.entries,
-            selected = period,
-            label = { it.label },
-            onSelect = onSelectPeriod,
-        )
     }
-}
-
-@Composable
-internal fun <T> CompactSegmentedPill(
-    options: List<T>,
-    selected: T,
-    label: (T) -> String,
-    modifier: Modifier = Modifier,
-    onSelect: (T) -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Row(
-        modifier = modifier
-            .height(36.dp)
-            .background(colors.surfaceVariant, RoundedCornerShape(9.dp))
-            .padding(2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        options.forEach { item ->
-            val isSelected = item == selected
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(if (isSelected) colors.surface else Color.Transparent)
-                    .clickable(role = Role.RadioButton) { onSelect(item) }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    label(item),
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = colors.onSurface,
-                    maxLines = 1,
-                )
+    val periodPicker: @Composable (Modifier) -> Unit = { modifier ->
+        GatewaySegments(QuotaPeriod.entries, period, { it.label }, modifier, compact = true, onSelect = onSelectPeriod)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // Allow both cycle labels and the account name with its tier to fit before sharing a row.
+        val minRowWidth = with(LocalDensity.current) { 98.dp + 12.sp.toDp() * 16 }
+        if (maxWidth < minRowWidth) {
+            Column {
+                accountPicker(Modifier.fillMaxWidth())
+                periodPicker(Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                accountPicker(Modifier.weight(1.05f))
+                periodPicker(Modifier.weight(1f))
             }
         }
     }
@@ -946,12 +863,12 @@ private fun ModelQuotaDetailSheet(
     val colors = MaterialTheme.colorScheme
 
     val reqTone: Color? = when {
-        stat.isRestricted -> if (stat.restriction == QuotaRestrictionKind.REQUESTS || stat.restriction == QuotaRestrictionKind.BOTH) colors.error else null
+        stat.isRestricted -> if (stat.restriction.restrictsRequests) colors.error else null
         stat.rawRequestRatio >= 0.8 || stat.effectiveRequestRatio >= 0.8 -> colors.tertiary
         else -> null
     }
     val tokTone: Color? = when {
-        stat.isRestricted -> if (stat.restriction == QuotaRestrictionKind.TOKENS || stat.restriction == QuotaRestrictionKind.BOTH) colors.error else null
+        stat.isRestricted -> if (stat.restriction.restrictsTokens) colors.error else null
         stat.rawTokenRatio >= 0.8 || stat.effectiveTokenRatio >= 0.8 -> colors.tertiary
         else -> null
     }
@@ -976,7 +893,7 @@ private fun ModelQuotaDetailSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text("模型额度详情", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = onDismiss) { Text("完成", fontWeight = FontWeight.SemiBold) }
+                GatewayAction(onClick = onDismiss) { Text("完成", fontWeight = FontWeight.SemiBold) }
             }
 
             GatewayCard {
@@ -1047,7 +964,7 @@ private fun ModelQuotaDetailSheet(
 
                 Row(
                     Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(11.dp),
                 ) {
                     QuotaGaugeColumn(
@@ -1059,7 +976,7 @@ private fun ModelQuotaDetailSheet(
                         locked = stat.exactLockedRequests,
                         cap = stat.exactCapRequests,
                         rawRatio = stat.rawRequestRatio,
-                        isRestricted = stat.isRestricted,
+                        isRestricted = stat.restriction.restrictsRequests,
                         isLarge = true,
                         modifier = Modifier.weight(1f),
                     )
@@ -1078,7 +995,7 @@ private fun ModelQuotaDetailSheet(
                         locked = stat.exactLockedTokens,
                         cap = stat.exactCapTokens,
                         rawRatio = stat.rawTokenRatio,
-                        isRestricted = stat.isRestricted,
+                        isRestricted = stat.restriction.restrictsTokens,
                         isLarge = true,
                         modifier = Modifier.weight(1f),
                     )
@@ -1088,7 +1005,7 @@ private fun ModelQuotaDetailSheet(
             if (stat.perAccount.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
-                        Modifier.fillMaxWidth().padding(end = 24.dp),
+                        Modifier.fillMaxWidth().padding(start = 13.dp, end = 33.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1109,7 +1026,7 @@ private fun ModelQuotaDetailSheet(
                         Column(Modifier.fillMaxWidth()) {
                             stat.perAccount.forEachIndexed { idx, accStat ->
                                 if (idx > 0) {
-                                    HorizontalDivider(Modifier.padding(start = 13.dp), color = colors.outlineVariant)
+                                    HorizontalDivider(Modifier.padding(horizontal = 13.dp), thickness = 0.5.dp, color = colors.outlineVariant)
                                 }
                                 QuotaDualRow(
                                     title = accStat.accountLabel,
@@ -1146,7 +1063,7 @@ private fun ModelQuotaDetailSheet(
                     contentColor = colors.primary,
                 ),
             ) {
-                Icon(Icons.AutoMirrored.Outlined.List, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(BridgeIcons.ListDoc, contentDescription = null, modifier = Modifier.size(18.dp))
                 Text(
                     if (period.isPrevious) "查看上一周期调用记录" else "查看本周期调用记录",
                     modifier = Modifier.padding(start = 6.dp),
@@ -1171,17 +1088,23 @@ internal fun QuotaSettingsScreen(
     val quotaState by runtime.quotas.state.collectAsStateWithLifecycle()
     val colors = MaterialTheme.colorScheme
 
+    val readFailed by runtime.quotas.readFailed.collectAsStateWithLifecycle()
+    if (readFailed) {
+        GatewayCard {
+            Text("配额配置读取失败，原配置已保留。")
+            GatewayAction(onClick = { runCatching { runtime.quotas.requireReadable() }.onFailure(runtime::report) }) {
+                Text("重试读取")
+            }
+        }
+        return
+    }
+
     var selectedTier by rememberSaveable { mutableStateOf(AccountTier.PRO) }
     var importPreview by remember { mutableStateOf<QuotaImportPreview?>(null) }
     var showResetConfirm by rememberSaveable { mutableStateOf(false) }
 
-    val recentRecords = history(runtime, since = 0L)
-    val allKnownModels = remember(catalogAccounts, recentRecords, preferences.accounts, quotaState) {
-        val cat = Catalog.merge(catalogAccounts).entries.map { it.model.name }
-        val hist = recentRecords.map { it.upstreamModel.ifBlank { it.model } }
-        val configured = runtime.quotas.configuredUpstreamModels(quotaState)
-        ModelQuotaStore.orderedUniqueUpstreamModels(cat + hist + configured, emptyMap(), preferences.accounts)
-            .filterNot(Catalog::isExcludedAlias)
+    val models = remember(catalogAccounts) {
+        ModelQuotaStore.quotaSettingsModels(Catalog.merge(catalogAccounts))
     }
 
     val heldTierSummary = remember(preferences.accounts) {
@@ -1192,73 +1115,48 @@ internal fun QuotaSettingsScreen(
         if (parts.isEmpty()) null else "你的账号：${parts.joinToString(" · ")}"
     }
 
-    val modCount = remember(selectedTier, allKnownModels, quotaState) {
-        runtime.quotas.modifiedCount(selectedTier, allKnownModels, quotaState)
+    val modCount = remember(selectedTier, models, quotaState) {
+        runtime.quotas.modifiedCount(selectedTier, models, quotaState)
     }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
-            GatewayCard {
-                DetailValue("数据来源", runtime.quotas.sourceLabelFor(quotaState))
-                HorizontalDivider()
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable(role = Role.Button) {
-                            val raw = runCatching {
-                                clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-                            }.getOrNull()
-                            if (raw.isNullOrBlank()) {
-                                toast("剪贴板为空")
-                            } else {
-                                runCatching { runtime.quotas.previewImport(raw, quotaState) }
-                                    .onSuccess { importPreview = it }
-                                    .onFailure { toast(it.message ?: "剪贴板内容不是有效的配额 JSON") }
-                            }
-                        }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(BridgeIcons.Import, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.primary)
-                    Text("从剪贴板导入", color = colors.primary, fontWeight = FontWeight.Medium)
+            GatewayCard(contentPadding = 0.dp, spacing = 0.dp) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).padding(horizontal = 15.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("数据来源", Modifier.weight(1f))
+                    Text(runtime.quotas.sourceLabelFor(quotaState), style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant)
                 }
-                HorizontalDivider()
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable(role = Role.Button) {
-                            val json = runtime.quotas.exportJson(allKnownModels, quotaState)
-                            copyText(context, "配额上限 JSON", json)
-                            toast("已复制配额上限 JSON")
-                        }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(BridgeIcons.Copy, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.primary)
-                    Text("复制为 JSON", color = colors.primary, fontWeight = FontWeight.Medium)
+                HorizontalDivider(Modifier.padding(horizontal = 15.dp), thickness = 0.5.dp)
+                GatewayActionRow("从剪贴板导入", BridgeIcons.Import) {
+                    val raw = runCatching {
+                        clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                    }.getOrNull()
+                    if (raw.isNullOrBlank()) {
+                        toast("剪贴板为空")
+                    } else {
+                        runCatching { runtime.quotas.previewImport(raw) }
+                            .onSuccess { importPreview = it }
+                            .onFailure { toast(it.message ?: "剪贴板内容不是有效的配额 JSON") }
+                    }
+                }
+                HorizontalDivider(Modifier.padding(horizontal = 15.dp), thickness = 0.5.dp)
+                GatewayActionRow("复制为 JSON", BridgeIcons.Copy) {
+                    val json = runtime.quotas.exportJson(models, quotaState)
+                    copyText(context, "配额上限 JSON", json)
+                    toast("已复制配额上限 JSON")
                 }
             }
         }
 
         item {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    AccountTier.quotaTiers.forEachIndexed { idx, tier ->
-                        SegmentedButton(
-                            selected = selectedTier == tier,
-                            onClick = { selectedTier = tier },
-                            shape = SegmentedButtonDefaults.itemShape(idx, AccountTier.quotaTiers.size),
-                        ) {
-                            Text(tier.label)
-                        }
-                    }
-                }
+                GatewaySegments(AccountTier.quotaTiers, selectedTier, { it.label }) { selectedTier = it }
                 heldTierSummary?.let {
                     Text(it, Modifier.padding(horizontal = 2.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
@@ -1273,7 +1171,7 @@ internal fun QuotaSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "${selectedTier.label} · ${number(allKnownModels.size)} 个模型",
+                        "${selectedTier.label} · ${number(models.size)} 个模型",
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.onSurfaceVariant,
                     )
@@ -1294,9 +1192,9 @@ internal fun QuotaSettingsScreen(
                     border = BorderStroke(1.dp, colors.outlineVariant),
                 ) {
                     Column(Modifier.fillMaxWidth()) {
-                        allKnownModels.forEachIndexed { idx, upstream ->
+                        models.forEachIndexed { idx, upstream ->
                             if (idx > 0) {
-                                HorizontalDivider(Modifier.padding(start = 14.dp), color = colors.outlineVariant)
+                                HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp, color = colors.outlineVariant)
                             }
                             val display = Catalog.canonicalDisplayModel(upstream)
                             val cap = runtime.quotas.cap(upstream, selectedTier, quotaState)
@@ -1316,8 +1214,10 @@ internal fun QuotaSettingsScreen(
                                     ) {
                                         Text(
                                             display,
-                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            modifier = Modifier.weight(1f, fill = false),
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, lineBreak = LineBreak.Heading),
                                             fontWeight = FontWeight.SemiBold,
+                                            autoSize = FitSingleLine(preferred = 12, minimum = 10),
                                         )
                                         if (modified) {
                                             Box(Modifier.size(7.dp).background(colors.primary, CircleShape))
@@ -1330,9 +1230,9 @@ internal fun QuotaSettingsScreen(
                                     )
                                 }
                                 Icon(
-                                    Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                    BridgeIcons.Chevron,
                                     contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(16.dp),
                                     tint = colors.outline,
                                 )
                             }
@@ -1344,27 +1244,21 @@ internal fun QuotaSettingsScreen(
 
         item {
             val canRestore = runtime.quotas.hasCustomizations(quotaState)
-            GatewayCard {
-                TextButton(
-                    onClick = { showResetConfirm = true },
-                    enabled = canRestore,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
-                ) {
-                    Text("恢复全部默认")
-                }
-            }
+            GatewayAction(
+                onClick = { showResetConfirm = true }, enabled = canRestore,
+                modifier = Modifier.fillMaxWidth(), tone = colors.error,
+            ) { Text("恢复全部默认") }
         }
     }
 
     if (showResetConfirm) {
-        AlertDialog(
+        GatewayDialog(
             onDismissRequest = { showResetConfirm = false },
             title = { Text("恢复全部默认配额？") },
             text = { Text("导入和手动修改的上限都会被覆盖。") },
             dismissButton = { TextButton(onClick = { showResetConfirm = false }) { Text("取消") } },
             confirmButton = {
-                TextButton(onClick = {
+                GatewayAction(tone = colors.error, onClick = {
                     showResetConfirm = false
                     runCatching { runtime.quotas.restoreAllDefaults() }
                         .onSuccess { toast("已恢复全部默认配额") }
@@ -1521,60 +1415,30 @@ internal fun QuotaEditScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                display,
+                display, modifier = Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 fontWeight = FontWeight.SemiBold,
             )
             Badge(page.tier.label, tierColor(page.tier))
         }
 
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-            QuotaEditMode.entries.forEachIndexed { idx, candidate ->
-                SegmentedButton(
-                    selected = mode == candidate,
-                    onClick = {
-                        if (candidate != QuotaEditMode.FIXED) {
-                            focusManager.clearFocus()
-                        } else if (requestsDraft.isBlank() && tokensDraft.isBlank()) {
-                            requestsDraft = (if (baseline.maxRequests > 0) baseline.maxRequests else 100).toString()
-                            tokensDraft = (if (baseline.maxTokens > 0L) baseline.maxTokens else 10_000_000L).toString()
-                        }
-                        mode = candidate
-                    },
-                    shape = SegmentedButtonDefaults.itemShape(idx, QuotaEditMode.entries.size),
-                ) {
-                    Text(candidate.label)
-                }
+        GatewaySegments(QuotaEditMode.entries, mode, { it.label }) { candidate ->
+            if (candidate != QuotaEditMode.FIXED) {
+                focusManager.clearFocus()
+            } else if (requestsDraft.isBlank() && tokensDraft.isBlank()) {
+                requestsDraft = (if (baseline.maxRequests > 0) baseline.maxRequests else 100).toString()
+                tokensDraft = (if (baseline.maxTokens > 0L) baseline.maxTokens else 10_000_000L).toString()
             }
+            mode = candidate
         }
 
         if (mode == QuotaEditMode.FIXED) {
             val reqInvalid = parseFixedQuotaRequests(requestsDraft) == null
             val tokInvalid = parseFixedQuotaTokens(tokensDraft) == null
-            GatewayCard {
-                OutlinedTextField(
-                    value = requestsDraft,
-                    onValueChange = { requestsDraft = it.take(32) },
-                    label = { Text("每日次数") },
-                    placeholder = { Text("未知", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.End) },
-                    isError = reqInvalid,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum", textAlign = TextAlign.End),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next),
-                )
-                OutlinedTextField(
-                    value = tokensDraft,
-                    onValueChange = { tokensDraft = it.take(32) },
-                    label = { Text("每日 Token") },
-                    placeholder = { Text("未知", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.End) },
-                    isError = tokInvalid,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum", textAlign = TextAlign.End),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
-                )
+            GatewayCard(contentPadding = 0.dp, spacing = 0.dp) {
+                QuotaNumberRow("每日次数", requestsDraft, reqInvalid, ImeAction.Next) { requestsDraft = it.take(32) }
+                HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                QuotaNumberRow("每日 Token", tokensDraft, tokInvalid, ImeAction.Done) { tokensDraft = it.take(32) }
             }
         }
 
@@ -1586,20 +1450,27 @@ internal fun QuotaEditScreen(
         )
 
         if (differsFromBaseline) {
-            GatewayCard {
-                TextButton(
-                    onClick = {
-                        focusManager.clearFocus()
-                        mode = initialModeFor(baseline)
-                        requestsDraft = draftRequestsFor(baseline, baseline)
-                        tokensDraft = draftTokensFor(baseline, baseline)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("恢复默认")
-                }
-            }
+            GatewayAction(
+                onClick = {
+                    focusManager.clearFocus()
+                    mode = initialModeFor(baseline)
+                    requestsDraft = draftRequestsFor(baseline, baseline)
+                    tokensDraft = draftTokensFor(baseline, baseline)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("恢复默认") }
         }
+    }
+}
+
+@Composable
+private fun QuotaNumberRow(title: String, draft: String, invalid: Boolean, action: ImeAction, edit: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title)
+        GatewayNumber(title, draft, edit, Modifier.weight(1f), placeholder = "未知", isError = invalid, imeAction = action)
     }
 }
 
@@ -1641,9 +1512,9 @@ private fun QuotaImportPreviewSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                TextButton(onClick = onDismiss) { Text("取消") }
+                GatewayAction(onClick = onDismiss, tone = colors.onSurfaceVariant) { Text("取消") }
                 Text("导入配额上限", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = onApply, enabled = preview.changes.isNotEmpty()) {
+                GatewayAction(onClick = onApply, enabled = preview.changes.isNotEmpty()) {
                     Text("应用", fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -1654,7 +1525,7 @@ private fun QuotaImportPreviewSheet(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Outlined.CheckCircle, null, Modifier.size(36.dp), tint = positive())
+                    Icon(BridgeIcons.CheckCircle, null, Modifier.size(36.dp), tint = positive())
                     Text("已是最新", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text("剪贴板中的配额与当前配置一致。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
@@ -1675,7 +1546,7 @@ private fun QuotaImportPreviewSheet(
                     Column(Modifier.fillMaxWidth()) {
                         grouped.forEachIndexed { idx, (tier, displayModel, diffs) ->
                             if (idx > 0) {
-                                HorizontalDivider(Modifier.padding(start = 14.dp), color = colors.outlineVariant)
+                                HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp, color = colors.outlineVariant)
                             }
                             Column(
                                 Modifier.padding(horizontal = 14.dp, vertical = 10.dp),

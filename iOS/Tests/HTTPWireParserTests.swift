@@ -3,6 +3,26 @@ import XCTest
 @testable import GGGateway
 
 final class HTTPWireParserTests: XCTestCase {
+    func testPublishedLANNameIsScopedToCurrentHostAndPort() throws {
+        func allowed(_ host: String, lan: Bool = true, active: String? = "gg-a7k2.local") -> Bool {
+            LocalBrowserAccess.isAllowedHost(host, port: 18080, allowLANAccess: lan, publishedHost: active)
+        }
+        XCTAssertTrue(allowed("GG-A7K2.local.:18080"))
+        XCTAssertFalse(allowed("other.local:18080"))
+        XCTAssertFalse(allowed("gg-a7k2.local:18081"))
+        XCTAssertFalse(allowed("gg-a7k2.local:18080", lan: false))
+        XCTAssertFalse(allowed("gg-a7k2.local:18080", active: nil))
+        XCTAssertFalse(allowed("gg-a7k2.local.invalid:18080"))
+        XCTAssertTrue(allowed("192.168.1.6:18080"))
+        XCTAssertEqual(LANName.normalize(" Test-1 "), "test-1")
+        for value in ["", "-abc", "abc-", "abc.local", "a_b", "K", "网关", String(repeating: "a", count: 64)] {
+            XCTAssertNil(LANName.normalize(value))
+        }
+        let old = try JSONDecoder().decode(ProxyConfig.self, from: Data("{}".utf8))
+        XCTAssertFalse(old.mdnsEnabled)
+        XCTAssertEqual(old.lanHostLabel, LANName.initial)
+    }
+
     func testFragmentedBodyWithExtensionsAndTrailers() async throws {
         let headers = "POST /v1/chat/completions?key=sample HTTP/1.1\r\nHost: localhost:18080\r\n"
             + "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
@@ -43,55 +63,63 @@ final class HTTPWireParserTests: XCTestCase {
         try await assertRejected("Expect: anything-else", body: "", status: 417)
     }
 
+    func testWildcardCORSRequiresConfiguredAPIKey() async throws {
+        for origin in ["capacitor://localhost", "ionic://localhost", "custom://app.example:8888",
+                       "https://example.test", "null", "file:///tmp/index.html"] {
+            let headers = "Origin: \(origin)\r\nSec-Fetch-Site: cross-site\r\n"
+            for method in ["OPTIONS", "POST"] {
+                let request = try await head(path: "/v1/chat/completions", headers: headers, method: method)
+                let enabled = try LocalBrowserAccess.allowsCORS(for: request, port: 18080, hasAPIKey: true)
+                LocalBrowserAccess.$corsEnabled.withValue(enabled) {
+                    let response = LocalBrowserAccess.corsHeaders
+                    XCTAssertTrue(response.contains("Access-Control-Allow-Origin: *\r\n"))
+                    XCTAssertTrue(response.contains("Access-Control-Allow-Headers: *, Authorization\r\n"))
+                    XCTAssertFalse(response.contains("Access-Control-Allow-Credentials"))
+                }
+                XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: request, port: 18080, hasAPIKey: false)) {
+                    XCTAssertEqual(($0 as? HTTPRequestError)?.status, 403)
+                }
+            }
+        }
+        XCTAssertTrue(LocalBrowserAccess.corsHeaders.isEmpty)
+    }
+
     func testBrowserAccessRulesProtectLocalAPIRequests() async throws {
-        let foreign = "https://example.test"
-        let api = try await head(path: "/v1/chat/completions", headers: "Origin: \(foreign)\r\nSec-Fetch-Site: cross-site\r\n")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: api, port: 18080, hasAPIKey: false))
-        XCTAssertEqual(try LocalBrowserAccess.origin(for: api, port: 18080, hasAPIKey: true), foreign)
-
         let same = try await head(path: "/v1/models", headers: "Origin: http://localhost:18080\r\n")
-        XCTAssertNil(try LocalBrowserAccess.origin(for: same, port: 18080, hasAPIKey: false))
-
-        let nullOrigin = try await head(path: "/v1/chat/completions", headers: "Origin: null\r\nSec-Fetch-Site: cross-site\r\n")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: nullOrigin, port: 18080, hasAPIKey: false))
-        XCTAssertEqual(try LocalBrowserAccess.origin(for: nullOrigin, port: 18080, hasAPIKey: true), "null")
-
-        let fileOrigin = try await head(path: "/v1/chat/completions", headers: "Origin: file:///tmp/index.html\r\n")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: fileOrigin, port: 18080, hasAPIKey: true))
+        XCTAssertFalse(try LocalBrowserAccess.allowsCORS(for: same, port: 18080, hasAPIKey: false))
 
         let pnaHead = try await head(
             path: "/v1/models",
             headers: "Origin: https://example.github.io\r\nAccess-Control-Request-Private-Network: true\r\n"
         )
-        let pnaOrigin = try LocalBrowserAccess.origin(for: pnaHead, port: 18080, hasAPIKey: true)
-        XCTAssertEqual(pnaOrigin, "https://example.github.io")
-        XCTAssertTrue(LocalBrowserAccess.allowsPrivateNetwork(for: pnaHead.headers, origin: pnaOrigin))
-        XCTAssertFalse(LocalBrowserAccess.allowsPrivateNetwork(for: pnaHead.headers, origin: nil))
-        XCTAssertFalse(LocalBrowserAccess.allowsPrivateNetwork(for: api.headers, origin: foreign))
+        let enabled = try LocalBrowserAccess.allowsCORS(for: pnaHead, port: 18080, hasAPIKey: true)
+        LocalBrowserAccess.$corsEnabled.withValue(enabled) {
+            XCTAssertTrue(LocalBrowserAccess.allowsPrivateNetwork(for: pnaHead.headers))
+            XCTAssertFalse(LocalBrowserAccess.allowsPrivateNetwork(for: same.headers))
+        }
+        XCTAssertFalse(LocalBrowserAccess.allowsPrivateNetwork(for: pnaHead.headers))
 
         let noOrigin = try await head(path: "/v1/models", headers: "Sec-Fetch-Site: cross-site\r\n")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: noOrigin, port: 18080, hasAPIKey: false))
+        XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: noOrigin, port: 18080, hasAPIKey: false))
+        XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: noOrigin, port: 18080, hasAPIKey: true))
         let nonLocalHost = try await head(path: "/", host: "elsewhere.test:18080")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: nonLocalHost, port: 18080, hasAPIKey: true))
+        XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: nonLocalHost, port: 18080, hasAPIKey: true))
 
         let lanHost = try await head(path: "/v1/models", host: "192.168.1.23:18080")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: lanHost, port: 18080, hasAPIKey: true, allowLANAccess: false))
-        XCTAssertNil(try LocalBrowserAccess.origin(for: lanHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
+        XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: lanHost, port: 18080, hasAPIKey: true, allowLANAccess: false))
+        XCTAssertFalse(try LocalBrowserAccess.allowsCORS(for: lanHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
 
         let lanCrossOrigin = try await head(
             path: "/v1/chat/completions",
             host: "172.20.10.1:18080",
             headers: "Origin: http://192.168.1.10:3000\r\n"
         )
-        XCTAssertEqual(
-            try LocalBrowserAccess.origin(for: lanCrossOrigin, port: 18080, hasAPIKey: true, allowLANAccess: true),
-            "http://192.168.1.10:3000"
-        )
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: nonLocalHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
+        XCTAssertTrue(try LocalBrowserAccess.allowsCORS(for: lanCrossOrigin, port: 18080, hasAPIKey: true, allowLANAccess: true))
+        XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: nonLocalHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
         let publicIPHost = try await head(path: "/v1/models", host: "8.8.8.8:18080")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: publicIPHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
+        XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: publicIPHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
         let octalHost = try await head(path: "/v1/models", host: "010.0.0.1:18080")
-        XCTAssertThrowsError(try LocalBrowserAccess.origin(for: octalHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
+        XCTAssertThrowsError(try LocalBrowserAccess.allowsCORS(for: octalHost, port: 18080, hasAPIKey: true, allowLANAccess: true))
     }
 
     func testLeadingDoubleSlashTargetParsesAsOriginPathAndStillRejectsMalformedTargets() async throws {
@@ -199,8 +227,8 @@ final class HTTPWireParserTests: XCTestCase {
         }
     }
 
-    private func head(path: String, host: String = "localhost:18080", headers: String = "") async throws -> HTTPRequestHead {
-        var parser = reader(["POST \(path) HTTP/1.1\r\nHost: \(host)\r\n\(headers)\r\n"])
+    private func head(path: String, host: String = "localhost:18080", headers: String = "", method: String = "POST") async throws -> HTTPRequestHead {
+        var parser = reader(["\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\n\(headers)\r\n"])
         let result = try await parser.readHead()
         return try XCTUnwrap(result)
     }

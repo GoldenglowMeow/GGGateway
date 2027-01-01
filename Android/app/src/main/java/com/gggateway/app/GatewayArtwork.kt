@@ -73,7 +73,7 @@ private fun serviceButtonColors(dark: Boolean, running: Boolean, starting: Boole
     }
 }
 
-private object GatewayPaths {
+internal object GatewayPaths {
     val bandContour: Path by lazy {
         val c = 60f
         val r0 = 39.75f
@@ -162,9 +162,10 @@ private object GatewayPaths {
         )
     }
 
-    fun fourPointStar(cx: Float, cy: Float, radius: Float, innerRatio: Float): Path {
+    fun fourPointStar(cx: Float, cy: Float, radius: Float, innerRatio: Float, path: Path = Path()): Path {
         val a = radius * innerRatio
-        return Path().apply {
+        return path.apply {
+            reset()
             moveTo(cx, cy - radius)
             cubicTo(cx, cy - a, cx + a, cy, cx + radius, cy)
             cubicTo(cx + a, cy, cx, cy + a, cx, cy + radius)

@@ -5,12 +5,12 @@ import UIKit
 private final class TunnelRuntimeSnapshot: @unchecked Sendable {
     private let lock = NSLock()
     private var port: UInt16?
-    private var apiKey: String = ""
+    private var apiKeys: [LocalAccessKey] = []
 
-    func update(port: UInt16?, apiKey: String) {
+    func update(port: UInt16?, apiKeys: [LocalAccessKey]) {
         lock.withLock {
             self.port = port
-            self.apiKey = apiKey
+            self.apiKeys = apiKeys
         }
     }
 
@@ -18,23 +18,44 @@ private final class TunnelRuntimeSnapshot: @unchecked Sendable {
         lock.withLock { port }
     }
 
-    func currentAPIKey() -> String {
-        lock.withLock { apiKey }
+    func currentAPIKeys() -> [LocalAccessKey] {
+        lock.withLock { apiKeys }
     }
 }
 
 @MainActor
 final class AppContainer: ObservableObject {
-    @Published var config: ProxyConfig {
-        didSet {
-            store.saveConfig(config)
-            pool.updateConfig(config)
-            upstream.updateConfig(config)
-            server.updateConfig(config, restartIfRunning: true)
-            updateLogStoragePolicies(config)
-            keepAlive.sync(mode: config.keepAliveMode, enabled: config.keepAliveEnabled && (server.isRunning || server.isStarting))
-            syncTunnelRuntime()
+    @Published private var activeConfig: ProxyConfig
+    @Published var configSaveFailed = false
+
+    // SwiftUI bindings and explicit Apply buttons use the same commit point.
+    // No observer should see a proposed setting before the store accepts it.
+    var config: ProxyConfig {
+        get { activeConfig }
+        set { updateConfig { $0 = newValue } }
+    }
+
+    @discardableResult
+    func updateConfig(_ change: (inout ProxyConfig) -> Void) -> Bool {
+        var next = activeConfig
+        change(&next)
+        guard next != activeConfig else { return true }
+        guard ProxyConfigStore.shared.save(next) else {
+            configSaveFailed = true
+            return false
         }
+        applySavedConfig(next)
+        return true
+    }
+
+    private func applySavedConfig(_ next: ProxyConfig) {
+        activeConfig = next
+        pool.updateConfig(next)
+        upstream.updateConfig(next)
+        server.updateConfig(next, restartIfRunning: true)
+        updateLogStoragePolicies(next)
+        keepAlive.sync(mode: next.keepAliveMode, enabled: next.keepAliveEnabled && (server.isRunning || server.isStarting))
+        syncTunnelRuntime()
     }
 
     @Published private(set) var cloudflareTunnelToken: String = ""
@@ -79,19 +100,25 @@ final class AppContainer: ObservableObject {
     private var locationAuthorizationTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
-    init() {
-        var initialConfig = SessionStore.shared.loadOrCreateConfig()
+    init(initialConfig: ProxyConfig) {
+        var initialConfig = initialConfig
         let savedTunnelToken = SessionStore.shared.loadCloudflareTunnelToken()
         let cleanedTunnelToken = CloudflareTunnelToken.extractRawToken(from: savedTunnelToken) ?? ""
         let hasValidTunnelToken = !cleanedTunnelToken.isEmpty && (try? CloudflareTunnelToken.parse(cleanedTunnelToken)) != nil
         let hasValidAPIKey = !LocalAPIKey.normalized(initialConfig.localAPIKey).isEmpty
+        var saveFailed = false
         if initialConfig.cloudflareTunnelEnabled && (!hasValidTunnelToken || !hasValidAPIKey) {
-            initialConfig.cloudflareTunnelEnabled = false
-            SessionStore.shared.saveConfig(initialConfig)
+            var disabled = initialConfig
+            disabled.cloudflareTunnelEnabled = false
+            if ProxyConfigStore.shared.save(disabled) {
+                initialConfig = disabled
+            } else {
+                saveFailed = true
+            }
         }
         let backgroundKeepAlive = BackgroundKeepAlive()
 
-        self.config = initialConfig
+        self.activeConfig = initialConfig
         self.cloudflareTunnelToken = cleanedTunnelToken
         let signerPool = WebViewSignerPool(config: initialConfig)
         let upstreamClient = MakerSuiteClient(pool: signerPool, config: initialConfig)
@@ -106,10 +133,10 @@ final class AppContainer: ObservableObject {
         )
         let httpServer = LocalHTTPServer(config: initialConfig, pool: signerPool, upstream: upstreamClient, invocations: invocations)
         let snapshot = self.tunnelSnapshot
-        snapshot.update(port: nil, apiKey: LocalAPIKey.normalized(initialConfig.localAPIKey))
+        snapshot.update(port: nil, apiKeys: initialConfig.accessKeys)
         let tunnelClient = CloudflareTunnelClient(
             localPortProvider: { snapshot.currentPort() },
-            apiKeyProvider: { snapshot.currentAPIKey() },
+            apiKeysProvider: { snapshot.currentAPIKeys() },
             tunnelOriginToken: httpServer.tunnelOriginToken
         )
 
@@ -119,8 +146,10 @@ final class AppContainer: ObservableObject {
         self.server = httpServer
         self.tunnel = tunnelClient
         self.keepAlive = backgroundKeepAlive
+        self.configSaveFailed = saveFailed
 
         updateLogStoragePolicies(initialConfig)
+        Task(priority: .utility) { await WAAInterpreterCache.shared.pruneDisk() }
         if let legacyFailureFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("GGGateway/last_auth_failure_diag.json") {
             try? FileManager.default.removeItem(at: legacyFailureFile)
@@ -182,7 +211,7 @@ final class AppContainer: ObservableObject {
     func acceptLocationDisclosure(_ action: LocationKeepAliveAction) {
         guard locationAuthorizationAction == nil else { return }
 
-        config.hasAcceptedLocationKeepAliveDisclosure = true
+        guard updateConfig({ $0.hasAcceptedLocationKeepAliveDisclosure = true }) else { return }
         requestLocationAuthorization(for: action, afterDisclosure: true)
     }
 
@@ -252,8 +281,7 @@ final class AppContainer: ObservableObject {
 
     func toggleService() {
         if server.isRunning || server.isStarting {
-            activeTunnelToken = nil
-            Task { await tunnel.stop() }
+            // The server state subscription also stops the tunnel.
             server.stop()
             return
         }
@@ -263,11 +291,13 @@ final class AppContainer: ObservableObject {
     enum TunnelTokenStorageError: LocalizedError {
         case saveFailed
         case clearFailed
+        case settingsFailed
 
         var errorDescription: String? {
             switch self {
             case .saveFailed: return "无法保存 Tunnel Token，请检查系统钥匙串或设备存储空间。"
             case .clearFailed: return "无法清除 Tunnel Token，请重试。"
+            case .settingsFailed: return "无法保存隧道设置，未清除 Tunnel Token。请重试。"
             }
         }
     }
@@ -279,12 +309,22 @@ final class AppContainer: ObservableObject {
     func saveCloudflareTunnelToken(_ rawInput: String) throws {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
+            var disabled = config
+            disabled.cloudflareTunnelEnabled = false
+            let wasEnabled = config.cloudflareTunnelEnabled
+            // Never remove credentials while a rejected setting still says to use them.
+            if wasEnabled && !ProxyConfigStore.shared.save(disabled) {
+                throw TunnelTokenStorageError.settingsFailed
+            }
             guard store.saveCloudflareTunnelToken("") else {
+                if wasEnabled && !ProxyConfigStore.shared.save(config) {
+                    applySavedConfig(disabled)
+                }
                 throw TunnelTokenStorageError.clearFailed
             }
             cloudflareTunnelToken = ""
-            if config.cloudflareTunnelEnabled {
-                config.cloudflareTunnelEnabled = false
+            if wasEnabled {
+                applySavedConfig(disabled)
             } else {
                 syncTunnelRuntime()
             }
@@ -306,7 +346,7 @@ final class AppContainer: ObservableObject {
             ProxyConfig.cloudflareTunnelConnectionsRange.upperBound,
             max(ProxyConfig.cloudflareTunnelConnectionsRange.lowerBound, config.cloudflareTunnelConnections)
         )
-        tunnelSnapshot.update(port: server.boundPort, apiKey: apiKey)
+        tunnelSnapshot.update(port: server.boundPort, apiKeys: config.accessKeys)
         activeTunnelToken = cloudflareTunnelToken
         activeTunnelConnections = desiredConnections
         do {
@@ -320,7 +360,7 @@ final class AppContainer: ObservableObject {
         let isRunning = serverRunning ?? server.isRunning
         let port = boundPort ?? server.boundPort
         let apiKey = LocalAPIKey.normalized(config.localAPIKey)
-        tunnelSnapshot.update(port: isRunning ? port : nil, apiKey: apiKey)
+        tunnelSnapshot.update(port: isRunning ? port : nil, apiKeys: config.accessKeys)
 
         let desiredToken: String? = (isRunning && config.cloudflareTunnelEnabled && !apiKey.isEmpty && hasValidCloudflareTunnelToken)
             ? cloudflareTunnelToken
@@ -341,14 +381,15 @@ final class AppContainer: ObservableObject {
                 logger.warn("Tunnel", "启动 Cloudflare 隧道失败：\(error.localizedDescription)")
             }
         } else {
-            Task { await tunnel.stop() }
+            tunnel.requestStop()
         }
     }
 
     func handleDidBecomeActive() {
+        server.refreshLANAddress()
         pool.recoverAccountStorageIfNeeded()
         pool.pruneExpiredCooldowns()
-        logger.archive.pruneExpired()
+        logger.pruneExpired()
         rawCaptures.pruneExpired()
         invocations.refresh()
         keepAlive.handleDidBecomeActive()
@@ -366,7 +407,7 @@ final class AppContainer: ObservableObject {
             maxStorageMB: config.invocationMaxStorageMB,
             retentionDays: config.invocationRetentionDays
         )
-        logger.archive.updatePolicy(
+        logger.updatePolicy(
             isEnabled: config.retainRuntimeLogs,
             maxStorageMB: config.runtimeLogMaxStorageMB,
             retentionDays: config.runtimeLogRetentionDays

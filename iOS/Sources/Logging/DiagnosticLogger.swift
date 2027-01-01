@@ -12,6 +12,8 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
 
     private let lock = NSLock()
     private var buffer: [LogEntry] = []
+    private var retentionSeconds: TimeInterval?
+    private var expirationTimer: DispatchSourceTimer?
     private var nextID: Int64 = 1
     private let maxEntries = 600
     private let osLogger = Logger(subsystem: "com.gggateway.app", category: "Runtime")
@@ -43,6 +45,7 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
         if buffer.count > maxEntries {
             buffer.removeFirst(buffer.count - maxEntries)
         }
+        if expirationTimer == nil { scheduleExpirationLocked() }
         archive.append(entry)
         publishEntriesLocked()
         lock.unlock()
@@ -65,6 +68,46 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
     func warn(_ category: String, _ message: String) { log(.warn, category: category, message) }
     func error(_ category: String, _ message: String) { log(.error, category: category, message) }
 
+    func updatePolicy(isEnabled: Bool, maxStorageMB: Int, retentionDays: Int) {
+        lock.withLock {
+            let lifetime = TimeInterval(max(1, retentionDays)) * 86_400
+            if retentionSeconds != lifetime {
+                retentionSeconds = lifetime
+                pruneLiveLocked()
+            }
+            archive.updatePolicy(isEnabled: isEnabled, maxStorageMB: maxStorageMB, retentionDays: retentionDays)
+        }
+    }
+
+    func pruneExpired() {
+        lock.withLock { pruneLiveLocked() }
+        archive.pruneExpired()
+    }
+
+    private func pruneLiveLocked() {
+        guard let retentionSeconds else { return }
+        let cutoff = Date().addingTimeInterval(-retentionSeconds)
+        let count = buffer.count
+        buffer.removeAll { $0.timestamp < cutoff }
+        if count != buffer.count { publishEntriesLocked() }
+        scheduleExpirationLocked()
+    }
+
+    private func scheduleExpirationLocked() {
+        expirationTimer?.cancel()
+        expirationTimer = nil
+        guard let retentionSeconds, let oldest = buffer.map(\.timestamp).min() else { return }
+        let deadline = oldest.addingTimeInterval(retentionSeconds)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(wallDeadline: .now() + max(0, deadline.timeIntervalSinceNow) + 0.05)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.withLock { self.pruneLiveLocked() }
+        }
+        timer.activate()
+        expirationTimer = timer
+    }
+
     func clear(launchID: UUID? = nil) {
         let id = launchID ?? archive.currentLaunch.id
         if id != archive.currentLaunch.id {
@@ -74,6 +117,7 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
 
         lock.lock()
         buffer.removeAll(keepingCapacity: true)
+        scheduleExpirationLocked()
         archive.clear(launchID: id)
         publishEntriesLocked()
         lock.unlock()
@@ -83,6 +127,7 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
         await withCheckedContinuation { continuation in
             lock.withLock {
                 buffer.removeAll(keepingCapacity: true)
+                scheduleExpirationLocked()
                 archive.clearAll { continuation.resume(returning: $0) }
                 publishEntriesLocked()
             }

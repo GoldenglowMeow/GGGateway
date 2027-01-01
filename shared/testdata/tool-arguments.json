@@ -1,0 +1,165 @@
+[
+  {
+    "input": null,
+    "expected": {}
+  },
+  {
+    "input": "",
+    "expected": {}
+  },
+  {
+    "input": "   ",
+    "expected": {}
+  },
+  {
+    "input": {},
+    "expected": {}
+  },
+  {
+    "input": {
+      "x": 5
+    },
+    "expected": {
+      "x": 5
+    }
+  },
+  {
+    "input": "{\"nested\":{\"a\":[2,null,false]}}",
+    "expected": {
+      "nested": {
+        "a": [
+          2,
+          null,
+          false
+        ]
+      }
+    }
+  },
+  {
+    "input": "{\"item\":\"a,}\\\\b\\\"c\",\"x\":[1,2,  ",
+    "expected": {
+      "item": "a,}\\b\"c",
+      "x": [
+        1,
+        2
+      ]
+    },
+    "outcome": "repaired"
+  },
+  {
+    "input": "{\"x\":[1,2, ],\"data\":{\"name\":\"问\",},}",
+    "expected": {
+      "x": [
+        1,
+        2
+      ],
+      "data": {
+        "name": "问"
+      }
+    },
+    "outcome": "repaired"
+  },
+  {
+    "input": "{\"k\":7,}",
+    "expected": {"k": 7},
+    "outcome": "repaired"
+  },
+  {
+    "input": "{\"k\":[1,2, \r\n\t]}",
+    "expected": {"k": [1, 2]},
+    "outcome": "repaired"
+  },
+  {
+    "input": "{\"text\":\"a,}\\\"\\\\,]\", \"list\":[\",]\",\",}\"]}",
+    "expected": {"text":"a,}\"\\,]", "list":[",]",",}"]},
+    "outcome": "unchanged"
+  },
+  {
+    "input": "\"{\\\"key\\\": \\\"value\\\"}\"",
+    "expected": {
+      "key": "value"
+    },
+    "outcome": "repaired"
+  },
+  {
+    "input": "{\"values\":[{\"city\":\"北京\"",
+    "expected": {
+      "values": [
+        {
+          "city": "北京"
+        }
+      ]
+    },
+    "outcome": "repaired"
+  },
+  {
+    "input": "{\"x\":[,]}",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "{\"x\":5,,}",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "{\"a\":1,\"b\":",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "{\"a\":1,\"b\":\"foo",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "{\"a\":1, \"b\":[2}}",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "{\"x\":4}oops",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "{\"x\":false},",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "null",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "[{\"a\":1}]",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "9",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "false",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": "hello",
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": [],
+    "expected": {},
+    "outcome": "discarded"
+  },
+  {
+    "input": 42,
+    "expected": {},
+    "outcome": "discarded"
+  }
+]

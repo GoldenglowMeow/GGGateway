@@ -1,5 +1,58 @@
 import Foundation
 
+struct CaptureDay: Identifiable, Sendable {
+    let id: Int
+    let day: Date
+    var items: [RawCaptureSummary]
+}
+
+struct CaptureQuery: Equatable, Sendable {
+    let category: RawCaptureCategory?
+    let search: String
+    var calendar: Calendar = .current
+
+    // A nonisolated async function runs off the main actor. The store is sorted
+    // newest first, so calendar calculations are only needed at day boundaries.
+    func groups(_ entries: [RawCaptureSummary]) async throws -> [CaptureDay] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var groups: [CaptureDay] = []
+        var interval: DateInterval?
+        for (index, item) in entries.enumerated() {
+            if index.isMultiple(of: 128) { try Task.checkCancellation() }
+            if let category, category != item.category { continue }
+            if !term.isEmpty && !item.model.lowercased().contains(term)
+                && !item.protocolKind.lowercased().contains(term) && !item.clientPath.lowercased().contains(term) { continue }
+            let date = item.createdAt
+            if let interval, date >= interval.start, date < interval.end {
+                groups[groups.count - 1].items.append(item)
+            } else {
+                interval = calendar.dateInterval(of: .day, for: date)
+                groups.append(CaptureDay(id: groups.count, day: interval?.start ?? calendar.startOfDay(for: date), items: [item]))
+            }
+        }
+        try Task.checkCancellation()
+        return groups
+    }
+}
+
+extension RawCaptureEntry {
+    func requestField(upstream: Bool, selectedRound: Int) -> (key: String, heading: String, body: String)? {
+        if upstream {
+            let rounds = upstreamRounds ?? []
+            let round = rounds.first(where: { $0.number == selectedRound }) ?? rounds.first
+            let body = round?.wireBody ?? upstreamWireBody
+            let key = round.map { CaptureFile.round($0.number) } ?? CaptureFile.upstream
+            return body.isEmpty ? nil : (key, "", body)
+        }
+        var heading = "\(method) \(clientPath)"
+        if !clientRequestHeaders.isEmpty {
+            heading += "\n\n--- 请求头 ---\n\(clientRequestHeaders)"
+        }
+        if !clientRequestBody.isEmpty { heading += "\n\n--- 请求体 ---\n" }
+        return (CaptureFile.client, heading, clientRequestBody)
+    }
+}
+
 struct CapturedResponse {
     enum Mode: Hashable { case merged, fragments, raw }
 

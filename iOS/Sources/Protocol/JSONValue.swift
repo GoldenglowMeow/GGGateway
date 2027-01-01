@@ -1,9 +1,11 @@
 import Foundation
+import CoreFoundation
 
-enum JSONValue: Codable, Equatable, Sendable {
+enum JSONValue: Codable, Hashable, Sendable {
     case null
     case bool(Bool)
     case int(Int64)
+    case uint(UInt64)
     case double(Double)
     case string(String)
     case array([JSONValue])
@@ -18,7 +20,13 @@ enum JSONValue: Codable, Equatable, Sendable {
         } else if let i = try? container.decode(Int64.self) {
             self = .int(i)
         } else if let d = try? container.decode(Double.self) {
-            self = .double(d)
+            // A database ID may occupy all 64 unsigned bits. Decode from the
+            // original token, never from the rounded floating-point value.
+            if d >= Double(Int64.max), let u = try? container.decode(UInt64.self) {
+                self = .uint(u)
+            } else {
+                self = .double(d)
+            }
         } else if let s = try? container.decode(String.self) {
             self = .string(s)
         } else if let arr = try? container.decode([JSONValue].self) {
@@ -39,6 +47,8 @@ enum JSONValue: Codable, Equatable, Sendable {
             try container.encode(b)
         case .int(let i):
             try container.encode(i)
+        case .uint(let u):
+            try container.encode(u)
         case .double(let d):
             try container.encode(d)
         case .string(let s):
@@ -48,6 +58,61 @@ enum JSONValue: Codable, Equatable, Sendable {
         case .object(let obj):
             try container.encode(obj)
         }
+    }
+
+    /// Avoid repeated failed Codable probes for object-heavy generation messages.
+    /// Keep very large prompts on the single-tree path, and use the original
+    /// decoder for ambiguous numbers, surrogate repair and all other protocols.
+    static func parseGeneration(_ data: Data) throws -> JSONValue {
+        guard (1024...1_048_576).contains(data.count) else { return try parse(data) }
+        let fields = fieldCount(in: data)
+        var decodedFields = 0
+        if fields >= 8, let root = try? JSONSerialization.jsonObject(with: data),
+           let value = try? fromFoundation(root, depth: 0, fields: &decodedFields),
+           fields == decodedFields {
+            return value
+        }
+        return try parse(data)
+    }
+
+    // JSONDecoder and JSONSerialization can select different occurrences of
+    // duplicate keys. If any key was collapsed, defer to the original decoder.
+    private static func fieldCount(in data: Data) -> Int {
+        data.withUnsafeBytes { bytes in
+            var count = 0, quoted = false, escaped = false
+            for byte in bytes.bindMemory(to: UInt8.self) {
+                if escaped { escaped = false }
+                else if byte == 0x22 { quoted.toggle() }
+                else if quoted && byte == 0x5C { escaped = true }
+                else if !quoted && byte == 0x3A { count += 1 }
+            }
+            return count
+        }
+    }
+
+    private enum ConversionError: Error { case requiresDecoder }
+
+    private static func fromFoundation(_ value: Any, depth: Int, fields: inout Int) throws -> JSONValue {
+        guard depth <= 128 else { throw ConversionError.requiresDecoder }
+        if let array = value as? [Any] {
+            return .array(try array.map { try fromFoundation($0, depth: depth + 1, fields: &fields) })
+        }
+        if let object = value as? [String: Any] {
+            fields += object.count
+            return .object(try object.mapValues { try fromFoundation($0, depth: depth + 1, fields: &fields) })
+        }
+        if let text = value as? String { return .string(text) }
+        if value is NSNull { return .null }
+        if let n = value as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
+            let d = n.doubleValue
+            guard d.isFinite, abs(d) < 9_007_199_254_740_992, !(n is NSDecimalNumber) else {
+                throw ConversionError.requiresDecoder
+            }
+            if let integer = Int64(exactly: d) { return .int(integer) }
+            return .double(d)
+        }
+        throw ConversionError.requiresDecoder
     }
 
     static func parse(_ data: Data) throws -> JSONValue {
@@ -215,6 +280,8 @@ enum JSONValue: Codable, Equatable, Sendable {
         switch self {
         case .int(let i):
             return Int(exactly: i)
+        case .uint(let u):
+            return Int(exactly: u)
         case .double(let d):
             if d.rounded() == d, let i = Int(exactly: d) { return i }
             return nil
@@ -223,9 +290,19 @@ enum JSONValue: Codable, Equatable, Sendable {
         }
     }
 
+    var protoDoubleValue: Double? {
+        if let n = doubleValue { return n.isFinite ? n : nil }
+        guard let text = stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let n = Double(text), n.isFinite,
+              text.range(of: #"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return n
+    }
+
     var protoIntValue: Int? {
         switch self {
-        case .int, .double:
+        case .int, .uint, .double:
             return intValue
         case .string(let raw):
             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -246,6 +323,7 @@ enum JSONValue: Codable, Equatable, Sendable {
     var int64Value: Int64? {
         switch self {
         case .int(let i): return i
+        case .uint(let u): return Int64(exactly: u)
         case .double(let d):
             if d.rounded() == d, d >= Double(Int64.min), d < Double(Int64.max) { return Int64(d) }
             return nil
@@ -257,6 +335,7 @@ enum JSONValue: Codable, Equatable, Sendable {
         switch self {
         case .double(let d): return d
         case .int(let i): return Double(i)
+        case .uint(let u): return Double(u)
         default: return nil
         }
     }
@@ -301,6 +380,7 @@ enum JSONValue: Codable, Equatable, Sendable {
         case .null: return "null"
         case .bool(let b): return b ? "true" : "false"
         case .int(let i): return String(i)
+        case .uint(let u): return String(u)
         case .double(let d): return String(d)
         case .string(let s): return s
         case .array, .object: return encodedString()

@@ -9,6 +9,7 @@ import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.Reader
 import java.util.Locale
+import okio.utf8Size
 
 internal class InvocationTrace(
     private val store: InvocationStore,
@@ -76,7 +77,7 @@ internal class InvocationTrace(
             val idx = list.indexOfLast { it.accountId == accountId && it.upstreamModel == upstreamModel && it.countedCall }
             val stubIdx = list.indexOfLast {
                 it.accountId == accountId && (it.upstreamModel == upstreamModel || it.upstreamModel.isEmpty()) &&
-                    !it.countedCall && !it.hitRequestLimit && !it.hitTokenLimit
+                    !it.countedCall && !it.hitRequestLimit && !it.hitTokenLimit && !it.recovered
             }
             when {
                 idx >= 0 -> {
@@ -127,7 +128,8 @@ internal class InvocationTrace(
             val resolvedLabel = accountLabel.ifEmpty { if (current.accountId == accountId) current.accountLabel else "" }
             val resolvedTier = if (tier != AccountTier.UNKNOWN) tier else if (current.accountId == accountId) current.tier else AccountTier.UNKNOWN
             val idx = list.indexOfLast {
-                it.accountId == accountId && (it.upstreamModel == upstreamModel || it.upstreamModel.isEmpty()) && !it.countedCall
+                it.accountId == accountId && (it.upstreamModel == upstreamModel || it.upstreamModel.isEmpty()) &&
+                    !it.countedCall && !it.hitRequestLimit && !it.hitTokenLimit && !it.recovered
             }
             if (idx >= 0) {
                 val prev = list[idx]
@@ -136,8 +138,8 @@ internal class InvocationTrace(
                     startedAt = now,
                     accountLabel = resolvedLabel.ifEmpty { prev.accountLabel },
                     tier = if (resolvedTier != AccountTier.UNKNOWN) resolvedTier else prev.tier,
-                    hitRequestLimit = prev.hitRequestLimit || hitRequests,
-                    hitTokenLimit = prev.hitTokenLimit || hitTokens,
+                    hitRequestLimit = hitRequests,
+                    hitTokenLimit = hitTokens,
                 )
             } else {
                 list += QuotaAttempt(
@@ -156,6 +158,18 @@ internal class InvocationTrace(
         }
     }
 
+    // Keep an earlier charge on its original day if the same account
+    // recovered from a subsequent daily denial on a successful retry.
+    fun recordQuotaRecovery(accountId: String, upstreamModel: String) {
+        val attempts = record.quotaAttempts ?: return
+        val last = attempts.lastOrNull() ?: return
+        if (last.accountId != accountId || last.upstreamModel != upstreamModel ||
+            (!last.hitRequestLimit && !last.hitTokenLimit) ||
+            attempts.none { it.accountId == accountId && it.upstreamModel == upstreamModel && it.countedCall }) return
+        val recovered = last.copy(startedAt = wallClockMs(), hitRequestLimit = false, hitTokenLimit = false, recovered = true)
+        update { it.copy(quotaAttempts = attempts + recovered) }
+    }
+
     fun select(account: Account, strategy: RoutingStrategy) {
         val now = wallClockMs()
         val switched = record.accountId != null && record.accountId != account.id
@@ -164,7 +178,7 @@ internal class InvocationTrace(
             val nextAttempts = if (attempts != null) {
                 val modelName = current.upstreamModel.ifBlank { current.model }
                 val hasPendingStub = attempts.lastOrNull()?.let {
-                    it.accountId == account.id && !it.countedCall && !it.hitRequestLimit && !it.hitTokenLimit
+                    it.accountId == account.id && !it.countedCall && !it.hitRequestLimit && !it.hitTokenLimit && !it.recovered
                 } == true
                 if (hasPendingStub) attempts else attempts + QuotaAttempt(
                     accountId = account.id,
@@ -206,6 +220,23 @@ internal class InvocationTrace(
 
     fun cooledDown(accountLabel: String, model: String, recoveryTime: String) =
         event("模型冷却", "$accountLabel · $model · $recoveryTime 恢复")
+
+    fun refreshSession(label: String) {
+        update { it.copy(refreshCount = it.refreshCount + 1) }
+        event("刷新会话", "$label · 认证失败")
+    }
+
+    // Meter an early usage-only frame on this account without attaching it to
+    // the next attempt's client response, first content event or speed sample.
+    fun chargeEarlyUsage(usage: Usage) {
+        val tokens = maxOf(usage.total, Usage.count(Usage.count(usage.input, usage.tools), Usage.count(usage.output, usage.thoughts)))
+        update { current ->
+            val rows = current.quotaAttempts ?: return@update current
+            val index = rows.indexOfLast { it.accountId == current.accountId && it.countedCall }
+            if (index < 0 || tokens <= rows[index].tokens) current
+            else current.copy(quotaAttempts = rows.toMutableList().apply { set(index, rows[index].copy(tokens = tokens)) })
+        }
+    }
 
     fun retry(reason: String) {
         update { it.copy(retryCount = it.retryCount + 1) }
@@ -252,7 +283,7 @@ internal class InvocationTrace(
         val previousGroundingCount = seenGroundingUrls.size
         if (chunk.grounding != null && seenGroundingUrls.size < 256) {
             for (raw in chunk.grounding.at(1).items) {
-                val uri = raw[0][0].text?.trim()?.takeIf(String::isNotEmpty) ?: continue
+                val uri = raw.groundingLink()?.get(0).text?.trim()?.takeIf(String::isNotEmpty) ?: continue
                 seenGroundingUrls.add(uri.takeUtf16Safe(2_048))
                 if (seenGroundingUrls.size >= 256) break
             }
@@ -296,7 +327,7 @@ internal class InvocationTrace(
                 val idx = attempts.indexOfLast { it.countedCall && it.accountId == accId }
                 if (idx >= 0) {
                     val copyList = attempts.toMutableList()
-                    copyList[idx] = copyList[idx].copy(tokens = updated.effectiveQuotaTokens)
+                    copyList[idx] = copyList[idx].copy(tokens = maxOf(copyList[idx].tokens, updated.effectiveQuotaTokens))
                     updated.copy(quotaAttempts = copyList)
                 } else updated
             } else updated
@@ -316,12 +347,14 @@ internal class InvocationTrace(
 
     fun observeClientResponse(body: JsonElement) {
         val finish = when (protocol) {
-            ApiProtocol.GEMINI -> body["candidates"][0]["finishReason"].text ?: body["promptFeedback"]["blockReason"].text
+            ApiProtocol.GEMINI -> body["candidates"][0]["finishReason"].text ?: body["promptFeedback"].promptBlockReason
+            ApiProtocol.RESPONSES -> body["response"]["status"].text ?: body["status"].text
+            ApiProtocol.INTERACTIONS -> body["interaction"]["status"].text ?: body["status"].text
             else -> body["choices"][0]["finish_reason"].text
         }
-        val error = body["error"]
-        val kind = error["status"].text ?: error["type"].text
-        finish?.takeIf(String::isNotBlank)?.let { clientFinishReason = DiagnosticRedaction.sanitize(it).takeUtf16Safe(128) }
+        val error = body["error"] ?: body["response"]["error"]
+        val kind = error["status"].text ?: error["type"].text ?: error["code"].text
+        finish?.takeIf { it.isNotBlank() && it != "in_progress" }?.let { clientFinishReason = DiagnosticRedaction.sanitize(it).takeUtf16Safe(128) }
         kind?.takeIf(String::isNotBlank)?.let { errorStatus = DiagnosticRedaction.sanitize(it).takeUtf16Safe(128) }
     }
 
@@ -331,17 +364,20 @@ internal class InvocationTrace(
         event(title)
     }
 
-    suspend fun finish(status: InvocationStatus, httpStatus: Int, error: String?, captureId: String?, grounding: Int) {
+    suspend fun finish(
+        status: InvocationStatus, httpStatus: Int, error: String?, captureId: String?, grounding: Int,
+        completedMs: Long = durationMs,
+    ) {
         val label = when (status) {
             InvocationStatus.SUCCESS -> "请求完成"
             InvocationStatus.CANCELLED -> "请求取消"
             else -> "请求失败"
         }
         val sanitized = error?.let(DiagnosticRedaction::sanitize)?.takeUtf16Safe(4096)
-        val completed = record.copy(status = status, httpStatus = httpStatus, error = sanitized, durationMs = durationMs,
+        val completed = record.copy(status = status, httpStatus = httpStatus, error = sanitized, durationMs = completedMs,
             clientFinishReason = clientFinishReason, errorStatus = errorStatus,
             captureId = captureId, groundingSources = grounding,
-            events = appendEvent(record.events, InvocationEvent(durationMs, label, sanitized?.takeUtf16Safe(512) ?: "HTTP $httpStatus")))
+            events = appendEvent(record.events, InvocationEvent(completedMs, label, sanitized?.takeUtf16Safe(512) ?: "HTTP $httpStatus")))
         store.finish(completed)
     }
 }
@@ -354,9 +390,10 @@ private val truncationBytes = TRUNCATION.toByteArray().size
 private val fragmentLimitNotice = TRUNCATION.trim()
 private val fragmentLimitNoticeBytes = fragmentLimitNotice.toByteArray().size
 
-internal fun writeCaptureJson(
+internal fun writeJsonParts(
     json: JsonElement, write: (String) -> Unit, requestBody: Reader? = null,
-    wireBodies: List<JsonArray> = emptyList(), canWrite: () -> Boolean = { true },
+    wireBodies: List<JsonArray> = emptyList(), largeStrings: Boolean = false, depthLimit: Int = 128,
+    canWrite: () -> Boolean = { true },
 ) {
     fun escapedSlice(text: String) {
         val escaped = JsonPrimitive(text).toString()
@@ -365,6 +402,12 @@ internal fun writeCaptureJson(
 
     fun quoted(text: String) {
         write("\"")
+        // A direct UTF-8 sink can consume an unescaped Base64 field without slicing.
+        if (largeStrings && text.none { it < ' ' || it == '"' || it == '\\' }) {
+            write(text)
+            write("\"")
+            return
+        }
         var offset = 0
         // Escape a small slice at a time. A single JSON string can contain a full image.
         while (offset < text.length && canWrite()) {
@@ -400,13 +443,13 @@ internal fun writeCaptureJson(
     // string. Large inline images stay shared with the request until this write.
     fun quotedWire(wire: JsonArray) {
         write("\"")
-        writeCaptureJson(wire, ::escapedSlice, canWrite = canWrite)
+        writeJsonParts(wire, ::escapedSlice, canWrite = canWrite)
         write("\"")
     }
 
     fun emit(node: JsonElement, depth: Int) {
         if (!canWrite()) return
-        if (depth >= 128) throw CaptureDepthExceeded()
+        if (depth >= depthLimit) throw CaptureDepthExceeded()
         when (node) {
             is JsonObject -> {
                 write("{")
@@ -441,14 +484,21 @@ internal fun writeCaptureJson(
 
 private class CaptureDepthExceeded : IllegalArgumentException()
 
-internal class CaptureBuffer(private val limit: Int = CAPTURE_FIELD_LIMIT) {
+internal class CaptureBuffer(
+    private val limit: Int = CAPTURE_FIELD_LIMIT,
+    private val onProgress: ((Int) -> Unit)? = null,
+) {
     private val out = ByteArrayOutputStream()
-    private var truncated = false
+    var truncated = false
+        private set
     val size: Int get() = out.size()
 
     fun append(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
         val keep = minOf(length, limit - size)
-        if (keep > 0) out.write(bytes, offset, keep)
+        if (keep > 0) {
+            out.write(bytes, offset, keep)
+            onProgress?.invoke(size)
+        }
         if (keep < length) truncated = true
     }
 
@@ -462,7 +512,7 @@ internal class CaptureBuffer(private val limit: Int = CAPTURE_FIELD_LIMIT) {
 
     fun appendJson(json: JsonElement) {
         try {
-            writeCaptureJson(json, ::append) { !truncated }
+            writeJsonParts(json, ::append) { !truncated }
         } catch (_: CaptureDepthExceeded) {
             truncated = true
         }
@@ -501,20 +551,23 @@ internal class CaptureBuffer(private val limit: Int = CAPTURE_FIELD_LIMIT) {
 internal fun capturedJson(json: JsonElement?): String =
     if (json == null) "" else CaptureBuffer().apply { appendJson(json) }.text()
 
-internal class RequestCapture(val headers: String) {
-    private data class SavedRound(val value: CaptureRound, val wire: JsonArray, val bytes: Int)
+internal class RequestCapture(val headers: String, protocol: ApiProtocol = ApiProtocol.DEBUG, val receiver: ReplayReceiver? = null) {
+    val replay = ReplayContent(protocol)
+    private data class SavedRound(val value: CaptureRound, val wire: JsonArray, val wireBytes: Long, val bytes: Int = 0)
+    private val responsePreviewLimit = 4 * 1024 * 1024
     private val rounds = ArrayDeque<SavedRound>()
     private var retainedResponseBytes = 0
     val clientRaw = CaptureBuffer()
-    private val clientFragments = Fragments()
-    private val upstreamFragments = Fragments()
+    private val clientFragments = Fragments(receiver)
+    private val upstreamFragments = Fragments(receiver)
+    init { receiver?.retain(headers.utf8Size()) }
     val clientChunks: List<String> get() = clientFragments.items
     val upstreamChunks: List<String> get() = upstreamFragments.items
     val lastRound: CaptureRound? get() = rounds.lastOrNull()?.value
     val wireBodies: List<JsonArray> get() = rounds.map { it.wire }
     val allRounds: List<CaptureRound> get() = if (rounds.size > 1) rounds.map { it.value } else emptyList()
 
-    fun round(number: Int, wire: JsonArray, raw: CaptureBuffer) {
+    fun beginRound(number: Int, wire: JsonArray): CaptureBuffer {
         val redacted = wire.toMutableList()
         if (redacted.size > WireEncoder.PROOF) redacted[WireEncoder.PROOF] = requireNotNull(value("<redacted_signature>"))
         if (redacted.size > WireEncoder.CHECKPOINT) redacted[WireEncoder.CHECKPOINT] = requireNotNull(value("<redacted_continuation_token>"))
@@ -526,17 +579,41 @@ internal class RequestCapture(val headers: String) {
         }
         // Preserve the original request and the first continuations, plus the latest round.
         if (rounds.size == 16) retainedResponseBytes -= rounds.removeLast().bytes
+        val body = JsonArray(redacted)
+        var wireBytes = 0L
+        if (receiver != null) {
+            // Count the exact redacted wire without materializing another request.
+            // JSON string escaping and other metadata can only add to this minimum.
+            writeJsonParts(body, { wireBytes += it.utf8Size() }, largeStrings = true,
+                depthLimit = MAX_JSON_NESTING_DEPTH + 32)
+            var previews = retainedResponseBytes
+            for (old in rounds) {
+                if (previews + CAPTURE_FIELD_LIMIT <= responsePreviewLimit) break
+                previews -= old.bytes
+            }
+            // The marker can replace the last partial UTF-8 code point.
+            val partial = rounds.count { it.bytes == CAPTURE_FIELD_LIMIT } * 3
+            receiver.prepareTransport(rounds.sumOf { it.wireBytes } + wireBytes + (previews - partial).coerceAtLeast(0))
+        }
+        rounds.addLast(SavedRound(CaptureRound(number), body, wireBytes))
+        // The latest raw response is also written in the multi-round array.
+        val copies = if (rounds.size > 1) 2 else 1
+        return CaptureBuffer(onProgress = receiver?.let { target -> { bytes -> target.upstreamProgress(bytes, copies) } })
+    }
+
+    fun finishRound(raw: CaptureBuffer) {
+        val current = rounds.removeLast()
         // Discard older response previews before dropping a request. Each wire
         // reuses the same immutable parts, so a large image cannot evict other rounds.
         for (i in rounds.indices) {
-            if (retainedResponseBytes + raw.size <= 4 * 1024 * 1024) break
+            if (retainedResponseBytes + raw.size <= responsePreviewLimit) break
             val old = rounds[i]
             if (old.bytes > 0) {
                 retainedResponseBytes -= old.bytes
                 rounds[i] = old.copy(value = old.value.copy(rawResponse = TRUNCATION), bytes = 0)
             }
         }
-        rounds.addLast(SavedRound(CaptureRound(number, rawResponse = raw.text()), JsonArray(redacted), raw.size))
+        rounds.addLast(current.copy(value = current.value.copy(rawResponse = raw.text()), bytes = raw.size))
         retainedResponseBytes += raw.size
     }
 
@@ -545,9 +622,16 @@ internal class RequestCapture(val headers: String) {
         clientFragments.append { append(json) }
     }
 
+    fun typedChunk(event: OutputEvent) {
+        clientRaw.append("event: ${event.event}\ndata: ")
+        clientRaw.appendJson(event.body)
+        clientRaw.append("\n\n")
+        clientFragments.append { appendJson(event.body) }
+    }
+
     fun upstreamChunk(decoded: JsonElement) { upstreamFragments.append { appendJson(decoded) } }
 
-    private class Fragments {
+    private class Fragments(private val receiver: ReplayReceiver?) {
         private var bytes = 0
         private var limitReached = false
         val items = mutableListOf<String>()
@@ -557,12 +641,15 @@ internal class RequestCapture(val headers: String) {
             val remaining = CAPTURE_FIELD_LIMIT - bytes - fragmentLimitNoticeBytes
             if (items.size == CAPTURE_CHUNK_COUNT - 1 || remaining < truncationBytes) {
                 items.add(fragmentLimitNotice)
+                receiver?.retain(fragmentLimitNoticeBytes.toLong())
                 limitReached = true
                 return
             }
             val fragment = CaptureBuffer(minOf(CAPTURE_CHUNK_LIMIT, remaining))
             fragment.write()
-            items.add(fragment.text())
+            val text = fragment.text()
+            items.add(text)
+            receiver?.retain(text.utf8Size())
             bytes += fragment.size
         }
     }

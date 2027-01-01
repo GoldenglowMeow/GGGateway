@@ -68,20 +68,32 @@ struct AppReleaseSource {
         URL(string: "https://github.com/\(repository)/releases/tag/ios-v\(version.text)")
     }
 
-    static func newestVersion(in data: Data, minimum: AppReleaseVersion) throws -> AppReleaseVersion {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let releases = try decoder.decode([Release].self, from: data)
-        var newest = minimum
+    private static let pageSize = 30
+
+    private static func newestVersion(in releases: [Release]) -> AppReleaseVersion? {
+        var newest: AppReleaseVersion?
         for release in releases where !release.draft && !release.prerelease && release.tagName.hasPrefix("ios-v") {
             guard let version = AppReleaseVersion(String(release.tagName.dropFirst("ios-v".count))),
-                  version > newest,
+                  newest.map({ version > $0 }) ?? true,
                   release.assets.contains(where: {
                       $0.name == "GGGateway-iOS-v\(version.text).ipa" && $0.state == "uploaded" && $0.size > 0
                   }) else { continue }
             newest = version
         }
         return newest
+    }
+
+    func latestVersion(load: (Int) async throws -> Data) async throws -> AppReleaseVersion {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for page in 1...10 {
+            try Task.checkCancellation()
+            let data = try await load(page)
+            let releases = try decoder.decode([Release].self, from: data)
+            if let available = Self.newestVersion(in: releases) { return max(available, installedVersion) }
+            if releases.count < Self.pageSize { return installedVersion }
+        }
+        throw URLError(.cannotParseResponse)
     }
 
     func latestVersion() async throws -> AppReleaseVersion {
@@ -97,17 +109,26 @@ struct AppReleaseSource {
         endpoint.scheme = "https"
         endpoint.host = "api.github.com"
         endpoint.path = "/repos/\(repository)/releases"
-        endpoint.queryItems = [URLQueryItem(name: "per_page", value: "30")]
-        guard let url = endpoint.url else { throw URLError(.badURL) }
-        var request = URLRequest(url: url)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue("GGGateway/\(installedVersion.text)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
+        let deadline = ProcessInfo.processInfo.systemUptime + config.timeoutIntervalForResource
+        return try await latestVersion { page in
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw URLError(.timedOut) }
+            endpoint.queryItems = [
+                URLQueryItem(name: "per_page", value: String(Self.pageSize)),
+                URLQueryItem(name: "page", value: String(page))
+            ]
+            guard let url = endpoint.url else { throw URLError(.badURL) }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = min(remaining, config.timeoutIntervalForRequest)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+            request.setValue("GGGateway/\(installedVersion.text)", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw URLError(.badServerResponse)
+            }
+            return data
         }
-        return try Self.newestVersion(in: data, minimum: installedVersion)
     }
 }
 
@@ -150,6 +171,7 @@ final class AppUpdateChecker: ObservableObject {
     private var sessionIgnoredVersion: AppReleaseVersion?
     private var isResetting = false
     private var generation: UInt64 = 0
+    private var failedAt: TimeInterval?
 
     var isEnabled: Bool { source != nil }
 
@@ -217,6 +239,7 @@ final class AppUpdateChecker: ObservableObject {
     func resetPreferences() {
         guard let source else { return }
         generation &+= 1
+        failedAt = nil
         isResetting = true
         defer { isResetting = false }
         defaults.removeObject(forKey: Self.autoCheckKey)
@@ -236,7 +259,8 @@ final class AppUpdateChecker: ObservableObject {
         let timeKey = checkTimeKey(source.repository)
         let timestamp = now()
         let last = defaults.double(forKey: timeKey)
-        if !manual && last > 0 && timestamp >= last && timestamp - last < Self.checkIntervalSeconds {
+        let backingOff = failedAt.map { timestamp >= $0 && timestamp - $0 < 15 * 60 } ?? false
+        if !manual && (backingOff || (last > 0 && timestamp >= last && timestamp - last < Self.checkIntervalSeconds)) {
             presentCachedIfEligible(source: source)
             return
         }
@@ -244,11 +268,12 @@ final class AppUpdateChecker: ObservableObject {
         let requestGeneration = generation
         let previous = status
         status = .checking
-        defaults.set(timestamp, forKey: timeKey)
         do {
             let version = try await fetchLatest(source)
             guard requestGeneration == generation else { return }
             defaults.set(version.text, forKey: versionKey(source.repository))
+            defaults.set(timestamp, forKey: timeKey)
+            failedAt = nil
             status = makeStatus(for: version, source: source)
             presentIfEligible(version: version, source: source, manual: manual)
         } catch {
@@ -257,6 +282,7 @@ final class AppUpdateChecker: ObservableObject {
                 status = previous
                 return
             }
+            failedAt = timestamp
             if case let .available(version, url, isSkipped, _) = previous {
                 status = .available(
                     version: version,

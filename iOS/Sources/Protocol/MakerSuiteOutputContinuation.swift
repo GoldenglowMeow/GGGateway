@@ -1,5 +1,18 @@
 import Foundation
 
+extension GeminiDecodedChunk {
+    // A standalone signature or normal terminal marker remains provisional until
+    // the whole response has been validated. Explicit blocking is final.
+    var commitsOutput: Bool {
+        promptFeedback?.isBlocked == true || MakerSuiteWireDecoder.isSafetyFinishReason(finishReason)
+            || parts.contains { part in
+                part.text?.isEmpty == false || part.inlineData != nil || part.fileData != nil
+                    || part.functionCall != nil || part.functionResponse != nil || part.serverTool != nil
+                    || part.executableCode != nil || part.codeExecutionResult != nil
+            }
+    }
+}
+
 struct MakerSuiteOutputContinuation {
     private static let roundSize: Int64 = 32_768
     private static let maxRounds = 64
@@ -27,7 +40,7 @@ struct MakerSuiteOutputContinuation {
 
     func encodeRound(in originalWire: [JSONValue]) -> [JSONValue] {
         var wire = originalWire
-        let requiredCount = MakerSuiteWireEncoder.RequestSlot.requestFlag + 1
+        let requiredCount = MakerSuiteWireEncoder.RequestSlot.config + 1
         if wire.count < requiredCount {
             wire += Array(repeating: .null, count: requiredCount - wire.count)
         }
@@ -39,7 +52,8 @@ struct MakerSuiteOutputContinuation {
         config[enableIndex] = .int(1)
         config[MakerSuiteWireEncoder.ConfigSlot.maxTokens] = .int(roundLimit)
         wire[MakerSuiteWireEncoder.RequestSlot.config] = .array(config)
-        wire[MakerSuiteWireEncoder.RequestSlot.requestFlag] = .null
+        let flag = MakerSuiteWireEncoder.RequestSlot.requestFlag
+        if wire.indices.contains(flag) { wire[flag] = .null }
         if let token {
             let tokenIndex = MakerSuiteWireEncoder.RequestSlot.checkpoint
             if wire.count <= tokenIndex {
@@ -66,10 +80,12 @@ struct MakerSuiteOutputContinuation {
         private let continuation: MakerSuiteOutputContinuation?
         private var latestToken: String?
         private var requestedContinuation = false
+        private var blocked = false
         private var pendingLengthFinish: GeminiDecodedChunk?
         private var lengthCheckpoint: String?
         private var roundUsage: GeminiUsageMetadata?
         private var responseID: String?
+        private var deliveredIDWithContent = false
 
         init(_ continuation: MakerSuiteOutputContinuation?, responseID: String? = nil) {
             self.continuation = continuation
@@ -81,30 +97,36 @@ struct MakerSuiteOutputContinuation {
         var usage: GeminiUsageMetadata? {
             guard let roundUsage else { return continuation?.previousUsage }
             guard var previous = continuation?.previousUsage else { return roundUsage }
-            // The Playground keeps the first round's input and cached counts.
-            previous.candidatesTokenCount += roundUsage.candidatesTokenCount
-            previous.thoughtsTokenCount += roundUsage.thoughtsTokenCount
-            previous.toolUsePromptTokenCount += roundUsage.toolUsePromptTokenCount
-            previous.totalTokenCount += roundUsage.candidatesTokenCount + roundUsage.thoughtsTokenCount + roundUsage.toolUsePromptTokenCount
+            previous.addContinuation(roundUsage)
             return previous
         }
 
         mutating func process(_ chunk: GeminiDecodedChunk) throws -> GeminiDecodedChunk? {
             var outgoing = chunk
-            guard let continuation else {
-                guard chunk.finishReason != "CONTINUATION" else { throw ContinuationError.unsupported }
-                return chunk
+            if let id = chunk.responseID {
+                if responseID == nil { responseID = id }
+                outgoing.responseID = responseID
             }
-            if let token = chunk.continuationToken {
-                latestToken = token
-                if pendingLengthFinish != nil { lengthCheckpoint = token }
+            // Only CONTINUATION may carry the checkpoint on a separate frame.
+            if let token = chunk.continuationToken { latestToken = token }
+            if chunk.promptFeedback?.isBlocked == true || MakerSuiteWireDecoder.isSafetyFinishReason(chunk.finishReason) {
+                blocked = true
+                requestedContinuation = false
+                pendingLengthFinish = nil
+                lengthCheckpoint = nil
+            } else if blocked {
+                // A later generic STOP may carry fresh usage but cannot undo a policy decision.
+                outgoing.finishReason = nil
+                outgoing.finishMessage = nil
+                outgoing.promptFeedback = nil
             }
-            switch chunk.finishReason {
+            switch blocked ? nil : chunk.finishReason {
             case "CONTINUATION":
+                guard continuation != nil else { throw ContinuationError.unsupported }
                 requestedContinuation = true
                 pendingLengthFinish = nil
-            case "MAX_TOKENS" where continuation.roundLimit < continuation.totalLimit:
-                if pendingLengthFinish == nil {
+            case "MAX_TOKENS":
+                if let continuation, continuation.roundLimit < continuation.totalLimit, pendingLengthFinish == nil {
                     pendingLengthFinish = GeminiDecodedChunk(
                         finishReason: chunk.finishReason, finishMessage: chunk.finishMessage, hasCandidate: true
                     )
@@ -121,20 +143,17 @@ struct MakerSuiteOutputContinuation {
                 outgoing.finishMessage = nil
             }
             outgoing.continuationToken = nil
-            outgoing.hasCandidate = !outgoing.parts.isEmpty || outgoing.finishReason != nil || outgoing.groundingMetadata != nil
+            outgoing.hasCandidate = !outgoing.parts.isEmpty || outgoing.finishReason != nil || outgoing.groundingMetadata != nil || !outgoing.ratings.isEmpty || !outgoing.citations.isEmpty
 
-            if let id = chunk.responseID {
-                if responseID == nil { responseID = id }
+            // An ID-only prelude is provisional and may be discarded before the first real chunk.
+            if let responseID, !deliveredIDWithContent, outgoing.commitsOutput || outgoing.finishReason != nil {
                 outgoing.responseID = responseID
+                deliveredIDWithContent = outgoing.commitsOutput
             }
+
             if let reported = chunk.usageMetadata {
                 var current = roundUsage ?? GeminiUsageMetadata()
-                current.promptTokenCount = max(current.promptTokenCount, reported.promptTokenCount)
-                current.cachedContentTokenCount = max(current.cachedContentTokenCount, reported.cachedContentTokenCount)
-                current.candidatesTokenCount = max(current.candidatesTokenCount, reported.candidatesTokenCount)
-                current.thoughtsTokenCount = max(current.thoughtsTokenCount, reported.thoughtsTokenCount)
-                current.toolUsePromptTokenCount = max(current.toolUsePromptTokenCount, reported.toolUsePromptTokenCount)
-                current.totalTokenCount = max(current.totalTokenCount, reported.totalTokenCount)
+                current.mergeCumulative(reported)
                 roundUsage = current
                 outgoing.usageMetadata = usage
             }

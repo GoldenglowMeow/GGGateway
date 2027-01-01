@@ -15,8 +15,12 @@ struct UpstreamDiagnostics: Sendable {
     }
 
     let prefix: String
+    let accountID: UUID
+    let revision: UUID?
 
-    init(accountID: UUID, requestID: String? = nil) {
+    init(accountID: UUID, requestID: String? = nil, revision: UUID? = nil) {
+        self.accountID = accountID
+        self.revision = revision
         let request = requestID.flatMap { UUID(uuidString: $0) == nil ? nil : " [\($0)]" }
         prefix = "[\(accountID.uuidString.prefix(6))]" + (request ?? "")
     }

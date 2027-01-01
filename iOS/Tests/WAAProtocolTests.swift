@@ -3,6 +3,113 @@ import XCTest
 @testable import GGGateway
 
 final class WAAProtocolTests: XCTestCase {
+    func testLegacyContextIsRevalidatedAndUnconfirmedVisitIsNotRestored() throws {
+        let old = Data(#"{"apiKey":"key","templateHeaders":{"x-aistudio-visit-id":"b","x-goog-ext-519733851-bin":"ext-a"}}"#.utf8)
+        var session = try JSONDecoder().decode(StoredSession.self, from: old)
+        XCTAssertTrue(session.needsWAAMetadata())
+        session.applyWAAContext(visitID: "c", context: nil, pageMissing: false)
+        XCTAssertNil(session.templateHeaders["x-goog-ext-519733851-bin"])
+        session.applyWAAContext(visitID: "d", context: "ext-d", pageMissing: false)
+        XCTAssertFalse(session.needsWAAMetadata())
+        session.clearWAAContext()
+        let restored = try JSONDecoder().decode(StoredSession.self, from: JSONEncoder().encode(session))
+        XCTAssertTrue(restored.needsWAAMetadata())
+        XCTAssertNil(restored.templateHeaders["x-aistudio-visit-id"])
+        XCTAssertNil(restored.templateHeaders["x-goog-ext-519733851-bin"])
+    }
+
+    func testWAAShellArchiveUsesTheChildURLForDynamicFrameLookup() throws {
+        let url = try XCTUnwrap(PlaygroundHookScript.temporaryChatURL(authUserIndex: "3"))
+        let data = try WAAShellArchive.data(for: url)
+        let root = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        let main = try XCTUnwrap(root["WebMainResource"] as? [String: Any])
+        XCTAssertEqual(main["WebResourceURL"] as? String, url.absoluteString)
+        XCTAssertEqual(main["WebResourceData"] as? Data, Data(WAAShellBridge.shellHTML.utf8))
+        let children = try XCTUnwrap(root["WebSubframeArchives"] as? [[String: Any]])
+        XCTAssertEqual(children.count, 1)
+        let frame = try XCTUnwrap(children.first?["WebMainResource"] as? [String: Any])
+        XCTAssertEqual(frame["WebResourceURL"] as? String, WAAShellArchive.frameURL)
+        XCTAssertEqual(frame["WebResourceFrameName"] as? String, WAAShellArchive.frameURL)
+        let content = String(decoding: try XCTUnwrap(frame["WebResourceData"] as? Data), as: UTF8.self)
+        XCTAssertTrue(content.contains("gg-local-frame"))
+        XCTAssertTrue(content.contains("default-src 'none'"))
+        XCTAssertFalse(content.contains("<script"))
+    }
+
+    func testInterpreterCacheEvictsLeastRecentlyUsed() async {
+        let cache = WAAInterpreterCache(directory: nil)
+        let scripts = (1...5).map { "script-\($0)" }
+        let hashes = scripts.map { WAAProtocol.sha256Base64URL(Data($0.utf8)) }
+        for i in 0..<4 { await cache.store(scripts[i], hash: hashes[i]) }
+        _ = await cache.load(hash: hashes[0])
+        await cache.store(scripts[4], hash: hashes[4])
+        let first = await cache.load(hash: hashes[0])
+        let second = await cache.load(hash: hashes[1])
+        XCTAssertEqual(first, scripts[0])
+        XCTAssertNil(second)
+    }
+
+    func testInterpreterDiskPrunesLegacyVersionsAndKeepsLastSixteenWrites() async throws {
+        let manager = FileManager.default
+        let dir = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: dir) }
+        let scripts = (0..<20).map { "script-\($0)" }
+        let hashes = scripts.map { WAAProtocol.sha256Base64URL(Data($0.utf8)) }
+        func file(_ i: Int) -> URL { dir.appendingPathComponent("\(hashes[i]).js") }
+        for i in 0..<18 {
+            try Data(scripts[i].utf8).write(to: file(i))
+            let date = Date(timeIntervalSince1970: 1_700_000_000 + Double(i * 2))
+            try manager.setAttributes([.modificationDate: date], ofItemAtPath: file(i).path)
+        }
+        let unrelated = dir.appendingPathComponent("unrelated.js")
+        try Data("keep".utf8).write(to: unrelated)
+        let cache = WAAInterpreterCache(directory: dir)
+        await cache.pruneDisk()
+        XCTAssertEqual(scripts.indices.filter { manager.fileExists(atPath: file($0).path) }, Array(2...17))
+
+        let fromDisk = await cache.load(hash: hashes[2])
+        XCTAssertEqual(fromDisk, scripts[2])
+        await cache.store(scripts[3], hash: hashes[3])
+        await cache.store("invalid", hash: hashes[18])
+        XCTAssertTrue(manager.fileExists(atPath: file(2).path))
+        await cache.store(scripts[18], hash: hashes[18])
+        await cache.store(scripts[19], hash: hashes[19])
+        let fromMemory = await cache.load(hash: hashes[2])
+        XCTAssertEqual(fromMemory, scripts[2])
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data("keep".utf8))
+        let reopened = WAAInterpreterCache(directory: dir)
+        for i in scripts.indices {
+            let stored = await reopened.load(hash: hashes[i])
+            XCTAssertEqual(stored, i == 3 || i >= 5 ? scripts[i] : nil, "version \(i)")
+        }
+        try Data("corrupt".utf8).write(to: file(19))
+        let corrupt = await WAAInterpreterCache(directory: dir).load(hash: hashes[19])
+        XCTAssertNil(corrupt)
+    }
+
+    func testConcurrentInterpreterWritesStayBounded() async throws {
+        let manager = FileManager.default
+        let dir = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: dir) }
+        let cache = WAAInterpreterCache(directory: dir)
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<32 {
+                group.addTask {
+                    let source = "script-\(i)"
+                    await cache.store(source, hash: WAAProtocol.sha256Base64URL(Data(source.utf8)))
+                }
+            }
+        }
+        let files = try manager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 16)
+        let reopened = WAAInterpreterCache(directory: dir)
+        for file in files {
+            let source = await reopened.load(hash: file.deletingPathExtension().lastPathComponent)
+            XCTAssertEqual(source, try String(contentsOf: file, encoding: .utf8))
+        }
+    }
+
     func testParsePackedChallengeDecodesByteShiftAndFields() throws {
         let fields: [JSONValue] = [
             .string("msg1"),

@@ -67,7 +67,8 @@ final class ProtocolRegressionTests: XCTestCase {
     }
 
     func testNullThinkingFieldsDoNotShadowValidAlternatives() throws {
-        let spec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-neon"))
+        var spec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-neon"))
+        spec.wireCapabilities = [35, 52] // Exercise alias precedence on a budget-capable catalog entry.
         let first = try JSONValue.parse("""
             {"messages":[{"role":"user","content":"Hello"}],"thinking":null,
              "extra_body":{"thinking":{"type":"enabled","budget_tokens":null,"budgetTokens":257}}}
@@ -255,6 +256,27 @@ final class ProtocolRegressionTests: XCTestCase {
         XCTAssertEqual(URLComponents(url: brokenIndex, resolvingAgainstBaseURL: false)?.queryItems?.first?.value, "true")
     }
 
+    func testIncrementalDigestPreservesUnicodeAndEmptyParts() {
+        let text = String(repeating: "图🙂", count: 20_000)
+        let image = String(repeating: "/9j/", count: 80_000)
+        let parts: JSONValue = .array([
+            .array([]), .array([.null, .string(text)]), .array([]),
+            .array([.null, .null, .array([.string("image/jpeg"), .string(image)])]), .array([])
+        ])
+        let wire: [JSONValue] = [.null, .array([.array([parts])])]
+        XCTAssertEqual(MakerSuiteWireEncoder.contentDigest(for: wire),
+                       MakerSuiteWireEncoder.sha256Hex(" \(text)  \(image) "))
+    }
+
+    func testGenerationDecodingMatchesJSONValueTypes() throws {
+        let repeated = String(repeating: "工具🙂: ", count: 300)
+        for field in ["true,false,null,1,0,1.0,1.5,1e2,0.0625", "9223372036854775807,-9223372036854775808", #""\uD800""#, #"{"key":1,"key":2}"#] {
+            let data = Data("{\"text\":\"\(repeated)\",\"values\":[\(field)],\"nested\":[{\"k\":\"v\",\"a\":2,\"b\":3,\"c\":4,\"d\":5}]}".utf8)
+            XCTAssertEqual(try JSONValue.parseGeneration(data), try JSONValue.parse(data))
+        }
+        XCTAssertThrowsError(try JSONValue.parseGeneration(Data(("{\"text\":\"" + repeated).utf8)))
+    }
+
     func testContentDigestMatchesOfficialPartSelection() throws {
         XCTAssertEqual(MakerSuiteWireEncoder.contentDigest(for: []), MakerSuiteWireEncoder.sha256Hex(""))
 
@@ -265,7 +287,7 @@ final class ProtocolRegressionTests: XCTestCase {
                     "parts": .array([
                         .object(["text": .string("hello")]),
                         .object(["inlineData": .object(["mimeType": .string("image/png"), "data": .string("AQID")])]),
-                        .object(["fileData": .object(["mimeType": .string("drive-doc-id"), "fileUri": .string("https://example.invalid/doc")])])
+                        .object(["fileData": .object(["mimeType": .string("video/*"), "fileUri": .string("https://www.youtube.com/watch?v=abcdefghijk")])])
                     ])
                 ]),
                 .object([
@@ -282,7 +304,7 @@ final class ProtocolRegressionTests: XCTestCase {
         let wire = try MakerSuiteWireEncoder.encodeRequest(body, upstreamModel: "gemini-4-neon")
         XCTAssertEqual(
             MakerSuiteWireEncoder.contentDigest(for: wire),
-            MakerSuiteWireEncoder.sha256Hex("hello AQID drive-doc-id    done")
+            MakerSuiteWireEncoder.sha256Hex("hello AQID     done")
         )
     }
 

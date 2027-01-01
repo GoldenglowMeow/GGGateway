@@ -80,7 +80,7 @@ struct InvocationStart: Sendable {
 
 struct InvocationEvent: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
-        case received, resolved, selected, switched, skipped, signed, failed, retry, cooledDown
+        case received, resolved, selected, switched, skipped, signed, failed, retry, refreshed, cooledDown
         case firstContent, continued, tool, grounded, finished, other
     }
 
@@ -113,6 +113,7 @@ struct QuotaAttemptRecord: Codable, Equatable, Sendable {
     var tokens: Int = 0
     var hitRequestLimit: Bool = false
     var hitTokenLimit: Bool = false
+    var recovered: Bool? = nil
 }
 
 struct RequestRecord: Identifiable, Codable, Equatable, Sendable {
@@ -156,6 +157,10 @@ struct RequestRecord: Identifiable, Codable, Equatable, Sendable {
     let disableThinking: Bool
     let delivery: Delivery
     let clientUserAgent: String?
+    var apiKeyID: String?
+    var apiKeyName: String?
+    var replayOf: String?
+    var replayCapture: String?
 
     var accountID: UUID?
     var accountLabel = ""
@@ -175,6 +180,7 @@ struct RequestRecord: Identifiable, Codable, Equatable, Sendable {
     var generationStartTokens: Int?
     var generationEndMs: Int?
     var retryCount = 0
+    var refreshCount = 0
     var switchCount = 0
     var continuationRounds = 1
     var finishReason: String?
@@ -254,9 +260,10 @@ struct RequestRecord: Identifiable, Codable, Equatable, Sendable {
 extension RequestRecord {
     private enum CodingKeys: String, CodingKey {
         case id, startedAt, quotaDay, protocolKind, path, model, upstreamModel, thinkingLevel, disableThinking, delivery, clientUserAgent
+        case apiKeyID, apiKeyName, replayOf, replayCapture
         case accountID, accountLabel, accountTier, status, httpStatus, inputTokens, toolInputTokens, outputTokens, thoughtsTokens, cachedTokens, totalTokens
         case durationMs, ttftMs, signingMs, generationStartMs, generationStartTokens, generationEndMs
-        case retryCount, switchCount, continuationRounds, finishReason, clientFinishReason
+        case retryCount, refreshCount, switchCount, continuationRounds, finishReason, clientFinishReason
         case errorStatus, errorMessage, toolNames, toolCallCount, groundingSources, hasImageInput, promptBlocked, appliedThinkingLevel
         case thinkingBudget, quotaAttempts, events
     }
@@ -276,6 +283,10 @@ extension RequestRecord {
         delivery = (try? c.decode(String.self, forKey: .delivery)).flatMap(Delivery.init(rawValue:)) ?? .sync
         clientUserAgent = try c.decodeIfPresent(String.self, forKey: .clientUserAgent)
         accountID = try c.decodeIfPresent(UUID.self, forKey: .accountID)
+        apiKeyID = try c.decodeIfPresent(String.self, forKey: .apiKeyID)
+        replayOf = try c.decodeIfPresent(String.self, forKey: .replayOf)
+        replayCapture = try c.decodeIfPresent(String.self, forKey: .replayCapture)
+        apiKeyName = try c.decodeIfPresent(String.self, forKey: .apiKeyName)
         accountLabel = try c.decodeIfPresent(String.self, forKey: .accountLabel) ?? ""
         if let tier = try? c.decode(String.self, forKey: .accountTier) {
             accountTier = AccountTier(rawOrLegacy: tier)
@@ -302,6 +313,7 @@ extension RequestRecord {
         generationStartMs = try c.decodeIfPresent(Int.self, forKey: .generationStartMs)
         generationStartTokens = try c.decodeIfPresent(Int.self, forKey: .generationStartTokens)
         generationEndMs = try c.decodeIfPresent(Int.self, forKey: .generationEndMs)
+        refreshCount = try c.decodeIfPresent(Int.self, forKey: .refreshCount) ?? 0
         retryCount = try c.decodeIfPresent(Int.self, forKey: .retryCount) ?? 0
         switchCount = try c.decodeIfPresent(Int.self, forKey: .switchCount) ?? 0
         continuationRounds = try c.decodeIfPresent(Int.self, forKey: .continuationRounds) ?? 1
@@ -377,7 +389,7 @@ final class InvocationTrace: @unchecked Sendable {
                 if attempts[idx].accountTier == nil { attempts[idx].accountTier = accountTier ?? record.accountTier }
             } else if let stubIdx = attempts.lastIndex(where: {
                 $0.accountID == accountID && ($0.upstreamModel == upstreamModel || $0.upstreamModel.isEmpty)
-                    && !$0.countedCall && !$0.hitRequestLimit && !$0.hitTokenLimit
+                    && !$0.countedCall && !$0.hitRequestLimit && !$0.hitTokenLimit && $0.recovered != true
             }) {
                 attempts[stubIdx].upstreamModel = upstreamModel
                 attempts[stubIdx].startedAt = date
@@ -414,7 +426,8 @@ final class InvocationTrace: @unchecked Sendable {
         lock.withLock {
             var attempts = record.quotaAttempts ?? []
             if let idx = attempts.lastIndex(where: {
-                $0.accountID == accountID && ($0.upstreamModel == upstreamModel || $0.upstreamModel.isEmpty) && !$0.countedCall
+                $0.accountID == accountID && ($0.upstreamModel == upstreamModel || $0.upstreamModel.isEmpty)
+                    && !$0.countedCall && !$0.hitRequestLimit && !$0.hitTokenLimit && $0.recovered != true
             }) {
                 attempts[idx].upstreamModel = upstreamModel
                 attempts[idx].startedAt = date
@@ -441,6 +454,22 @@ final class InvocationTrace: @unchecked Sendable {
         }
     }
 
+    // A successful retry after an earlier charge and a daily denial resets
+    // the limit on its own day, without moving or duplicating that charge.
+    func recordQuotaRecovery(accountID: UUID, upstreamModel: String, at date: Date = .now) {
+        lock.withLock {
+            guard let attempts = record.quotaAttempts, let last = attempts.last,
+                  last.accountID == accountID, last.upstreamModel == upstreamModel,
+                  last.hitRequestLimit || last.hitTokenLimit,
+                  attempts.contains(where: { $0.accountID == accountID && $0.upstreamModel == upstreamModel && $0.countedCall })
+            else { return }
+            record.quotaAttempts?.append(QuotaAttemptRecord(
+                accountID: accountID, accountLabel: last.accountLabel, accountTier: last.accountTier,
+                upstreamModel: upstreamModel, startedAt: date, quotaDay: InvocationDay.key(at: date), recovered: true
+            ))
+        }
+    }
+
     func select(_ account: AccountProfile, strategy: RoutingStrategy, at date: Date = .now) {
         let dayKey = InvocationDay.key(at: date)
         let changed = lock.withLock {
@@ -454,7 +483,7 @@ final class InvocationTrace: @unchecked Sendable {
             if var attempts = record.quotaAttempts {
                 let modelName = record.filterModel
                 let hasPendingStub = attempts.last.map {
-                    $0.accountID == account.id && !$0.countedCall && !$0.hitRequestLimit && !$0.hitTokenLimit
+                    $0.accountID == account.id && !$0.countedCall && !$0.hitRequestLimit && !$0.hitTokenLimit && $0.recovered != true
                 } ?? false
                 if !hasPendingStub {
                     attempts.append(QuotaAttemptRecord(
@@ -485,11 +514,20 @@ final class InvocationTrace: @unchecked Sendable {
         if changed { onProgress?(id) }
     }
 
-    func retry(_ detail: String) {
+    func chargeEarlyUsage(_ usage: GeminiUsageMetadata) {
+        lock.withLock {
+            guard record.status == .active, var attempts = record.quotaAttempts,
+                  let idx = attempts.lastIndex(where: { $0.countedCall && $0.accountID == record.accountID }) else { return }
+            attempts[idx].tokens = max(attempts[idx].tokens, usage.effectiveTotal)
+            record.quotaAttempts = attempts
+        }
+    }
+
+    func retry(_ detail: String, refreshing: Bool = false) {
         let changed = lock.withLock {
             guard record.status == .active else { return false }
-            record.retryCount += 1
-            append(.retry, detail)
+            if refreshing { record.refreshCount += 1 } else { record.retryCount += 1 }
+            append(refreshing ? .refreshed : .retry, detail)
             lastProgressPublishedMs = elapsedMs
             return true
         }
@@ -562,10 +600,10 @@ final class InvocationTrace: @unchecked Sendable {
                 record.outputTokens = max(record.outputTokens ?? 0, usage.candidatesTokenCount)
                 record.thoughtsTokens = max(record.thoughtsTokens ?? 0, usage.thoughtsTokenCount)
                 record.cachedTokens = max(record.cachedTokens ?? 0, usage.cachedContentTokenCount)
-                record.totalTokens = max(record.totalTokens ?? 0, usage.totalTokenCount)
+                record.totalTokens = max(record.effectiveQuotaTokens, usage.totalTokenCount)
                 if var attempts = record.quotaAttempts,
                    let idx = attempts.lastIndex(where: { $0.countedCall && $0.accountID == record.accountID }) {
-                    attempts[idx].tokens = record.effectiveQuotaTokens
+                    attempts[idx].tokens = max(attempts[idx].tokens, record.effectiveQuotaTokens)
                     record.quotaAttempts = attempts
                 }
                 let currentGenerated = record.generatedTokens ?? 0
@@ -579,7 +617,10 @@ final class InvocationTrace: @unchecked Sendable {
                     }
                 }
             }
-            if let reason = chunk.finishReason, !reason.isEmpty { record.finishReason = reason }
+            if let reason = chunk.finishReason, !reason.isEmpty, !record.promptBlocked,
+               !MakerSuiteWireDecoder.isSafetyFinishReason(record.finishReason) || MakerSuiteWireDecoder.isSafetyFinishReason(reason) {
+                record.finishReason = reason
+            }
             if let feedback = chunk.promptFeedback, feedback.isBlocked {
                 record.promptBlocked = true
                 record.finishReason = feedback.blockReason
@@ -620,6 +661,14 @@ final class InvocationTrace: @unchecked Sendable {
             return false
         }
         if shouldNotify { onProgress?(id) }
+    }
+
+    func markReplay(source: String, capture: String) {
+        lock.withLock {
+            record.replayOf = source
+            record.replayCapture = capture
+            append(.other, "本地回放 · 原请求 ID " + source)
+        }
     }
 
     func setClientFinishReason(_ reason: String?) {

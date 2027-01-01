@@ -202,6 +202,7 @@ struct SettingsView: View {
             guard server.isRunning else {
                 return SettingsSummary(text: "\(config.port) · 隧道", monospacedDigits: true)
             }
+            if tunnel.status.routingError != nil { return SettingsSummary(text: "隧道配置错误", tone: .danger, showDot: true) }
             switch tunnel.status.phase {
             case .connected:
                 let suffix = tunnel.status.targetConnections > 1
@@ -283,7 +284,7 @@ struct SettingsView: View {
 // MARK: - Level-2: 服务与接入
 
 private struct SettingsAccessView: View {
-    private enum Field: Hashable { case port }
+    private enum Field: Hashable { case port, mdns }
 
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var server: LocalHTTPServer
@@ -291,7 +292,9 @@ private struct SettingsAccessView: View {
     @FocusState private var focusedField: Field?
 
     @State private var portDraft = ""
-    @State private var showsAPIKeyEditor = false
+    @State private var editingName = false
+    @State private var nameDraft = ""
+    @State private var editingKey: LocalAccessKey?
     @State private var toastMessage: TransientMessage?
 
     private var currentAPIKey: String { LocalAPIKey.normalized(container.config.localAPIKey) }
@@ -300,6 +303,7 @@ private struct SettingsAccessView: View {
         Form {
             localServerSection
             apiKeySection
+            modelListSection
             tunnelSection
         }
         .tint(AppTheme.accent)
@@ -317,24 +321,21 @@ private struct SettingsAccessView: View {
         }
         .onSubmit { focusedField = nil }
         .onChange(of: focusedField) { previous, _ in
-            if previous == .port { portDraft = String(container.config.port) }
+            if previous == .port && !container.configSaveFailed { portDraft = String(container.config.port) }
         }
         .onDisappear {
             portDraft = String(container.config.port)
+            editingName = false
             focusedField = nil
         }
         .onChange(of: container.config.port, initial: true) { _, port in
             portDraft = String(port)
         }
-        .navigationDestination(isPresented: $showsAPIKeyEditor) {
-            APIKeyEditorView(
-                key: currentAPIKey,
-                allowEmpty: !container.config.allowLANAccess && !container.config.cloudflareTunnelEnabled
-            ) { key in
-                if container.config.localAPIKey != key {
-                    container.config.localAPIKey = key
-                    showToast("已保存 API Key")
-                }
+        .navigationDestination(item: $editingKey) { item in
+            APIKeyEditorView(item: item, adding: !container.config.accessKeys.contains { $0.id == item.id }) { keys in
+                guard container.updateConfig({ $0.setAccessKeys(keys) }) else { return false }
+                showToast(keys.contains { $0.id == item.id } ? "已保存 API Key" : "已删除 API Key")
+                return true
             }
         }
         .gatewayToast($toastMessage)
@@ -359,11 +360,12 @@ private struct SettingsAccessView: View {
                 get: { container.config.allowLANAccess },
                 set: { enabled in
                     if enabled && currentAPIKey.isEmpty {
-                        var updated = container.config
-                        updated.localAPIKey = LocalAPIKey.generate()
-                        updated.allowLANAccess = true
-                        container.config = updated
-                        showToast("已开启局域网访问并自动生成 API Key")
+                        if container.updateConfig({
+                            $0.setAccessKeys([LocalAccessKey(name: LocalAccessKey.defaultName)])
+                            $0.allowLANAccess = true
+                        }) {
+                            showToast("已开启局域网访问并自动生成 API Key")
+                        }
                     } else if container.config.allowLANAccess != enabled {
                         container.config.allowLANAccess = enabled
                     }
@@ -380,6 +382,10 @@ private struct SettingsAccessView: View {
             }
             .listRowBackground(AppTheme.surface)
 
+            if container.config.allowLANAccess {
+                lanNameSettings
+            }
+
             Toggle("兼容 localhost 访问", isOn: $container.config.bindIPv6Loopback)
                 .listRowBackground(AppTheme.surface)
 
@@ -395,35 +401,146 @@ private struct SettingsAccessView: View {
         }
     }
 
-    private var apiKeySection: some View {
-        Section {
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("API Key")
-                    Text(currentAPIKey.isEmpty ? "未设置" : "••••••••••••••••")
-                        .foregroundStyle(.secondary)
-                        .font(.system(.body, design: .monospaced))
-                        .accessibilityLabel(currentAPIKey.isEmpty ? "未设置" : "已设置")
+    private var lanNameSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $container.config.mdnsEnabled) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("局域网域名（mDNS）")
+                    Text("允许局域网内的设备通过 .local 域名访问服务").font(.caption).foregroundStyle(AppTheme.textSecondary)
                 }
-                Spacer()
-                Button("编辑") {
-                    focusedField = nil
-                    showsAPIKeyEditor = true
-                }
-                .buttonStyle(.bordered)
             }
-            .listRowBackground(AppTheme.surface)
+            if container.config.mdnsEnabled {
+                if editingName {
+                    let normalized = LANName.normalize(nameDraft)
+                    HStack(spacing: 3) {
+                        Text("域名")
+                        TextField("域名前缀", text: $nameDraft)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .keyboardType(.asciiCapable).multilineTextAlignment(.trailing)
+                            .focused($focusedField, equals: .mdns)
+                        Text(".local").foregroundStyle(AppTheme.textSecondary)
+                    }
+                    if normalized == nil {
+                        Text("使用 1–63 个英文字母、数字或连字符，首尾不能是连字符。")
+                            .font(.caption).foregroundStyle(AppTheme.danger)
+                    }
+                    HStack {
+                        Button("恢复默认") { nameDraft = LANName.initial }.buttonStyle(.borderless)
+                        Spacer()
+                        Button("取消") { editingName = false }.buttonStyle(.bordered)
+                        Button("应用") {
+                            guard let normalized else { return }
+                            if container.updateConfig({ $0.mdnsName = normalized == LANName.initial ? nil : normalized }) {
+                                editingName = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(normalized == nil)
+                    }
+                } else {
+                    HStack {
+                        Text("域名").fixedSize()
+                        Spacer(minLength: 4)
+                        Text(verbatim: container.config.lanHostLabel + ".local")
+                            .font(.subheadline.monospaced()).lineLimit(1).truncationMode(.middle)
+                        Button("编辑") {
+                            nameDraft = container.config.lanHostLabel
+                            editingName = true
+                            focusedField = .mdns
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if server.mdnsState != .stopped, let hint = server.mdnsState.message {
+                        Text(hint).font(.caption)
+                            .foregroundStyle(server.mdnsState.needsAttention ? AppTheme.warning : AppTheme.textSecondary)
+                    }
+                }
+            }
+        }
+        .onChange(of: container.config.mdnsEnabled) { _, _ in editingName = false }
+        .listRowBackground(AppTheme.surface)
+    }
 
-            Button(action: copyAPIKey) {
-                Label("复制 API Key", systemImage: "doc.on.doc")
+    private var apiKeySection: some View {
+        let keys = container.config.accessKeys
+        return Section {
+            if keys.isEmpty {
+                Text("未设置，仅限本机免密调用")
+                    .foregroundStyle(AppTheme.textSecondary)
+                    .listRowBackground(AppTheme.surface)
             }
-            .buttonStyle(.borderless)
-            .disabled(currentAPIKey.isEmpty)
+            ForEach(keys) { item in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.name).lineLimit(2)
+                        Text(ClientConnection.masked(item.value))
+                            .foregroundStyle(AppTheme.textSecondary)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        focusedField = nil
+                        UIPasteboard.general.string = item.value
+                        showToast("已复制 API Key")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .frame(minWidth: 40, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("复制" + item.name)
+                    .buttonStyle(.borderless)
+                    Button("编辑") {
+                        focusedField = nil
+                        editingKey = item
+                    }
+                    .buttonStyle(.bordered)
+                    .fixedSize(horizontal: true, vertical: false)
+                    Toggle("启用" + item.name, isOn: Binding(
+                        get: { item.enabled },
+                        set: { enabled in
+                            var updated = container.config.accessKeys
+                            guard let i = updated.firstIndex(where: { $0.id == item.id }) else { return }
+                            updated[i].enabled = enabled
+                            if let problem = LocalAccessKey.problem(updated, required: true) {
+                                showToast(problem)
+                            } else {
+                                container.updateConfig { $0.setAccessKeys(updated) }
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .listRowBackground(AppTheme.surface)
+            }
+            Button("添加 API Key", systemImage: "plus") {
+                focusedField = nil
+                var n = keys.count + 1
+                while keys.contains(where: { $0.name == "API Key \(n)" }) { n += 1 }
+                editingKey = LocalAccessKey(name: keys.isEmpty ? LocalAccessKey.defaultName : "API Key \(n)")
+            }
             .listRowBackground(AppTheme.surface)
         } header: {
             Text("API Key")
+        }
+    }
+
+    private var modelListSection: some View {
+        Section {
+            Toggle("列出思考档位后缀", isOn: $container.config.modelListing.thinking)
+                .listRowBackground(AppTheme.surface)
+            Toggle("列出 Google 搜索后缀", isOn: $container.config.modelListing.search)
+                .listRowBackground(AppTheme.surface)
+            if container.config.modelListing.thinking && container.config.modelListing.search {
+                Toggle("列出组合后缀", isOn: $container.config.modelListing.combined)
+                    .listRowBackground(AppTheme.surface)
+            }
+        } header: {
+            Text("模型列表")
         } footer: {
-            Text("开启局域网访问或隧道时 API Key 不能为空。")
+            Text("仅影响客户端拉取的模型列表。关闭后仍可手动使用后缀。")
         }
     }
 
@@ -443,6 +560,7 @@ private struct SettingsAccessView: View {
         guard server.isRunning else {
             return SettingsSummary(text: "等待服务")
         }
+        if tunnel.status.routingError != nil { return SettingsSummary(text: "隧道配置错误", tone: .danger, showDot: true) }
         switch tunnel.status.phase {
         case .connected:
             let suffix = tunnel.status.targetConnections > 1
@@ -462,23 +580,16 @@ private struct SettingsAccessView: View {
 
     private func applyPort() {
         let input = portDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        focusedField = nil
         guard let port = UInt16(input), port > 1024 else {
+            focusedField = nil
             portDraft = String(container.config.port)
             showToast("请输入大于 1024 的有效端口号")
             return
         }
-        container.config.port = port
+        guard container.updateConfig({ $0.port = port }) else { return }
+        focusedField = nil
         portDraft = String(port)
         showToast("已更新端口为 \(port)")
-    }
-
-    private func copyAPIKey() {
-        focusedField = nil
-        let key = currentAPIKey
-        guard !key.isEmpty else { return }
-        UIPasteboard.general.string = key
-        showToast("已复制 API Key")
     }
 
     private func showToast(_ message: String) {
@@ -520,31 +631,32 @@ private struct SettingsTunnelView: View {
 
     private var statusSection: some View {
         Section {
-            Toggle("启用 Cloudflare Tunnel", isOn: Binding(
-                get: { container.config.cloudflareTunnelEnabled },
-                set: { enabled in
-                    if !enabled {
-                        container.config.cloudflareTunnelEnabled = false
-                    } else if !container.hasValidCloudflareTunnelToken {
-                        showToast("请先配置 Tunnel Token")
-                        showsTunnelTokenEditor = true
-                    } else if currentAPIKey.isEmpty {
-                        var updated = container.config
-                        updated.localAPIKey = LocalAPIKey.generate()
-                        updated.cloudflareTunnelEnabled = true
-                        container.config = updated
-                        showToast("已开启公网隧道并自动生成 API Key")
-                    } else {
-                        container.config.cloudflareTunnelEnabled = true
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("启用 Cloudflare Tunnel", isOn: Binding(
+                    get: { container.config.cloudflareTunnelEnabled },
+                    set: { enabled in
+                        if !enabled {
+                            container.config.cloudflareTunnelEnabled = false
+                        } else if !container.hasValidCloudflareTunnelToken {
+                            showToast("请先配置 Tunnel Token")
+                            showsTunnelTokenEditor = true
+                        } else if currentAPIKey.isEmpty {
+                            if container.updateConfig({
+                                $0.setAccessKeys([LocalAccessKey(name: LocalAccessKey.defaultName)])
+                                $0.cloudflareTunnelEnabled = true
+                            }) {
+                                showToast("已开启公网隧道并自动生成 API Key")
+                            }
+                        } else {
+                            container.config.cloudflareTunnelEnabled = true
+                        }
                     }
+                ))
+                if container.config.cloudflareTunnelEnabled {
+                    tunnelStatusRow
                 }
-            ))
-            .listRowBackground(AppTheme.surface)
-
-            if container.config.cloudflareTunnelEnabled {
-                tunnelStatusRow
-                    .listRowBackground(AppTheme.surface)
             }
+            .listRowBackground(AppTheme.surface)
         } header: {
             Text("隧道状态")
         } footer: {
@@ -556,14 +668,14 @@ private struct SettingsTunnelView: View {
         let connSummary = tunnel.status.targetConnections > 1
             ? "（\(tunnel.status.activeConnections)/\(tunnel.status.targetConnections)）"
             : ""
+        let publicURL = tunnel.status.publicURL(running: server.isRunning && !server.isStarting)
         let statusText: String = {
             guard server.isRunning else { return "本地服务启动后自动连接" }
+            if let error = tunnel.status.routingError { return "路由配置错误，已暂停转发 · \(error)" }
             switch tunnel.status.phase {
             case .connected:
-                if let host = tunnel.status.hostnames.first {
-                    return "已连接\(connSummary) · \(tunnel.status.location) · https://\(host)"
-                }
-                return "已连接\(connSummary) · \(tunnel.status.location) · 请在 Cloudflare 配置公网域名"
+                let address = publicURL ?? tunnel.status.wildcardHint ?? "请在 Cloudflare 配置公网域名"
+                return "已连接\(connSummary) · \(tunnel.status.location) · \(address)"
             case .failed:
                 return tunnel.status.error ?? "连接失败"
             default:
@@ -576,11 +688,11 @@ private struct SettingsTunnelView: View {
         return HStack(spacing: 8) {
             Text(statusText)
                 .font(.footnote)
-                .foregroundStyle(tunnel.status.phase == .failed && server.isRunning ? AppTheme.danger : AppTheme.textSecondary)
+                .foregroundStyle((tunnel.status.routingError != nil || tunnel.status.phase == .failed) && server.isRunning ? AppTheme.danger : AppTheme.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if server.isRunning, tunnel.status.phase == .connected, let host = tunnel.status.hostnames.first {
+            if let publicURL {
                 Button("复制公网地址", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = "https://\(host)"
+                    UIPasteboard.general.string = publicURL
                     showToast("已复制公网地址")
                 }
                 .labelStyle(.iconOnly)
@@ -662,14 +774,21 @@ private struct SettingsBackgroundView: View {
         let selected = container.config.keepAliveMode
         Form {
             Section {
-                Toggle("后台保持运行", isOn: Binding(
-                    get: { container.config.keepAliveEnabled },
-                    set: { container.setKeepAliveEnabledByUser($0) }
-                ))
-                .listRowBackground(AppTheme.surface)
-
-                LabeledContent("运行状态") {
-                    DotStatusText(title: keepAliveStatus, color: keepAlive.isRunning ? AppTheme.success : AppTheme.textMuted)
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("后台保持运行", isOn: Binding(
+                        get: { container.config.keepAliveEnabled },
+                        set: { container.setKeepAliveEnabledByUser($0) }
+                    ))
+                    LabeledContent("运行状态") {
+                        DotStatusText(title: keepAliveStatus, color: keepAlive.isRunning ? AppTheme.success : AppTheme.textMuted)
+                    }
+                    .font(.subheadline)
+                    if let error = selected == .location ? location.lastError : keepAlive.lastError, !error.isEmpty {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .listRowBackground(AppTheme.surface)
 
@@ -686,20 +805,22 @@ private struct SettingsBackgroundView: View {
                 .listRowBackground(AppTheme.surface)
 
                 if selected == .location {
-                    LabeledContent("定位权限") {
-                        Text(location.authorizationDescription)
-                            .foregroundStyle(AppTheme.textSecondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        LabeledContent("定位权限") {
+                            Text(location.authorizationDescription)
+                                .foregroundStyle(AppTheme.textSecondary)
+                        }
+                        if location.needsSystemSettingsUpgrade && !location.locationServicesDisabled {
+                            Button("打开系统设置", action: openAppSettings)
+                                .buttonStyle(.borderless)
+                        } else if !location.isAuthorized && !location.locationServicesDisabled {
+                            Button("授予定位权限", action: container.requestLocationKeepAliveAuthorization)
+                                .disabled(!container.canShowLocationPrivacyHelp || location.isAwaitingAuthorization)
+                                .buttonStyle(.borderless)
+                        }
                     }
                     .listRowBackground(AppTheme.surface)
 
-                    if location.needsSystemSettingsUpgrade && !location.locationServicesDisabled {
-                        Button("打开系统设置", action: openAppSettings)
-                            .listRowBackground(AppTheme.surface)
-                    } else if !location.isAuthorized && !location.locationServicesDisabled {
-                        Button("授予定位权限", action: container.requestLocationKeepAliveAuthorization)
-                            .disabled(!container.canShowLocationPrivacyHelp || location.isAwaitingAuthorization)
-                            .listRowBackground(AppTheme.surface)
-                    }
                     Button("定位隐私说明", action: container.showLocationPrivacyHelp)
                         .disabled(!container.canShowLocationPrivacyHelp)
                         .listRowBackground(AppTheme.surface)
@@ -709,13 +830,6 @@ private struct SettingsBackgroundView: View {
                     }
                     .disabled(!keepAlive.canStartPictureInPicture || keepAlive.isStarting || keepAlive.isRunning)
                     .listRowBackground(AppTheme.surface)
-                }
-
-                if let error = selected == .location ? location.lastError : keepAlive.lastError, !error.isEmpty {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.danger)
-                        .listRowBackground(AppTheme.surface)
                 }
             } header: {
                 Text("后台保活")
@@ -799,6 +913,7 @@ private struct SettingsSigningRetryView: View {
     @EnvironmentObject private var container: AppContainer
     @FocusState private var focusedField: Field?
 
+    @State private var confirmReset = false
     @State private var retryCountDraft = ""
     @State private var retryIntervalDraft = ""
     @State private var toastMessage: TransientMessage?
@@ -807,6 +922,9 @@ private struct SettingsSigningRetryView: View {
         Form {
             signerSection
             retrySection
+            switchingSection
+            coolingSection
+            attemptSection
         }
         .tint(AppTheme.accent)
         .scrollContentBackground(.hidden)
@@ -857,27 +975,112 @@ private struct SettingsSigningRetryView: View {
     }
 
     private var retrySection: some View {
-        Section {
-            Toggle("启用自动重试", isOn: $container.config.autoRetryEnabled)
-                .listRowBackground(AppTheme.surface)
-
-            retryNumberRow(
-                "重试次数", unit: "次", field: .retryCount, draft: $retryCountDraft,
-                value: $container.config.autoRetryCount, range: ProxyConfig.autoRetryCountRange
-            )
-            .listRowBackground(AppTheme.surface)
-
-            retryNumberRow(
-                "重试间隔", unit: "毫秒", field: .retryInterval, draft: $retryIntervalDraft,
-                value: $container.config.autoRetryIntervalMilliseconds,
-                range: ProxyConfig.autoRetryIntervalMillisecondsRange, step: 100
-            )
-            .listRowBackground(AppTheme.surface)
+        let config = container.config
+        return Section {
+            Toggle("同账号重试", isOn: $container.config.autoRetryEnabled)
+            if config.autoRetryEnabled {
+                retryNumberRow(
+                    "重试次数", unit: "次", field: .retryCount, draft: $retryCountDraft,
+                    value: $container.config.autoRetryCount, range: ProxyConfig.autoRetryCountRange
+                )
+                retryNumberRow(
+                    "重试间隔", unit: "毫秒", field: .retryInterval, draft: $retryIntervalDraft,
+                    value: $container.config.autoRetryIntervalMilliseconds,
+                    range: ProxyConfig.autoRetryIntervalMillisecondsRange, step: 100
+                )
+                Picker("间隔策略", selection: $container.config.retryPolicy.interval) {
+                    ForEach(RetryInterval.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+            }
         } header: {
             Text("自动重试")
         } footer: {
-            Text("启用后，上游高负载或临时限流时，在输出前用同一账号重试。")
+            if config.autoRetryEnabled {
+                let waits = (1...min(3, max(1, config.autoRetryCount))).map {
+                    String(config.retryPolicy.waitMs(base: config.autoRetryIntervalMilliseconds, number: $0) ?? 0)
+                }.joined(separator: "、")
+                Text("每个账号最多重试 \(config.autoRetryCount) 次，\(config.autoRetryCount > 3 ? "前三次" : "")依次等待 \(waits) 毫秒。")
+            }
         }
+        .listRowBackground(AppTheme.surface)
+    }
+
+    @ViewBuilder private var switchingSection: some View {
+        let policy = container.config.retryPolicy
+        Section {
+            Toggle("失败后自动切号", isOn: $container.config.retryPolicy.switchAccounts)
+            if policy.switchAccounts {
+                RetryLimitRow(title: "最多尝试账号数", value: $container.config.retryPolicy.maxAccounts,
+                              unit: "个", range: 2...9999, presets: [2, 3, 5, 10])
+            }
+        } header: {
+            Text("账号切换")
+        } footer: {
+            Text(policy.switchAccounts ? "按调度顺序切换，首次选中的账号也计入上限。" : "同一次调用只使用一个账号。")
+        }
+        .listRowBackground(AppTheme.surface)
+        Section {
+            NavigationLink {
+                SettingsRetryRulesView()
+            } label: {
+                LabeledContent("处理策略", value: policy.rules.isEmpty ? "默认" : "已自定义")
+            }
+            Toggle("认证失败时刷新会话", isOn: $container.config.retryPolicy.refresh)
+        } header: {
+            Text("错误处理")
+        } footer: {
+            if policy.refresh { Text("一次调用中，每个账号最多刷新一次会话。") }
+        }
+        .listRowBackground(AppTheme.surface)
+    }
+
+    private var coolingSection: some View {
+        Section {
+            Toggle("额度耗尽后自动冷却", isOn: $container.config.retryPolicy.dailyCooldown)
+            RetryLimitRow(title: "其他限流", value: $container.config.retryPolicy.rateSeconds, unit: "秒",
+                          range: 1...86_400, presets: [10, 30, 60, 300], zero: "不冷却")
+            RetryLimitRow(title: "上游服务异常", value: $container.config.retryPolicy.serviceSeconds, unit: "秒",
+                          range: 1...86_400, presets: [5, 15, 30, 60], zero: "不冷却")
+        } header: {
+            Text("自动冷却")
+        } footer: {
+            Text(container.config.retryPolicy.dailyCooldown
+                 ? "每日额度耗尽后，暂停使用该账号的对应模型，直至额度刷新。关闭此项会解除已有的每日额度冷却。"
+                 : "收到每日额度耗尽提示后，仍可使用该账号调用对应模型。")
+        }
+        .listRowBackground(AppTheme.surface)
+    }
+
+    @ViewBuilder private var attemptSection: some View {
+        Section {
+            RetryLimitRow(title: "总尝试次数上限", value: $container.config.retryPolicy.maxAttempts, unit: "次",
+                          range: 1...9999, presets: [3, 5, 10, 20])
+        } header: {
+            Text("高级")
+        } footer: {
+            Text("包括首次尝试、重试、切号和刷新会话后的重发。自动续写不计入上限。")
+        }
+        .listRowBackground(AppTheme.surface)
+        let config = container.config
+        let defaults = ProxyConfig.default
+        Section {
+            Button("恢复默认重试与冷却设置") { focusedField = nil; confirmReset = true }
+                .disabled(config.retryPolicy == defaults.retryPolicy && config.autoRetryEnabled == defaults.autoRetryEnabled
+                          && config.autoRetryCount == defaults.autoRetryCount
+                          && config.autoRetryIntervalMilliseconds == defaults.autoRetryIntervalMilliseconds)
+                .alert("恢复默认重试与冷却设置？", isPresented: $confirmReset) {
+                    Button("取消", role: .cancel) {}
+                    Button("恢复默认") {
+                        var next = container.config
+                        next.retryPolicy = defaults.retryPolicy
+                        next.autoRetryEnabled = defaults.autoRetryEnabled
+                        next.autoRetryCount = defaults.autoRetryCount
+                        next.autoRetryIntervalMilliseconds = defaults.autoRetryIntervalMilliseconds
+                        container.config = next
+                    }
+                }
+        }
+        .listRowBackground(AppTheme.surface)
     }
 
     private func retryNumberRow(
@@ -895,7 +1098,7 @@ private struct SettingsSigningRetryView: View {
             },
             set: { number in
                 if value.wrappedValue != number { value.wrappedValue = number }
-                draft.wrappedValue = String(number)
+                draft.wrappedValue = String(value.wrappedValue)
                 focusedField = nil
             }
         )
@@ -906,7 +1109,7 @@ private struct SettingsSigningRetryView: View {
             stepperValue.wrappedValue = max(range.lowerBound, stepperValue.wrappedValue - step)
         } : nil
 
-        return LabeledContent(title) {
+        return LabeledContent {
             HStack(spacing: 6) {
                 TextField(title, text: draft)
                     .keyboardType(.numberPad)
@@ -920,6 +1123,11 @@ private struct SettingsSigningRetryView: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .accessibilityValue("\(stepperValue.wrappedValue) \(unit)")
+            }
+        } label: {
+            Text(title)
+            if focusedField == field {
+                Text("范围 \(range.lowerBound)–\(range.upperBound) \(unit)").font(.caption).foregroundStyle(.secondary)
             }
         }
         .onChange(of: value.wrappedValue, initial: true) { _, number in
@@ -958,6 +1166,126 @@ private struct SettingsSigningRetryView: View {
             }
         }
         draft.wrappedValue = String(value.wrappedValue)
+    }
+}
+
+private struct RetryLimitRow: View {
+    let title: String
+    @Binding var value: Int
+    let unit: String
+    let range: ClosedRange<Int>
+    let presets: [Int]
+    var zero = "不限"
+    @State private var custom = false
+    @State private var input = ""
+
+    private func label(_ n: Int) -> String { n == 0 ? zero : "\(n) \(unit)" }
+
+    var body: some View {
+        LabeledContent(title) {
+            Menu {
+                Picker(title, selection: $value) {
+                    ForEach(Set([0, value] + presets).sorted(), id: \.self) { n in
+                        Text(label(n)).tag(n)
+                    }
+                }
+                Button("自定义…") {
+                    input = value == 0 ? "" : String(value)
+                    custom = true
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(label(value)).monospacedDigit()
+                    Image(systemName: "chevron.up.chevron.down").font(.caption)
+                }
+            }
+            .foregroundStyle(AppTheme.accent)
+            .alert(title, isPresented: $custom) {
+                TextField(title, text: $input).keyboardType(.numberPad)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    if let n = Int(input), range.contains(n) { value = n }
+                }
+                .disabled(!range.contains(Int(input) ?? -1))
+            } message: {
+                Text("范围 \(range.lowerBound)–\(range.upperBound) \(unit)")
+            }
+        }
+    }
+}
+
+private struct SettingsRetryRulesView: View {
+    @EnvironmentObject private var container: AppContainer
+    @State private var info: RetryCause?
+    @State private var reset = false
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(RetryCause.allCases, id: \.self) { cause in
+                    ruleRow(cause)
+                }
+            } header: {
+                Text("按错误类型处理")
+            } footer: {
+                Text("仅在输出内容前重试或切号。没有其他可用账号时，返回错误。")
+            }
+            .listRowBackground(AppTheme.surface)
+            Section {
+                Button("恢复默认处理策略") { reset = true }
+                    .disabled(container.config.retryPolicy.rules.isEmpty)
+                    .alert("恢复默认处理策略？", isPresented: $reset) {
+                        Button("取消", role: .cancel) {}
+                        Button("恢复默认") { container.config.retryPolicy.rules.removeAll() }
+                    }
+            }
+            .listRowBackground(AppTheme.surface)
+        }
+        .tint(AppTheme.accent)
+        .scrollContentBackground(.hidden)
+        .background(AppTheme.background.ignoresSafeArea())
+        .navigationTitle("处理策略")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert(info?.label ?? "", isPresented: Binding(get: { info != nil }, set: { if !$0 { info = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(info?.explanation ?? "")
+        }
+    }
+
+    private func ruleRow(_ cause: RetryCause) -> some View {
+        let policy = container.config.retryPolicy
+        let current = policy[cause]
+        let canSend = policy.maxAttempts != 1
+        let retry = canSend && current.retries && container.config.autoRetryEnabled
+        let change = canSend && current.switches && policy.switchAccounts
+        let effective: RetryAction = retry ? (change ? .retrySwitch : .retry) : (change ? .switchAccount : .stop)
+        func label(_ action: RetryAction, refresh: Bool) -> String {
+            if cause == .auth && refresh { return action.switches ? "刷新会话后切号" : "仅刷新会话" }
+            if cause == .verify { return action.switches ? "标记并切号" : "标记并返回错误" }
+            return action.label
+        }
+        let actual = label(effective, refresh: policy.refresh && canSend)
+        let selected = label(current, refresh: policy.refresh)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(cause.label)
+                Button { info = cause } label: { Image(systemName: "info.circle") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(cause.label)说明")
+                Spacer(minLength: 4)
+                Picker(cause.label, selection: Binding(
+                    get: { container.config.retryPolicy[cause] }, set: { container.config.retryPolicy[cause] = $0 }
+                )) {
+                    ForEach(RetryAction.allCases.filter { cause.canRetry || !$0.retries }, id: \.self) { action in
+                        Text(label(action, refresh: policy.refresh)).tag(action)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+            }
+            if selected != actual { Text("当前生效 · \(actual)").font(.footnote).foregroundStyle(.secondary) }
+        }
     }
 }
 
@@ -1078,6 +1406,16 @@ private struct SettingsCapturesView: View {
                 Toggle("保存请求与响应", isOn: $container.config.rawCaptureEnabled)
                     .listRowBackground(AppTheme.surface)
 
+                if container.config.rawCaptureEnabled {
+                    Toggle(isOn: $container.config.keepReceiving) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("客户端断开后继续接收")
+                            Text("仅接收已发出的请求，最多 10 分钟，仍可能消耗额度。客户端主动停止也可能触发。")
+                                .font(.caption).foregroundStyle(AppTheme.textSecondary)
+                        }
+                    }
+                    .listRowBackground(AppTheme.surface)
+                }
                 Picker("存储上限", selection: $container.config.rawCaptureMaxStorageMB) {
                     ForEach([5, 10, 20, 50, 100, 200, 500, 1_024], id: \.self) { size in
                         Text("\(size) MB").tag(size)
@@ -1118,9 +1456,9 @@ private struct SettingsCapturesView: View {
         .confirmationDialog("清空请求和响应数据？", isPresented: $showsClearConfirmation, titleVisibility: .visible) {
             Button("清空请求和响应数据", role: .destructive) {
                 Task {
-                    await container.rawCaptures.clearAll()
+                    let success = await container.rawCaptures.clearAll()
                     withAnimation(.snappy) {
-                        toastMessage = TransientMessage(text: "已清空请求和响应数据")
+                        toastMessage = TransientMessage(text: success ? "已清空请求和响应数据" : "未能全部清空请求和响应数据，请重试")
                     }
                 }
             }
@@ -1172,37 +1510,40 @@ private struct SettingsAboutView: View {
                     Toggle("自动检查更新", isOn: $updateChecker.autoCheckEnabled)
                         .listRowBackground(AppTheme.surface)
 
-                    Button {
-                        Task { await updateChecker.check(manual: true) }
-                    } label: {
-                        HStack {
-                            Text("检查更新")
-                            Spacer()
-                            switch updateChecker.status {
-                            case .checking:
-                                ProgressView()
-                            case .current:
-                                Text("已是最新版本").foregroundStyle(AppTheme.textSecondary)
-                            case .failed:
-                                Text("检查失败").foregroundStyle(AppTheme.textSecondary)
-                            case let .available(version, _, isSkipped, checkFailed):
-                                Text(checkFailed ? "检查失败" : (isSkipped ? "已跳过 v\(version)" : "发现新版本 v\(version)"))
-                                    .foregroundStyle(!checkFailed && !isSkipped ? AppTheme.accent : AppTheme.textSecondary)
-                            case .idle:
-                                EmptyView()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            Task { await updateChecker.check(manual: true) }
+                        } label: {
+                            HStack {
+                                Text("检查更新")
+                                Spacer()
+                                switch updateChecker.status {
+                                case .checking:
+                                    ProgressView()
+                                case .current:
+                                    Text("已是最新版本").foregroundStyle(AppTheme.textSecondary)
+                                case .failed:
+                                    Text("检查失败").foregroundStyle(AppTheme.textSecondary)
+                                case let .available(version, _, isSkipped, checkFailed):
+                                    Text(checkFailed ? "检查失败" : (isSkipped ? "已跳过 v\(version)" : "发现新版本 v\(version)"))
+                                        .foregroundStyle(!checkFailed && !isSkipped ? AppTheme.accent : AppTheme.textSecondary)
+                                case .idle:
+                                    EmptyView()
+                                }
                             }
+                            .contentShape(Rectangle())
                         }
-                    }
-                    .disabled(updateChecker.status == .checking)
-                    .listRowBackground(AppTheme.surface)
+                        .buttonStyle(.borderless)
+                        .disabled(updateChecker.status == .checking)
 
-                    if case let .available(version, url, _, _) = updateChecker.status {
-                        Link(destination: url) {
-                            Label("查看新版 v\(version)", systemImage: "arrow.up.right.square")
+                        if case let .available(version, url, _, _) = updateChecker.status {
+                            Link(destination: url) {
+                                Label("查看新版 v\(version)", systemImage: "arrow.up.right.square")
+                            }
+                            .buttonStyle(.borderless)
                         }
-                        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-                        .listRowBackground(AppTheme.surface)
                     }
+                    .listRowBackground(AppTheme.surface)
                 }
             }
         }
@@ -1355,11 +1696,9 @@ private struct StorageUsageRows: View {
     let limitMB: Int
 
     var body: some View {
-        LabeledContent("已保存", value: "\(savedCount.formatted()) 条")
-            .monospacedDigit()
-            .listRowBackground(AppTheme.surface)
-
         VStack(alignment: .leading, spacing: 10) {
+            LabeledContent("已保存", value: "\(savedCount.formatted()) 条")
+                .monospacedDigit()
             LabeledContent("已占用", value: "\(formatStorageMB(savedBytes)) / \(limitMB) MB")
                 .monospacedDigit()
             StorageUsageBar(savedBytes: savedBytes, limitMB: limitMB)
@@ -1495,58 +1834,89 @@ private struct RawCaptureStorageUsage: View {
 
 private struct APIKeyEditorView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: String
-    @State private var showsInvalidKey = false
-    @State private var showsEmptyKeyRequired = false
-    let allowEmpty: Bool
-    let onSave: (String) -> Void
+    @EnvironmentObject private var container: AppContainer
+    @State private var draft: LocalAccessKey
+    @State private var deleting = false
+    private let original: LocalAccessKey
+    let adding: Bool
+    let onSave: ([LocalAccessKey]) -> Bool
 
-    init(key: String, allowEmpty: Bool = true, onSave: @escaping (String) -> Void) {
-        _draft = State(initialValue: key)
-        self.allowEmpty = allowEmpty
+    init(item: LocalAccessKey, adding: Bool, onSave: @escaping ([LocalAccessKey]) -> Bool) {
+        self.original = item
+        _draft = State(initialValue: item)
+        self.adding = adding
         self.onSave = onSave
     }
 
     var body: some View {
-        TextEditor(text: $draft)
-            .font(.system(.body, design: .monospaced))
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .padding()
-            .navigationTitle("编辑 API Key")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.hidden, for: .tabBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("保存", action: save)
-                        .fontWeight(.semibold)
+        let keys = container.config.accessKeys
+        let remaining = keys.filter { $0.id != original.id }
+        let required = container.config.allowLANAccess || container.config.cloudflareTunnelEnabled
+        let value = LocalAPIKey.normalized(draft.value)
+        let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = LocalAccessKey(id: original.id, name: name, value: value, enabled: original.enabled)
+        let next = adding ? keys + [updated] : keys.map { $0.id == updated.id ? updated : $0 }
+        let error = name.isEmpty ? "请填写名称" : value.isEmpty ? "请填写 API Key"
+            : value != original.value && value.utf8.count > 512 ? "API Key 不能超过 512 个字符"
+            : LocalAccessKey.problem(next, required: required)
+        let deleteError = LocalAccessKey.problem(remaining, required: required)
+        Form {
+            Section("名称") {
+                TextField("名称", text: $draft.name)
+                    .listRowBackground(AppTheme.surface)
+            }
+            Section {
+                TextEditor(text: $draft.value)
+                    .font(.body.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .frame(minHeight: 82)
+                    .listRowBackground(AppTheme.surface)
+                HStack {
+                    Button("生成随机 Key", systemImage: "wand.and.stars") { draft.value = LocalAPIKey.generate() }
+                    Spacer()
+                    Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = value }
+                        .disabled(value.isEmpty || !LocalAPIKey.isValid(value))
                 }
-                ToolbarItem(placement: .bottomBar) {
-                    Button("生成随机 Key", systemImage: "wand.and.stars") {
-                        draft = LocalAPIKey.generate()
-                    }
+                .buttonStyle(.borderless)
+                .listRowBackground(AppTheme.surface)
+            } header: {
+                Text("API Key")
+            } footer: {
+                if let error { Text(error).foregroundStyle(AppTheme.danger) }
+            }
+            if !adding {
+                Section {
+                    Button("删除 API Key", role: .destructive) { deleting = true }
+                        .disabled(deleteError != nil)
+                        .listRowBackground(AppTheme.surface)
+                        .confirmationDialog("删除 API Key？", isPresented: $deleting, titleVisibility: .visible) {
+                            Button("删除", role: .destructive) {
+                                if deleteError == nil && onSave(remaining) { dismiss() }
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text(remaining.isEmpty ? "删除最后一个 API Key 后，本机应用无需 API Key 即可调用。"
+                                : "使用此 API Key 的客户端将无法继续调用。")
+                        }
+                } footer: {
+                    if let deleteError { Text(deleteError) }
                 }
             }
-            .alert("API Key 只能使用英文字母、数字和英文符号", isPresented: $showsInvalidKey) {
-                Button("好", role: .cancel) {}
-            }
-            .alert("开启局域网访问或隧道时 API Key 不能为空", isPresented: $showsEmptyKeyRequired) {
-                Button("好", role: .cancel) {}
-            }
-    }
-
-    private func save() {
-        let key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if key.isEmpty && !allowEmpty {
-            showsEmptyKeyRequired = true
-            return
         }
-        guard LocalAPIKey.isValid(key) else {
-            showsInvalidKey = true
-            return
+        .tint(AppTheme.accent)
+        .scrollContentBackground(.hidden)
+        .background(AppTheme.background.ignoresSafeArea())
+        .navigationTitle(adding ? "添加 API Key" : "编辑 API Key")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("保存") { if onSave(next) { dismiss() } }
+                    .fontWeight(.semibold)
+                    .disabled(error != nil)
+            }
         }
-        onSave(key)
-        dismiss()
     }
 }
 

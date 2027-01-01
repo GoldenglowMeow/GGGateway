@@ -104,12 +104,20 @@ data class CloudflareTunnelStatus(
     val phase: CloudflareTunnelPhase = CloudflareTunnelPhase.STOPPED,
     val location: String = "",
     val hostnames: List<String> = emptyList(),
+    val routingError: String? = null,
     val connectionId: String = "",
     val error: String? = null,
     val connectedSinceMs: Long? = null,
     val activeConnections: Int = 0,
     val targetConnections: Int = 0,
-)
+) {
+    fun publicUrl(running: Boolean): String? {
+        if (!running || phase != CloudflareTunnelPhase.CONNECTED || routingError != null) return null
+        return hostnames.firstOrNull { it.isNotBlank() && '*' !in it }?.let { "https://$it" }
+    }
+
+    val wildcardHint: String? get() = hostnames.firstOrNull { '*' in it }?.let { "通配域名 $it，请填写实际子域名" }
+}
 
 data class TunnelEdgeEndpoint(
     val host: String,
@@ -120,7 +128,7 @@ data class TunnelEdgeEndpoint(
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class CloudflareTunnelClient(
     private val localPortProvider: () -> Int?,
-    private val apiKeyProvider: (() -> String)? = null,
+    private val apiKeysProvider: (() -> List<LocalAccessKey>)? = null,
     private val tunnelOriginToken: String? = null,
     private val logs: RuntimeLogStore? = null,
     private val clientVersion: String = CloudflareCapnpRpc.DEFAULT_CLIENT_VERSION,
@@ -173,6 +181,8 @@ class CloudflareTunnelClient(
 
     private val configLock = Any()
     private var appliedVersion: Int = -1
+    private var rejectedVersion = -1
+    @Volatile private var routingError: String? = null
     @Volatile private var appliedIngress: CloudflareIngressConfig? = null
 
     private val totalBufferedBytes = AtomicLong(0L)
@@ -189,18 +199,16 @@ class CloudflareTunnelClient(
         val token = CloudflareTunnelToken.parse(rawToken)
         val count = connectionCount.coerceIn(MIN_CONNECTIONS, MAX_CONNECTIONS)
         val runClientId = newClientIdBytes()
-        val gen = desiredGeneration.incrementAndGet()
-        val previousDiscovery = synchronized(lock) {
-            if (desiredGeneration.get() == gen) {
-                _status.value = CloudflareTunnelStatus(
-                    phase = CloudflareTunnelPhase.CONNECTING,
-                    activeConnections = 0,
-                    targetConnections = count,
-                )
-            }
-            val d = activeDiscoveryJob
+        val (gen, previousDiscovery) = synchronized(lock) {
+            val generation = desiredGeneration.incrementAndGet()
+            _status.value = CloudflareTunnelStatus(
+                phase = CloudflareTunnelPhase.CONNECTING,
+                activeConnections = 0,
+                targetConnections = count,
+            )
+            val previous = activeDiscoveryJob
             activeDiscoveryJob = null
-            d
+            generation to previous
         }
         previousDiscovery?.cancel()
         lifecycleScope.launch {
@@ -269,7 +277,7 @@ class CloudflareTunnelClient(
                         slots = slotStates,
                         targetConnections = targetConnectionCount,
                         hostnames = appliedIngress?.forwardHostnames.orEmpty(),
-                    )
+                    ).copy(routingError = routingError)
                 }
                 val jobs = (0 until effectiveCount).map { connIndex ->
                     val wakeup = requireNotNull(wakeups[connIndex])
@@ -304,15 +312,17 @@ class CloudflareTunnelClient(
         sessions.forEach { it.closeForReconnect() }
     }
 
-    suspend fun stop() {
-        val stopGen = desiredGeneration.incrementAndGet()
-        val discovery = synchronized(lock) {
+    suspend fun stop() = stopOn(cleanupDispatcher)
+
+    internal suspend fun stopOn(dispatcher: kotlinx.coroutines.CoroutineDispatcher) {
+        val (stopGen, discovery) = synchronized(lock) {
+            val generation = desiredGeneration.incrementAndGet()
             val d = activeDiscoveryJob
             activeDiscoveryJob = null
-            d
+            generation to d
         }
         discovery?.cancel()
-        withContext(NonCancellable + cleanupDispatcher) {
+        withContext(NonCancellable + dispatcher) {
             lifecycleMutex.withLock {
                 stopLocked(updateStatus = true, expectedGeneration = stopGen)
             }
@@ -326,6 +336,8 @@ class CloudflareTunnelClient(
         val group: NioEventLoopGroup?
         val wakeups: List<CoroutineChannel<Unit>>
         synchronized(lock) {
+            // A newer start may already own the slots by the time cleanup runs.
+            if (desiredGeneration.get() != expectedGeneration) return@withContext
             sessions = activeSessions.values.toList()
             activeSessions.clear()
             activeSlotAddresses.clear()
@@ -365,6 +377,8 @@ class CloudflareTunnelClient(
         }
         synchronized(configLock) {
             appliedVersion = -1
+            rejectedVersion = -1
+            routingError = null
             appliedIngress = null
         }
         if (updateStatus) {
@@ -385,7 +399,7 @@ class CloudflareTunnelClient(
                 slots = slotStates,
                 targetConnections = targetConnectionCount,
                 hostnames = appliedIngress?.forwardHostnames.orEmpty(),
-            )
+            ).copy(routingError = routingError)
         }
     }
 
@@ -396,13 +410,13 @@ class CloudflareTunnelClient(
             val hostnames = appliedIngress?.forwardHostnames.orEmpty()
             _status.value = if (targetConnectionCount <= 0) {
                 if (generation != null) return
-                _status.value.copy(hostnames = hostnames)
+                _status.value.copy(hostnames = hostnames, routingError = routingError)
             } else {
                 aggregateSlotStates(
                     slots = slotStates,
                     targetConnections = targetConnectionCount,
                     hostnames = hostnames,
-                )
+                ).copy(routingError = routingError)
             }
         }
     }
@@ -610,8 +624,7 @@ class CloudflareTunnelClient(
         }
     }
 
-    private suspend fun queryDohSrv(): List<TunnelEdgeEndpoint> = withContext(Dispatchers.IO) {
-        val url = "https://cloudflare-dns.com/dns-query?name=${CloudflareEdgeTls.SRV_RECORD}&type=SRV"
+    private suspend fun queryDoh(url: String): JsonArray? {
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/dns-json")
@@ -640,9 +653,14 @@ class CloudflareTunnelClient(
                     }
                 }
             })
-        } ?: return@withContext emptyList()
-        val root = parseJson(body) as? JsonObject ?: return@withContext emptyList()
-        val answers = root["Answer"] as? JsonArray ?: return@withContext emptyList()
+        } ?: return null
+        val root = parseJson(body) as? JsonObject ?: return null
+        return root["Answer"] as? JsonArray
+    }
+
+    private suspend fun queryDohSrv(): List<TunnelEdgeEndpoint> = withContext(Dispatchers.IO) {
+        val url = "https://cloudflare-dns.com/dns-query?name=${CloudflareEdgeTls.SRV_RECORD}&type=SRV"
+        val answers = queryDoh(url) ?: return@withContext emptyList()
         answers.mapNotNull { item ->
             val data = (item as? JsonObject)?.get("data").text?.trim() ?: return@mapNotNull null
             val parts = data.split(Regex("\\s+"))
@@ -679,37 +697,7 @@ class CloudflareTunnelClient(
 
     private suspend fun queryDohA(host: String): List<InetAddress> = withContext(Dispatchers.IO) {
         val url = "https://cloudflare-dns.com/dns-query?name=$host&type=A"
-        val req = Request.Builder()
-            .url(url)
-            .header("Accept", "application/dns-json")
-            .get()
-            .build()
-        val body = suspendCancellableCoroutine<String?> { cont ->
-            val call = dohHttp.newCall(req)
-            cont.invokeOnCancellation { cancelCallOffMain(call) }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isActive) cont.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    try {
-                        response.use { resp ->
-                            if (!cont.isActive) return
-                            if (!resp.isSuccessful) {
-                                cont.resume(null)
-                            } else {
-                                cont.resume(resp.body?.string().orEmpty())
-                            }
-                        }
-                    } catch (error: Throwable) {
-                        if (cont.isActive) cont.resumeWithException(error)
-                    }
-                }
-            })
-        } ?: return@withContext emptyList()
-        val root = parseJson(body) as? JsonObject ?: return@withContext emptyList()
-        val answers = root["Answer"] as? JsonArray ?: return@withContext emptyList()
+        val answers = queryDoh(url) ?: return@withContext emptyList()
         answers.mapNotNull { item ->
             val ip = (item as? JsonObject)?.get("data").text?.trim() ?: return@mapNotNull null
             if (!ipv4LiteralRegex.matches(ip)) return@mapNotNull null
@@ -1542,9 +1530,9 @@ class CloudflareTunnelClient(
                         }
 
                         // 2. Authenticate at tunnel layer BEFORE accepting request body bytes.
-                        val expectedKey = apiKeyProvider?.invoke()
+                        val expectedKeys = apiKeysProvider?.invoke()
                         val authPath = parsedUrl.encodedQuery?.let { "${parsedUrl.encodedPath}?$it" } ?: parsedUrl.encodedPath
-                        if (expectedKey != null && !isAuthorizedTunnelRequest(method, authPath, requestHeaders, expectedKey)) {
+                        if (expectedKeys != null && !isAuthorizedTunnelRequest(method, authPath, requestHeaders, expectedKeys)) {
                             rejectStream(ctx, 401, "Invalid API key", frame.isEndStream)
                             return false
                         }
@@ -1828,19 +1816,10 @@ class CloudflareTunnelClient(
 
             private fun sendGatewayError(ctx: ChannelHandlerContext, code: Int, message: String) {
                 val payload = """{"error":{"message":${value(message)},"type":"api_error"}}""".toByteArray(Charsets.UTF_8)
-                val userHeaders = mutableListOf("content-type" to "application/json; charset=utf-8")
-                val origin = requestHeaders.firstOrNull { it.first.equals("origin", ignoreCase = true) }?.second?.trim()
-                if (!origin.isNullOrEmpty() && isValidCorsOrigin(origin)) {
-                    userHeaders.add("access-control-allow-origin" to origin)
-                    userHeaders.add("vary" to "Origin")
-                }
                 val headers = DefaultHttp2Headers().apply {
                     status(code.toString())
                     set(CloudflareHeaderCodec.RESPONSE_META_HEADER, CloudflareHeaderCodec.RESPONSE_META_CFD)
-                    set(
-                        CloudflareHeaderCodec.RESPONSE_USER_HEADERS,
-                        CloudflareHeaderCodec.serializeResponseHeaders(userHeaders),
-                    )
+                    set(CloudflareHeaderCodec.RESPONSE_USER_HEADERS, gatewayErrorHeaders)
                     setInt("content-length", payload.size)
                 }
                 ctx.write(DefaultHttp2HeadersFrame(headers, false).stream(stream))
@@ -1853,27 +1832,36 @@ class CloudflareTunnelClient(
 
     internal fun applyRemoteConfig(rawJson: String, generation: Long? = null): String {
         val root = runCatching { parseJson(rawJson) as? JsonObject }.getOrNull()
+        val port = localPortProvider()
         var updated = false
         val reply = synchronized(configLock) {
             if (generation != null && desiredGeneration.get() != generation) {
                 return@synchronized """{"lastAppliedVersion":$appliedVersion,"err":"Tunnel session superseded"}"""
             }
-            if (root == null) {
-                val msg = "Invalid configuration JSON"
-                logs?.log("Tunnel", "已拒绝无效的 Cloudflare 路由配置：$msg", LogLevel.WARN)
-                return@synchronized """{"lastAppliedVersion":$appliedVersion,"err":${value(msg)}}"""
+            val incomingVersion = root?.get("version")?.takeIf { it.text == null }.integer
+            if (incomingVersion == null || incomingVersion < 0) {
+                return@synchronized """{"lastAppliedVersion":$appliedVersion,"err":"Invalid configuration version"}"""
             }
-            val incomingVersion = root["version"].integer ?: 0
-            if (appliedVersion >= incomingVersion) {
+            if (appliedVersion >= incomingVersion || incomingVersion < rejectedVersion) {
                 return@synchronized """{"lastAppliedVersion":$appliedVersion}"""
             }
             val parsed = try {
-                CloudflareIngressConfig.parse(rawJson)
+                CloudflareIngressConfig.parse(rawJson).also { config ->
+                    if (enforceIngressPort) for (rule in config.rules) {
+                        val target = rule.action as? CloudflareIngressAction.ForwardLocal ?: continue
+                        require(target.port == port) { "隧道路由端口 ${target.port} 与本地服务端口不一致" }
+                    }
+                }
             } catch (error: IllegalArgumentException) {
-                val msg = error.message ?: "Unsupported ingress configuration"
-                logs?.log("Tunnel", "已拒绝不支持的 Cloudflare 路由配置（v$incomingVersion）：$msg", LogLevel.WARN)
+                val msg = (error.message ?: "不支持的路由配置").take(320)
+                appliedIngress = null
+                routingError = msg
+                rejectedVersion = incomingVersion
+                updated = true
+                logs?.log("Tunnel", "隧道路由配置无效，已暂停转发：$msg", LogLevel.WARN)
                 return@synchronized """{"lastAppliedVersion":$appliedVersion,"err":${value(msg)}}"""
             }
+            routingError = null
             appliedVersion = incomingVersion
             appliedIngress = parsed
             updated = true
@@ -2015,30 +2003,29 @@ class CloudflareTunnelClient(
             return (v4 + v6 + other).distinct()
         }
 
-        private fun isValidCorsOrigin(origin: String): Boolean {
-            if (origin == "null") return true
-            val uri = runCatching { java.net.URI(origin) }.getOrNull() ?: return false
-            return uri.scheme in setOf("http", "https") && !uri.host.isNullOrBlank() &&
-                uri.userInfo == null && uri.path.isNullOrEmpty() && uri.query == null && uri.fragment == null
-        }
+        internal val gatewayErrorHeaders = CloudflareHeaderCodec.serializeResponseHeaders(
+            listOf(
+                "content-type" to "application/json; charset=utf-8",
+                "access-control-allow-origin" to LocalGateway.CORS_ORIGIN,
+            ),
+        )
 
         internal fun isAuthorizedTunnelRequest(
             method: String,
             rawPath: String,
             headers: List<Pair<String, String>>,
-            expectedApiKey: String,
+            keys: List<LocalAccessKey>,
         ): Boolean {
             if (method.equals("OPTIONS", ignoreCase = true)) return true
-            val normalizedExpected = LocalApiKey.normalize(expectedApiKey)
-            if (!LocalApiKey.valid(normalizedExpected)) return false
+            if (keys.isEmpty()) return false
             for ((name, value) in headers) {
                 when {
                     name.equals("authorization", ignoreCase = true) && value.startsWith("Bearer ", ignoreCase = true) ->
-                        if (LocalApiKey.matches(normalizedExpected, value.substring(7))) return true
+                        if (keys.matchingKey(value.substring(7)) != null) return true
                     name.equals("x-api-key", ignoreCase = true) ->
-                        if (LocalApiKey.matches(normalizedExpected, value)) return true
+                        if (keys.matchingKey(value) != null) return true
                     name.equals("x-goog-api-key", ignoreCase = true) ->
-                        if (LocalApiKey.matches(normalizedExpected, value)) return true
+                        if (keys.matchingKey(value) != null) return true
                 }
             }
             val query = rawPath.substringAfter('?', "").substringBefore('#')
@@ -2050,7 +2037,7 @@ class CloudflareTunnelClient(
                     val keyName = decodeQueryComponent(part.substring(0, eq))
                     if (keyName == "key") {
                         val keyVal = decodeQueryComponent(part.substring(eq + 1))
-                        if (LocalApiKey.matches(normalizedExpected, keyVal)) return true
+                        if (keys.matchingKey(keyVal) != null) return true
                     }
                 }
             }

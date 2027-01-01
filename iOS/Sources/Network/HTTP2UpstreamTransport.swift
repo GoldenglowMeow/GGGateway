@@ -263,9 +263,11 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
         for accountID: UUID,
         revision: UUID?,
         requestID: String,
+        budget: StreamBufferBudget,
+        transport: ClientDisconnectWatch.Transport? = nil,
         onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void,
-        fallback: (@Sendable () -> AsyncThrowingStream<Data, Error>)? = nil
-    ) -> AsyncThrowingStream<Data, Error>? {
+        fallback: (@Sendable () -> UpstreamByteStream)? = nil
+    ) -> UpstreamByteStream? {
         guard let url = request.url,
               url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty else {
@@ -303,13 +305,19 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                 let started = ContinuousClock.now
                 var reused = false
                 do {
+                    try Task.checkCancellation()
+                    guard transport?.canSend != false else { throw CancellationError() }
                     let (streamChannel, wasReused) = try await self.openStreamChannel(
                         for: key,
                         endpointName: endpointName,
                         started: started,
                         stateBox: stateBox,
+                        budget: budget,
                         continuation: continuation,
-                        onResponseHeaders: onResponseHeaders
+                        onResponseHeaders: { status, headers in
+                            if status >= 200 { transport?.didSend() }
+                            onResponseHeaders(status, headers)
+                        }
                     )
                     reused = wasReused
 
@@ -323,7 +331,8 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                     }
 
                     // Send HTTP/2 HEADERS + DATA frames on the stream channel.
-                    try await Self.writeRequest(headers: headerPairs, body: body, on: streamChannel)
+                    try await Self.writeRequest(headers: headerPairs, body: body, on: streamChannel,
+                                                transport: transport, state: stateBox)
                     stateBox.didSend()
                 } catch is CancellationError {
                     if !stateBox.isTerminated {
@@ -388,7 +397,8 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
         endpointName: String,
         started: ContinuousClock.Instant,
         stateBox: StreamCancelBox,
-        continuation: AsyncThrowingStream<Data, Error>.Continuation,
+        budget: StreamBufferBudget,
+        continuation: UpstreamByteStream.Continuation,
         onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void
     ) async throws -> (Channel, Bool) {
         for attempt in 0..<2 {
@@ -404,6 +414,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                 started: started,
                 reusedConnection: wasReused,
                 stateBox: stateBox,
+                budget: budget,
                 continuation: continuation,
                 onResponseHeaders: onResponseHeaders
             )
@@ -678,29 +689,40 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    private static func writeRequest(headers: HPACKHeaders, body: Data, on streamChannel: Channel) async throws {
+    private static func writeRequest(
+        headers: HPACKHeaders, body: Data, on streamChannel: Channel,
+        transport: ClientDisconnectWatch.Transport?, state: StreamCancelBox
+    ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             streamChannel.eventLoop.execute {
-                guard streamChannel.isActive else {
+                guard streamChannel.isActive, !state.isTerminated, transport?.canSend != false else {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
+                let flushed: @Sendable (Result<Void, Error>) -> Void = { result in
+                    if case .success = result { transport?.didSend() }
+                    continuation.resume(with: result)
+                }
                 let headPayload = HTTP2Frame.FramePayload.headers(.init(headers: headers, endStream: body.isEmpty))
                 if body.isEmpty {
-                    streamChannel.writeAndFlush(headPayload).whenComplete { continuation.resume(with: $0) }
+                    streamChannel.writeAndFlush(headPayload).whenComplete(flushed)
                     return
                 }
                 streamChannel.write(headPayload, promise: nil)
                 let chunkSize = 65_536
                 var offset = 0
                 while offset < body.count {
+                    guard !state.isTerminated, transport?.canSend != false else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
                     let end = min(body.count, offset + chunkSize)
                     let isLast = end >= body.count
                     var buf = streamChannel.allocator.buffer(capacity: end - offset)
                     buf.writeBytes(body[offset..<end])
                     let dataPayload = HTTP2Frame.FramePayload.data(.init(data: .byteBuffer(buf), endStream: isLast))
                     if isLast {
-                        streamChannel.writeAndFlush(dataPayload).whenComplete { continuation.resume(with: $0) }
+                        streamChannel.writeAndFlush(dataPayload).whenComplete(flushed)
                     } else {
                         streamChannel.write(dataPayload, promise: nil)
                     }
@@ -871,7 +893,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
         }
 
         func triggerTimeout(
-            continuation: AsyncThrowingStream<Data, Error>.Continuation,
+            continuation: UpstreamByteStream.Continuation,
             error: HTTP2UpstreamError
         ) -> Bool {
             let (didTrigger, ch) = lock.withLock { () -> (Bool, Channel?) in
@@ -995,7 +1017,8 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
         private let started: ContinuousClock.Instant
         private let reusedConnection: Bool
         private let stateBox: StreamCancelBox
-        private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+        private let budget: StreamBufferBudget
+        private let continuation: UpstreamByteStream.Continuation
         private let onResponseHeaders: @Sendable (Int, [String: String]) -> Void
         private var receivedHeaders = false
         private var statusCode = 200
@@ -1007,13 +1030,15 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
             started: ContinuousClock.Instant,
             reusedConnection: Bool,
             stateBox: StreamCancelBox,
-            continuation: AsyncThrowingStream<Data, Error>.Continuation,
+            budget: StreamBufferBudget,
+            continuation: UpstreamByteStream.Continuation,
             onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void
         ) {
             self.endpointName = endpointName
             self.started = started
             self.reusedConnection = reusedConnection
             self.stateBox = stateBox
+            self.budget = budget
             self.continuation = continuation
             self.onResponseHeaders = onResponseHeaders
         }
@@ -1050,7 +1075,12 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                 if case .byteBuffer(var buf) = dataPayload.data, buf.readableBytes > 0,
                    let bytes = buf.readBytes(length: buf.readableBytes) {
                     if statusCode >= 200 && statusCode < 300 {
-                        continuation.yield(Data(bytes))
+                        do {
+                            continuation.yield(try budget.enqueue(Data(bytes)))
+                        } catch {
+                            fail(with: error)
+                            return
+                        }
                     } else if errorBody.count < 256 * 1024 {
                         errorBody.append(contentsOf: bytes)
                     }
@@ -1095,6 +1125,11 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
 
         private func fail(with error: Error) {
             guard !finished else { return }
+            if receivedHeaders, statusCode >= 300, !stateBox.isTerminated, !(error is CancellationError) {
+                // Preserve an authoritative rejection even if its body was interrupted.
+                completeCleanly()
+                return
+            }
             finished = true
             if !stateBox.isTerminated {
                 let elapsedMs = Int(started.duration(to: .now).wholeMilliseconds)

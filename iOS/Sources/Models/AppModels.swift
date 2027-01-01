@@ -82,14 +82,14 @@ enum AccountTier: String, Codable, CaseIterable, Sendable {
         guard let first = arr.first, !first.isNull else {
             return .free
         }
-        guard let code = first.intValue else {
+        guard let code = first.protoIntValue else {
             return nil
         }
         let isPaid: Bool
         if arr.count > 2, !arr[2].isNull {
             if let b = arr[2].boolValue {
                 isPaid = b
-            } else if let n = arr[2].intValue {
+            } else if let n = arr[2].protoIntValue {
                 isPaid = n != 0
             } else {
                 isPaid = true
@@ -179,16 +179,54 @@ enum KeepAliveMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct ModelListing: Codable, Equatable, Sendable {
+    var thinking = false
+    var search = false
+    var combined = false
+}
+
+// A missing or malformed display switch must not discard the other settings.
+extension ModelListing {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        thinking = (try? c.decode(Bool.self, forKey: .thinking)) ?? false
+        search = (try? c.decode(Bool.self, forKey: .search)) ?? false
+        combined = (try? c.decode(Bool.self, forKey: .combined)) ?? false
+    }
+}
+
 struct ProxyConfig: Codable, Equatable, Sendable {
     var port: UInt16 = 18080
     var bindIPv6Loopback: Bool = true
     var allowLANAccess: Bool = false
+    var mdnsEnabled = false
+    var mdnsName: String?
+    var lanHostLabel: String { mdnsName ?? LANName.initial }
     var compatibleRoutes: Bool = true
+    var modelListing = ModelListing()
     var sseKeepaliveEnabled: Bool = true
     var tunnelPreHeaderKeepaliveEnabled: Bool = true
     var cloudflareTunnelEnabled: Bool = false
     var cloudflareTunnelConnections: Int = 1
     var localAPIKey: String = ""
+    private(set) var apiKeys: [LocalAccessKey] = []
+    var accessKeys: [LocalAccessKey] {
+        if !apiKeys.isEmpty { return apiKeys }
+        let value = LocalAPIKey.normalized(localAPIKey)
+        return value.isEmpty ? [] : [LocalAccessKey(id: "default", name: LocalAccessKey.defaultName, value: value)]
+    }
+
+    mutating func setAccessKeys(_ keys: [LocalAccessKey]) {
+        let existing = accessKeys
+        apiKeys = keys.map { key in
+            var updated = key
+            if let old = existing.first(where: { $0.id == key.id }) {
+                updated.version = old.value == key.value ? old.version : UUID().uuidString
+            }
+            return updated
+        }
+        localAPIKey = keys.first(where: \.enabled)?.value ?? ""
+    }
     var keepAliveEnabled: Bool = true
     var keepAliveMode: KeepAliveMode = .silentAudio
     var hasAcceptedLocationKeepAliveDisclosure = false
@@ -200,9 +238,11 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     var runtimeLogMaxStorageMB: Int = 100
     var runtimeLogRetentionDays: Int = 30
     var rawCaptureEnabled: Bool = false
+    var keepReceiving = false
     var rawCaptureMaxStorageMB: Int = 200
     var rawCaptureRetentionHours: Int = 168
     var routingStrategy: RoutingStrategy = .fillFirst
+    var retryPolicy = RetryPolicy()
     var autoRetryEnabled: Bool = false
     var autoRetryCount: Int = 1
     var autoRetryIntervalMilliseconds: Int = 5_000
@@ -211,21 +251,21 @@ struct ProxyConfig: Codable, Equatable, Sendable {
     var appearanceMode: AppAppearanceMode = .system
 
     static let `default` = ProxyConfig()
-    static let autoRetryCountRange = 1...5
+    static let autoRetryCountRange = 1...10
     static let autoRetryIntervalMillisecondsRange = 0...60_000
     static let activeWebViewRange = 1...4
     static let cloudflareTunnelConnectionsRange = 1...4
 
     enum CodingKeys: String, CodingKey {
-        case port, bindIPv6Loopback, allowLANAccess, compatibleRoutes, localAPIKey, keepAliveEnabled
+        case port, bindIPv6Loopback, allowLANAccess, mdnsEnabled, mdnsName, compatibleRoutes, modelListing, localAPIKey, apiKeys, keepAliveEnabled
         case sseKeepaliveEnabled, tunnelPreHeaderKeepaliveEnabled, cloudflareTunnelEnabled, cloudflareTunnelConnections
         case keepAliveMode, hasAcceptedLocationKeepAliveDisclosure
-        case upstreamProxyHint, rawCaptureEnabled
+        case upstreamProxyHint, rawCaptureEnabled, keepReceiving
         case retainInvocationHistory, invocationMaxStorageMB, invocationRetentionDays
         case retainRuntimeLogs, runtimeLogMaxStorageMB, runtimeLogRetentionDays
         case rawCaptureMaxStorageMB, rawCaptureRetentionHours
         case routingStrategy, maxActiveWebViews, signerMode
-        case autoRetryEnabled, autoRetryCount, autoRetryIntervalMilliseconds
+        case retryPolicy, autoRetryEnabled, autoRetryCount, autoRetryIntervalMilliseconds
         case appearanceMode
     }
 
@@ -236,6 +276,9 @@ struct ProxyConfig: Codable, Equatable, Sendable {
         port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 18080
         bindIPv6Loopback = try c.decodeIfPresent(Bool.self, forKey: .bindIPv6Loopback) ?? true
         allowLANAccess = try c.decodeIfPresent(Bool.self, forKey: .allowLANAccess) ?? false
+        mdnsEnabled = try c.decodeIfPresent(Bool.self, forKey: .mdnsEnabled) ?? false
+        mdnsName = try c.decodeIfPresent(String.self, forKey: .mdnsName).flatMap(LANName.normalize)
+        modelListing = (try? c.decode(ModelListing.self, forKey: .modelListing)) ?? ModelListing()
         compatibleRoutes = try c.decodeIfPresent(Bool.self, forKey: .compatibleRoutes) ?? Self.default.compatibleRoutes
         sseKeepaliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .sseKeepaliveEnabled) ?? Self.default.sseKeepaliveEnabled
         tunnelPreHeaderKeepaliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .tunnelPreHeaderKeepaliveEnabled) ?? Self.default.tunnelPreHeaderKeepaliveEnabled
@@ -243,6 +286,16 @@ struct ProxyConfig: Codable, Equatable, Sendable {
         let rawConnections = try c.decodeIfPresent(Int.self, forKey: .cloudflareTunnelConnections) ?? Self.default.cloudflareTunnelConnections
         cloudflareTunnelConnections = min(Self.cloudflareTunnelConnectionsRange.upperBound, max(Self.cloudflareTunnelConnectionsRange.lowerBound, rawConnections))
         localAPIKey = LocalAPIKey.normalized(try c.decodeIfPresent(String.self, forKey: .localAPIKey) ?? "")
+        if c.contains(.apiKeys) {
+            let keys = try c.decode([LocalAccessKey].self, forKey: .apiKeys)
+            if !keys.isEmpty {
+                guard LocalAccessKey.problem(keys, required: true) == nil else {
+                    throw DecodingError.dataCorruptedError(forKey: .apiKeys, in: c, debugDescription: "API Key 配置无效")
+                }
+                apiKeys = keys
+                localAPIKey = keys.first(where: \.enabled)?.value ?? ""
+            }
+        }
         keepAliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? Self.default.keepAliveEnabled
         keepAliveMode = (try? c.decode(String.self, forKey: .keepAliveMode))
             .flatMap(KeepAliveMode.init(rawValue:)) ?? Self.default.keepAliveMode
@@ -255,16 +308,19 @@ struct ProxyConfig: Codable, Equatable, Sendable {
         retainRuntimeLogs = try c.decodeIfPresent(Bool.self, forKey: .retainRuntimeLogs) ?? Self.default.retainRuntimeLogs
         runtimeLogMaxStorageMB = try c.decodeIfPresent(Int.self, forKey: .runtimeLogMaxStorageMB) ?? Self.default.runtimeLogMaxStorageMB
         runtimeLogRetentionDays = try c.decodeIfPresent(Int.self, forKey: .runtimeLogRetentionDays) ?? Self.default.runtimeLogRetentionDays
+        keepReceiving = try c.decodeIfPresent(Bool.self, forKey: .keepReceiving) ?? false
         rawCaptureEnabled = try c.decodeIfPresent(Bool.self, forKey: .rawCaptureEnabled) ?? false
         rawCaptureMaxStorageMB = try c.decodeIfPresent(Int.self, forKey: .rawCaptureMaxStorageMB) ?? Self.default.rawCaptureMaxStorageMB
         rawCaptureRetentionHours = try c.decodeIfPresent(Int.self, forKey: .rawCaptureRetentionHours) ?? Self.default.rawCaptureRetentionHours
         routingStrategy = (try? c.decode(String.self, forKey: .routingStrategy))
             .flatMap(RoutingStrategy.init(rawValue:)) ?? Self.default.routingStrategy
-        autoRetryEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoRetryEnabled) ?? Self.default.autoRetryEnabled
-        let retries = try c.decodeIfPresent(Int.self, forKey: .autoRetryCount) ?? Self.default.autoRetryCount
+        retryPolicy = try c.decodeIfPresent(RetryPolicy.self, forKey: .retryPolicy) ?? RetryPolicy()
+        retryPolicy.normalize()
+        autoRetryEnabled = (try? c.decode(Bool.self, forKey: .autoRetryEnabled)) ?? Self.default.autoRetryEnabled
+        let retries = (try? c.decode(Int.self, forKey: .autoRetryCount)) ?? Self.default.autoRetryCount
         autoRetryCount = min(Self.autoRetryCountRange.upperBound, max(Self.autoRetryCountRange.lowerBound, retries))
 
-        let delay = try c.decodeIfPresent(Int.self, forKey: .autoRetryIntervalMilliseconds) ?? Self.default.autoRetryIntervalMilliseconds
+        let delay = (try? c.decode(Int.self, forKey: .autoRetryIntervalMilliseconds)) ?? Self.default.autoRetryIntervalMilliseconds
         let delayRange = Self.autoRetryIntervalMillisecondsRange
         autoRetryIntervalMilliseconds = min(delayRange.upperBound, max(delayRange.lowerBound, delay))
         let savedWebViews = try c.decodeIfPresent(Int.self, forKey: .maxActiveWebViews) ?? 2
@@ -285,6 +341,8 @@ struct AuthCookieRecord: Codable, Equatable, Identifiable, Sendable {
     let expiresAt: TimeInterval?
     let isSecure: Bool
     let isHTTPOnly: Bool
+    // Older snapshots never recorded host-only scope. Preserve their existing semantics.
+    let hostOnly: Bool?
 
     private func isExpired(at now: Date) -> Bool {
         guard let expiresAt else { return false }
@@ -321,7 +379,8 @@ struct AuthCookieRecord: Codable, Equatable, Identifiable, Sendable {
         path: String = "/",
         expiresAt: TimeInterval? = nil,
         isSecure: Bool = true,
-        isHTTPOnly: Bool = false
+        isHTTPOnly: Bool = false,
+        hostOnly: Bool? = nil
     ) {
         self.name = name
         self.value = value
@@ -330,6 +389,7 @@ struct AuthCookieRecord: Codable, Equatable, Identifiable, Sendable {
         self.expiresAt = expiresAt
         self.isSecure = isSecure
         self.isHTTPOnly = isHTTPOnly
+        self.hostOnly = hostOnly
     }
 
     init(httpCookie: HTTPCookie) {
@@ -340,6 +400,7 @@ struct AuthCookieRecord: Codable, Equatable, Identifiable, Sendable {
         self.expiresAt = httpCookie.expiresDate?.timeIntervalSince1970
         self.isSecure = httpCookie.isSecure
         self.isHTTPOnly = httpCookie.isHTTPOnly
+        self.hostOnly = nil
     }
 }
 
@@ -349,11 +410,13 @@ struct StoredSession: Codable, Equatable, Sendable {
     var authUserIndex: String = "0"
     var email: String = ""
     var templateHeaders: [String: String] = [:]
+    // Absent on legacy sessions and headers captured by the full-page signer.
+    var waaMetadata: WAAMetadataStatus?
     var accountTier: AccountTier = .unknown
     var updatedAt: Date?
 
     enum CodingKeys: String, CodingKey {
-        case cookies, apiKey, authUserIndex, email, templateHeaders, accountTier, updatedAt
+        case cookies, apiKey, authUserIndex, email, templateHeaders, waaMetadata, accountTier, updatedAt
     }
 
     init() {}
@@ -365,6 +428,7 @@ struct StoredSession: Codable, Equatable, Sendable {
         authUserIndex = try c.decodeIfPresent(String.self, forKey: .authUserIndex) ?? "0"
         email = try c.decodeIfPresent(String.self, forKey: .email) ?? ""
         templateHeaders = try c.decodeIfPresent([String: String].self, forKey: .templateHeaders) ?? [:]
+        waaMetadata = try? c.decode(WAAMetadataStatus.self, forKey: .waaMetadata)
         accountTier = (try? c.decode(String.self, forKey: .accountTier))
             .map(AccountTier.init(rawOrLegacy:)) ?? .unknown
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
@@ -382,10 +446,15 @@ struct StoredSession: Codable, Equatable, Sendable {
 
     var hasSAPISID: Bool { sapisidValues != nil }
 
+    func hasEstablishedIdentityChange(index: String, mail: String) -> Bool {
+        let changedEmail = !email.isEmpty && !mail.isEmpty && email.caseInsensitiveCompare(mail) != .orderedSame
+        // A newly imported login may discover its index and email for the first time.
+        let established = !email.isEmpty || authUserIndex != "0" || waaMetadata != nil || hasWAAContext
+        return changedEmail || (established && index != authUserIndex)
+    }
+
     func invalidatesCredentialRevision(comparedTo previous: StoredSession) -> Bool {
-        let changedEmail = !previous.email.isEmpty && !email.isEmpty
-            && previous.email.caseInsensitiveCompare(email) != .orderedSame
-        return changedEmail || (previous.hasSAPISID && !hasSAPISID)
+        previous.hasEstablishedIdentityChange(index: authUserIndex, mail: email) || (previous.hasSAPISID && !hasSAPISID)
     }
 
     mutating func replaceLoginCookies(_ records: [AuthCookieRecord], authUserIndex: UInt?, email: String? = nil) {
@@ -420,7 +489,7 @@ struct StoredSession: Codable, Equatable, Sendable {
             let dom = cookie.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !dom.isEmpty else { return false }
             let base = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
-            guard host == base || host.hasSuffix("." + base) else { return false }
+            guard host == base || (cookie.hostOnly != true && host.hasSuffix("." + base)) else { return false }
             let cookiePath = Self.normalizedCookiePath(cookie.path)
             return Self.pathMatches(cookiePath: cookiePath, requestPath: requestPath)
         }
@@ -527,6 +596,7 @@ struct StoredSession: Codable, Equatable, Sendable {
 }
 
 struct CooldownEntry: Codable, Equatable, Sendable {
+    var daily: Bool { reason.contains("日请求") || reason.lowercased().contains("日 token") }
     let until: Date
     let reason: String
 }
@@ -537,6 +607,9 @@ struct AccountProfile: Identifiable, Codable, Equatable, Sendable {
     var isEnabled: Bool = true
     var session: StoredSession = StoredSession()
     var modelCatalogRevision: UUID?
+    // Older accounts use their stable account ID as the WebKit store ID.
+    var webDataStoreID: UUID?
+    var websiteIdentifier: UUID { webDataStoreID ?? id }
     var cooldowns: [String: CooldownEntry] = [:]
     var cooldownClearedAt: Date?
     var lastUsedAt: Date?
@@ -546,12 +619,13 @@ struct AccountProfile: Identifiable, Codable, Equatable, Sendable {
     var loginRequired: Bool?
 
     var hasUsableLogin: Bool { session.hasSAPISID && loginRequired != true }
+    var canLoadCatalog: Bool { isEnabled && hasUsableLogin && verificationRequiredMessage == nil }
 
-    mutating func resetLoginRestrictions() {
+    mutating func resetLoginRestrictions(at date: Date = Date()) {
         loginRequired = nil
         verificationRequiredMessage = nil
         cooldowns.removeAll()
-        cooldownClearedAt = Date()
+        cooldownClearedAt = date
     }
 
     func activeCooldown(for upstreamModel: String, now: Date = Date()) -> CooldownEntry? {
@@ -598,7 +672,7 @@ struct AccountProfile: Identifiable, Codable, Equatable, Sendable {
 
 extension AccountProfile {
     private enum CodingKeys: String, CodingKey {
-        case id, label, isEnabled, session, modelCatalogRevision
+        case id, label, isEnabled, session, modelCatalogRevision, webDataStoreID
         case cooldowns, cooldownClearedAt, lastUsedAt, successCount, failureCount, verificationRequiredMessage, loginRequired
     }
 
@@ -609,6 +683,7 @@ extension AccountProfile {
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         session = try c.decodeIfPresent(StoredSession.self, forKey: .session) ?? StoredSession()
         modelCatalogRevision = try c.decodeIfPresent(UUID.self, forKey: .modelCatalogRevision)
+        webDataStoreID = try c.decodeIfPresent(UUID.self, forKey: .webDataStoreID)
         cooldowns = try c.decodeIfPresent([String: CooldownEntry].self, forKey: .cooldowns) ?? [:]
         cooldownClearedAt = try c.decodeIfPresent(Date.self, forKey: .cooldownClearedAt)
         lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt)
@@ -622,6 +697,25 @@ extension AccountProfile {
 struct AccountPoolState: Codable, Equatable, Sendable {
     var accounts: [AccountProfile] = []
     var regionPauseMessage: String?
+    var pendingWebsiteDeletes: Set<UUID> = []
+
+    var unusedWebsiteStores: Set<UUID> {
+        pendingWebsiteDeletes.subtracting(accounts.map(\.websiteIdentifier))
+    }
+
+    mutating func replaceSession(for id: UUID, with session: StoredSession, revision: UUID, store: UUID, at date: Date) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        pendingWebsiteDeletes.insert(accounts[index].websiteIdentifier)
+        accounts[index].webDataStoreID = store
+        accounts[index].modelCatalogRevision = revision
+        accounts[index].session = session
+        accounts[index].resetLoginRestrictions(at: date)
+    }
+
+    mutating func removeAccount(id: UUID) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        pendingWebsiteDeletes.insert(accounts.remove(at: index).websiteIdentifier)
+    }
 
     @discardableResult
     mutating func moveAccounts(from indices: IndexSet, to destination: Int) -> Bool {
@@ -639,21 +733,24 @@ struct AccountPoolState: Codable, Equatable, Sendable {
 
 extension AccountPoolState {
     private enum CodingKeys: String, CodingKey {
-        case accounts, regionPauseMessage
+        case accounts, regionPauseMessage, pendingWebsiteDeletes
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         accounts = try c.decodeIfPresent([AccountProfile].self, forKey: .accounts) ?? []
         regionPauseMessage = try c.decodeIfPresent(String.self, forKey: .regionPauseMessage)
+        pendingWebsiteDeletes = try c.decodeIfPresent(Set<UUID>.self, forKey: .pendingWebsiteDeletes) ?? []
     }
 }
 
 struct ModelTierPolicy: Hashable, Sendable {
     let minimumTier: AccountTier?
     let requiresPaidPlan: Bool
+    var thinkingLevels: [String]? = nil
 
-    func allows(tier: AccountTier) -> Bool {
+    func allows(tier: AccountTier, thinkingLevel: String? = nil) -> Bool {
+        if let thinkingLevel, let thinkingLevels, !thinkingLevels.contains(thinkingLevel) { return false }
         guard tier != .unknown else { return true }
         if requiresPaidPlan && tier.isTrial { return false }
         guard let minimumTier else { return true }
@@ -678,13 +775,26 @@ struct PlaygroundModelSpec: Identifiable, Hashable, Sendable {
     let displayModel: String
     let upstreamModel: String
     let thinkingLevel: String?
+    var googleSearch = false
     var catalogAccountIDs: Set<UUID> = []
+    var knownCatalogIDs: Set<UUID> = []
     var minimumTier: AccountTier? = nil
     var requiresPaidPlan: Bool = false
     var accountPolicies: [UUID: ModelTierPolicy] = [:]
     var defaultOutputTokenLimit: Int64?
     var continuedOutputTokenLimit: Int64?
     var supportedThinkingLevels: [String]?
+    var defaultThinkingLevel: String?
+    var wireCapabilities: Set<Int>?
+    var defaultTemperature: Double?
+    var defaultTopP: Double?
+    var defaultTopK: Int?
+
+    var resolvedDefaultThinkingLevel: String? {
+        let supported = effectiveThinkingLevels
+        if let defaultThinkingLevel, supported.contains(defaultThinkingLevel) { return defaultThinkingLevel }
+        return PlaygroundModelCatalog.fallbackThinkingDefault(for: upstreamModel).flatMap { supported.contains($0) ? $0 : nil }
+    }
 
     var defaultPolicy: ModelTierPolicy {
         ModelTierPolicy(minimumTier: minimumTier, requiresPaidPlan: requiresPaidPlan)
@@ -695,7 +805,15 @@ struct PlaygroundModelSpec: Identifiable, Hashable, Sendable {
     }
 
     func allows(_ account: AccountProfile) -> Bool {
-        policy(for: account.id).allows(tier: account.session.accountTier)
+        let tier = account.session.accountTier
+        if let own = accountPolicies[account.id] { return own.allows(tier: tier, thinkingLevel: thinkingLevel) }
+        if PlaygroundModelCatalog.baseModels.contains(where: { $0.upstreamModel == upstreamModel }) {
+            if let thinkingLevel, !PlaygroundModelCatalog.supportsThinkingVariant(thinkingLevel, for: upstreamModel) { return false }
+            let builtIn = ModelTierPolicy(minimumTier: PlaygroundModelCatalog.builtInMinimumTier(for: upstreamModel),
+                                          requiresPaidPlan: PlaygroundModelCatalog.builtInRequiresPaidPlan(for: upstreamModel))
+            return defaultPolicy.allows(tier: tier) && builtIn.allows(tier: tier)
+        }
+        return !knownCatalogIDs.contains(account.id) && defaultPolicy.allows(tier: tier)
     }
 
     func allows(tier: AccountTier) -> Bool {
@@ -724,6 +842,17 @@ struct PlaygroundModelSpec: Identifiable, Hashable, Sendable {
         effectiveThinkingLevels.contains(level.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
     }
 
+    func thinkingLevel(forBudget budget: Int) -> String? {
+        if budget < 0 { return resolvedDefaultThinkingLevel }
+        let supported = effectiveThinkingLevels
+        // Round budgets down across gaps without changing explicit level handling.
+        // MAX is an intent, not a wire code.
+        let target = PlaygroundModelCatalog.thinkingBudgetTarget(budget, for: upstreamModel)
+        if target == "MAX" { return supported.last }
+        guard let rank = PlaygroundModelCatalog.thinkingLevelRank(target) else { return nil }
+        return supported.last { (PlaygroundModelCatalog.thinkingLevelRank($0) ?? Int.max) <= rank } ?? supported.first
+    }
+
     func clampThinkingLevel(_ level: String) -> String? {
         let supported = effectiveThinkingLevels
         guard !supported.isEmpty else { return nil }
@@ -743,23 +872,27 @@ struct PlaygroundModelSpec: Identifiable, Hashable, Sendable {
 enum PlaygroundModelCatalog {
     struct BaseSpec: Identifiable, Hashable, Sendable {
         var id: String { displayModel }
-        let displayModel: String
+        var displayModel: String { "pg-" + upstreamModel }
         let upstreamModel: String
-        let baseModelID: Int
+        let title: String
+        let inputLimit: Int64
         var thinkingLevels: [String] { PlaygroundModelCatalog.fallbackThinkingLevels(for: upstreamModel) }
     }
 
     static let baseModels: [BaseSpec] = [
-        BaseSpec(displayModel: "pg-gemini-3-flash-preview", upstreamModel: "gemini-3-flash-preview", baseModelID: 3001),
-        BaseSpec(displayModel: "pg-gemini-3.1-flash-lite", upstreamModel: "gemini-3.1-flash-lite", baseModelID: 3002),
-        BaseSpec(displayModel: "pg-gemini-3.1-pro-preview", upstreamModel: "gemini-3.1-pro-preview", baseModelID: 3003),
-        BaseSpec(displayModel: "pg-gemini-3.5-flash-lite", upstreamModel: "gemini-3.5-flash-lite", baseModelID: 3005),
-        BaseSpec(displayModel: "pg-gemini-3.6-flash", upstreamModel: "gemini-3.6-flash", baseModelID: 3006),
-        BaseSpec(displayModel: "pg-gemini-3.8-flash", upstreamModel: "gemini-3.8-flash", baseModelID: 3008),
-        BaseSpec(displayModel: "pg-gemini-4-carbon", upstreamModel: "gemini-4-carbon", baseModelID: 3010),
-        BaseSpec(displayModel: "pg-gemini-4-hydrogen", upstreamModel: "gemini-4-hydrogen", baseModelID: 3011),
-        BaseSpec(displayModel: "pg-gemini-4-neon", upstreamModel: "gemini-4-neon", baseModelID: 3012),
-        BaseSpec(displayModel: "pg-gemini-helium", upstreamModel: "gemini-helium", baseModelID: 3013)
+        BaseSpec(upstreamModel: "gemini-4-neon", title: "Gemini 4 Neon", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-helium", title: "Gemini Helium", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-4-hydrogen", title: "Gemini 4 Hydrogen", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-4-carbon", title: "Gemini 4 Carbon", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-3.8-flash", title: "Gemini 3.8 Flash", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-3.5-flash-lite", title: "Gemini 3.5 Flash Lite", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-3.1-pro-preview", title: "Gemini 3.1 Pro Preview", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-3.6-flash", title: "Gemini 3.6 Flash", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-3.1-flash-lite", title: "Gemini 3.1 Flash Lite", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-3-flash-preview", title: "Gemini 3 Flash Preview", inputLimit: 1_048_576),
+        BaseSpec(upstreamModel: "gemini-robotics-er-2-preview", title: "Gemini Robotics-ER 2 Preview", inputLimit: 131_072),
+        BaseSpec(upstreamModel: "gemma-4-26b-a4b-it", title: "Gemma 4 26B A4B IT", inputLimit: 262_144),
+        BaseSpec(upstreamModel: "gemma-4-31b-it", title: "Gemma 4 31B IT", inputLimit: 262_144),
     ]
 
     static let thinkingSuffixes: [(suffix: String, level: String)] = [
@@ -769,6 +902,29 @@ enum PlaygroundModelCatalog {
         ("-high", "HIGH"),
         ("-xhigh", "XHIGH")
     ]
+
+    // Only used for level-only models. Flash is the fallback profile.
+    static func thinkingBudgetTarget(_ budget: Int, for model: String) -> String {
+        if model == "gemma-4-26b-a4b-it" || model == "gemma-4-31b-it" {
+            return budget <= 1024 ? "MINIMAL" : "HIGH"
+        }
+        let (minimalMax, lowMax, mediumMax): (Int, Int, Int)
+        if model == "gemini-3.1-pro-preview" {
+            (minimalMax, lowMax, mediumMax) = (0, 1000, 10_000)
+        } else if model.hasSuffix("-flash-lite") || model.contains("-flash-lite-") {
+            (minimalMax, lowMax, mediumMax) = (128, 1000, 6000)
+        } else {
+            (minimalMax, lowMax, mediumMax) = (100, 3500, 10_000)
+        }
+        return switch budget {
+        case ...minimalMax: "MINIMAL"
+        case ...lowMax: "LOW"
+        case ...mediumMax: "MEDIUM"
+        case ...20_000: "HIGH"
+        case ...40_000: "XHIGH"
+        default: "MAX"
+        }
+    }
 
     static func thinkingLevelRank(_ level: String) -> Int? {
         switch level.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
@@ -782,6 +938,27 @@ enum PlaygroundModelCatalog {
         }
     }
 
+    // AI Studio ListModels, 1224. Only use these for a missing or invalid live default.
+    static func fallbackThinkingDefault(for model: String) -> String? {
+        switch model {
+        case "gemini-4-neon", "gemini-helium", "gemini-4-hydrogen", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-robotics-er-2-preview", "gemma-4-26b-a4b-it", "gemma-4-31b-it": return "HIGH"
+        case "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.6-flash": return "MEDIUM"
+        case "gemini-3.5-flash-lite", "gemini-3.1-flash-lite": return "MINIMAL"
+        default: return nil
+        }
+    }
+
+    static func fallbackCapabilities(for model: String) -> Set<Int> {
+        guard fallbackThinkingDefault(for: model) != nil else { return [] }
+        var codes: Set<Int> = [52]
+        if !model.hasPrefix("gemma-") {
+            codes.insert(108)
+            if !model.hasSuffix("-flash-lite") { codes.insert(18) }
+        }
+        if fallbackContinuationLimit(for: model) != nil { codes.insert(110) }
+        return codes
+    }
+
     static func fallbackThinkingLevels(for upstreamModel: String) -> [String] {
         let lower = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
@@ -789,7 +966,9 @@ enum PlaygroundModelCatalog {
             return ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
         case "gemini-4-hydrogen", "gemini-4-neon":
             return ["LOW", "MEDIUM", "HIGH", "XHIGH"]
-        case "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash":
+        case "gemma-4-26b-a4b-it", "gemma-4-31b-it":
+            return ["MINIMAL", "HIGH"]
+        case "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-robotics-er-2-preview":
             return ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
         default:
             if lower.hasPrefix("gemini-3") || lower.hasPrefix("gemini-4") {
@@ -817,6 +996,7 @@ enum PlaygroundModelCatalog {
         let baseName: String
         let upstreamModel: String
         let thinkingLevel: String?
+        let googleSearch: Bool
     }
 
     static func isExcludedAlias(_ upstreamModel: String) -> Bool {
@@ -840,21 +1020,30 @@ enum PlaygroundModelCatalog {
         }
         guard !name.isEmpty else { return nil }
 
-        let originalDisplay = name
-        var thinkingLevel: String?
-        for item in thinkingSuffixes where name.hasSuffix(item.suffix) {
-            thinkingLevel = item.level
-            name = String(name.dropLast(item.suffix.count))
-            break
+        var search = false
+        var thinking: (suffix: String, level: String)?
+        while true {
+            if name.hasSuffix("-search") {
+                guard !search else { return nil }
+                search = true
+                name.removeLast("-search".count)
+            } else if let item = thinkingSuffixes.first(where: { name.hasSuffix($0.suffix) }) {
+                guard thinking == nil else { return nil }
+                thinking = item
+                name.removeLast(item.suffix.count)
+            } else {
+                break
+            }
         }
 
         let upstreamModel = name.hasPrefix("pg-") ? String(name.dropFirst(3)) : name
         guard !upstreamModel.isEmpty else { return nil }
         return ParsedModelName(
-            displayModel: originalDisplay,
+            displayModel: name + (search ? "-search" : "") + (thinking?.suffix ?? ""),
             baseName: name,
             upstreamModel: upstreamModel,
-            thinkingLevel: thinkingLevel
+            thinkingLevel: thinking?.level,
+            googleSearch: search
         )
     }
 
@@ -892,16 +1081,23 @@ enum PlaygroundModelCatalog {
             displayModel: parsed.displayModel,
             upstreamModel: parsed.upstreamModel,
             thinkingLevel: parsed.thinkingLevel,
+            googleSearch: parsed.googleSearch,
             minimumTier: model.minimumTier,
             requiresPaidPlan: model.requiresPaidPlan,
-            defaultOutputTokenLimit: model.outputTokenLimit,
+            defaultOutputTokenLimit: model.resolvedOutputTokenLimit,
             continuedOutputTokenLimit: model.continuedOutputTokenLimit,
-            supportedThinkingLevels: model.effectiveThinkingLevels
+            supportedThinkingLevels: model.effectiveThinkingLevels,
+            defaultThinkingLevel: model.defaultThinkingLevel,
+            wireCapabilities: model.wireCapabilities,
+            defaultTemperature: model.defaultTemperature,
+            defaultTopP: model.defaultTopP,
+            defaultTopK: model.defaultTopK
         )
     }
 
     static func resolve(_ rawName: String, discoveredEntries: [PlaygroundCatalogEntry]) -> PlaygroundModelSpec? {
         guard let parsed = parseModelName(rawName), !isExcludedAlias(parsed.upstreamModel) else { return nil }
+        let known = discoveredEntries.reduce(into: Set<UUID>()) { $0.formUnion($1.accountPolicies.keys) }
         if let entry = discoveredEntries.first(where: { $0.model.upstreamModel == parsed.upstreamModel }) {
             if entry.requiredTier != nil, !isBuiltInModelName(parsed.baseName) {
                 return nil
@@ -913,16 +1109,25 @@ enum PlaygroundModelCatalog {
                 displayModel: parsed.displayModel,
                 upstreamModel: parsed.upstreamModel,
                 thinkingLevel: parsed.thinkingLevel,
+                googleSearch: parsed.googleSearch,
                 catalogAccountIDs: entry.requiredTier == nil ? entry.accountIDs : [],
+                knownCatalogIDs: known,
                 minimumTier: entry.requiredTier ?? entry.model.minimumTier,
                 requiresPaidPlan: entry.model.requiresPaidPlan,
                 accountPolicies: entry.accountPolicies,
-                defaultOutputTokenLimit: entry.model.outputTokenLimit,
+                defaultOutputTokenLimit: entry.model.resolvedOutputTokenLimit,
                 continuedOutputTokenLimit: entry.model.continuedOutputTokenLimit,
-                supportedThinkingLevels: entry.model.effectiveThinkingLevels
+                supportedThinkingLevels: entry.model.effectiveThinkingLevels,
+                defaultThinkingLevel: entry.model.defaultThinkingLevel,
+                wireCapabilities: entry.model.wireCapabilities,
+                defaultTemperature: entry.model.defaultTemperature,
+                defaultTopP: entry.model.defaultTopP,
+                defaultTopK: entry.model.defaultTopK
             )
         }
-        return resolve(rawName)
+        guard var builtIn = resolve(rawName) else { return nil }
+        builtIn.knownCatalogIDs = known
+        return builtIn
     }
 
     static func resolve(_ rawName: String, availableModels: Set<String>? = nil) -> PlaygroundModelSpec? {
@@ -936,23 +1141,31 @@ enum PlaygroundModelCatalog {
             return nil
         }
 
-        let fallbackLimits = fallbackContinuationLimits(for: parsed.upstreamModel)
         return PlaygroundModelSpec(
             displayModel: parsed.displayModel,
             upstreamModel: parsed.upstreamModel,
             thinkingLevel: parsed.thinkingLevel,
+            googleSearch: parsed.googleSearch,
             minimumTier: builtInMinimumTier(for: parsed.upstreamModel),
             requiresPaidPlan: builtInRequiresPaidPlan(for: parsed.upstreamModel),
-            defaultOutputTokenLimit: fallbackLimits?.defaultLimit,
-            continuedOutputTokenLimit: fallbackLimits?.totalLimit,
-            supportedThinkingLevels: fallbackThinkingLevels(for: parsed.upstreamModel)
+            defaultOutputTokenLimit: fallbackOutputTokenLimit(for: parsed.upstreamModel),
+            continuedOutputTokenLimit: fallbackContinuationLimit(for: parsed.upstreamModel),
+            supportedThinkingLevels: fallbackThinkingLevels(for: parsed.upstreamModel),
+            defaultThinkingLevel: fallbackThinkingDefault(for: parsed.upstreamModel)
         )
     }
 
-    private static func fallbackContinuationLimits(for model: String) -> (defaultLimit: Int64, totalLimit: Int64)? {
+    static func fallbackOutputTokenLimit(for model: String) -> Int64? {
         switch model {
-        case "gemini-4-carbon": return (32_768, 1_048_576)
-        case "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium": return (65_536, 1_048_576)
+        case "gemini-4-carbon", "gemma-4-26b-a4b-it", "gemma-4-31b-it": return 32_768
+        case "gemini-robotics-er-2-preview": return 65_536
+        default: return baseModels.contains { $0.upstreamModel == model } ? 65_536 : nil
+        }
+    }
+
+    private static func fallbackContinuationLimit(for model: String) -> Int64? {
+        switch model {
+        case "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium": return 1_048_576
         default: return nil
         }
     }
@@ -978,7 +1191,9 @@ enum PlaygroundModelCatalog {
 
 enum APIProtocolKind: String, Codable, Sendable {
     case openAI = "OpenAI"
+    case responses = "Responses"
     case gemini = "Gemini"
+    case interactions = "Interactions"
     case debug = "Debug"
 }
 

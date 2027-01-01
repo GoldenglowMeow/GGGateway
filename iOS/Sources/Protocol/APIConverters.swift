@@ -6,42 +6,89 @@ final class ThoughtSignatureCache: @unchecked Sendable {
     static let shared = ThoughtSignatureCache()
     static let functionCallFallbackSignature = "context_engineering_is_the_way_to_go"
 
+    private struct Key: Hashable {
+        let model: String
+        let callID: String
+    }
+
     private struct Entry {
         let signature: String
         let expiresAt: Date
+        var lastAccess: UInt64
     }
 
     private let lock = NSLock()
-    private var entries: [String: Entry] = [:]
-    private let ttl: TimeInterval = 2 * 3600
+    private var entries: [Key: Entry] = [:]
+    private var nextExpiry = Date.distantFuture
+    private var access: UInt64 = 0
+    private var retainedBytes = 0
+    private let byteLimit: Int
+    private static let capacity = 512
+    private static let ttl: TimeInterval = 2 * 3600
 
-    init() {}
+    init(byteLimit: Int = 32 * 1024 * 1024) {
+        self.byteLimit = byteLimit
+    }
 
-    func set(upstreamModel: String, toolCallID: String, signature: String) {
+    // Called with the lock held. Most lookups never have to scan the table.
+    private func expireIfNeeded(at now: Date) {
+        guard now >= nextExpiry else { return }
+        entries = entries.filter { $0.value.expiresAt > now }
+        retainedBytes = entries.values.reduce(0) { $0 + $1.signature.utf8.count }
+        nextExpiry = entries.values.map(\.expiresAt).min() ?? .distantFuture
+    }
+
+    func set(upstreamModel: String, toolCallID: String, signature: String, now: Date = Date()) {
         let m = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = toolCallID.trimmingCharacters(in: .whitespacesAndNewlines)
         let sig = signature.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !m.isEmpty, !id.isEmpty, !sig.isEmpty else { return }
 
-        lock.lock()
-        entries["pg/\(m):\(id)"] = Entry(signature: sig, expiresAt: Date().addingTimeInterval(ttl))
-        lock.unlock()
+        let key = Key(model: m, callID: id)
+        lock.withLock {
+            expireIfNeeded(at: now)
+            retainedBytes -= entries.removeValue(forKey: key)?.signature.utf8.count ?? 0
+            retainedBytes += sig.utf8.count
+            // Evict only previous entries. Even a signature larger than the
+            // entire soft budget must be available for the next tool turn.
+            while entries.count >= Self.capacity || retainedBytes > byteLimit {
+                guard let oldest = entries.min(by: { $0.value.lastAccess < $1.value.lastAccess }) else { break }
+                retainedBytes -= oldest.value.signature.utf8.count
+                entries.removeValue(forKey: oldest.key)
+            }
+            access &+= 1
+            let expires = now.addingTimeInterval(Self.ttl)
+            entries[key] = Entry(signature: sig, expiresAt: expires, lastAccess: access)
+            nextExpiry = min(nextExpiry, expires)
+        }
     }
 
-    func get(upstreamModel: String, toolCallID: String) -> String? {
+    // Publish only successfully delivered calls. Never hold both cache locks.
+    func commit(to destination: ThoughtSignatureCache) {
+        let staged = lock.withLock {
+            let staged = entries.sorted { $0.value.lastAccess < $1.value.lastAccess }
+            entries.removeAll()
+            retainedBytes = 0
+            nextExpiry = .distantFuture
+            return staged
+        }
+        for (key, entry) in staged {
+            destination.set(upstreamModel: key.model, toolCallID: key.callID, signature: entry.signature)
+        }
+    }
+
+    func get(upstreamModel: String, toolCallID: String, now: Date = Date()) -> String? {
         let m = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = toolCallID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !m.isEmpty, !id.isEmpty else { return nil }
-        let key = "pg/\(m):\(id)"
-
-        lock.lock()
-        defer { lock.unlock() }
-        guard let entry = entries[key] else { return nil }
-        if Date() > entry.expiresAt {
-            entries.removeValue(forKey: key)
-            return nil
+        let key = Key(model: m, callID: id)
+        return lock.withLock {
+            expireIfNeeded(at: now)
+            guard let entry = entries[key] else { return nil }
+            access &+= 1
+            entries[key]?.lastAccess = access
+            return entry.signature
         }
-        return entry.signature
     }
 
     static func requiresFunctionCallSignature(upstreamModel: String, supportedThinkingLevels: [String]? = nil) -> Bool {
@@ -69,42 +116,125 @@ enum GeminiToolSchemaCleaner {
         "$schema", "$defs", "definitions", "$id", "$comment", "strict",
         "additionalItems", "additionalProperties", "contains", "patternProperties",
         "dependencies", "propertyNames", "if", "then", "else",
-        "contentEncoding", "contentMediaType", "example", "examples",
+        "contentEncoding", "contentMediaType", "examples",
         "readOnly", "writeOnly", "title", "const"
     ]
 
-    static func clean(_ value: JSONValue) -> JSONValue {
-        var defs: [String: JSONValue] = [:]
-        collectDefs(value, depth: 0, into: &defs)
-        var remaining = maxExpandedNodes
-        return cleanNode(value, depth: 0, defs: defs, visited: [], remaining: &remaining)
+    static func parameters(_ fields: [String: JSONValue]) -> JSONValue? {
+        for key in ["parameters", "parametersJsonSchema", "parameters_json_schema"] {
+            if let value = fields[key], value.objectValue?.isEmpty == false { return value }
+        }
+        return nil
     }
 
-    private static func collectDefs(_ value: JSONValue, depth: Int, into defs: inout [String: JSONValue]) {
-        guard depth <= maxDepth else { return }
+    static func clean(_ value: JSONValue, tool: Bool = false) -> JSONValue {
+        var remaining = maxExpandedNodes
+        return cleanNode(value, depth: 0, root: value, visited: [], remaining: &remaining, tool: tool)
+    }
+
+    private static func resolve(_ pointer: String, in root: JSONValue) -> JSONValue? {
+        guard pointer.hasPrefix("#/") else { return nil }
+        var node = root
+        for token in pointer.dropFirst(2).split(separator: "/", omittingEmptySubsequences: false) {
+            let key = token.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+            switch node {
+            case .object(let fields):
+                guard let next = fields[key] else { return nil }
+                node = next
+            case .array(let items):
+                guard let index = Int(key), String(index) == key, items.indices.contains(index) else { return nil }
+                node = items[index]
+            default:
+                return nil
+            }
+        }
+        return node.objectValue == nil ? nil : node
+    }
+
+    static func literalType(_ value: JSONValue) -> String {
         switch value {
-        case .object(let obj):
-            for key in ["$defs", "definitions"] {
-                if case .object(let defMap)? = obj[key] {
-                    for (name, defVal) in defMap where defs[name] == nil {
-                        defs[name] = defVal
-                    }
+        case .bool: return "BOOLEAN"
+        case .string: return "STRING"
+        case .int, .uint, .double: return value.int64Value == nil ? "NUMBER" : "INTEGER"
+        case .object: return "OBJECT"
+        case .array: return "ARRAY"
+        case .null: return "NULL"
+        }
+    }
+
+    // Nested examples may not reach the model. Keep the caller's own example.
+    private static func describeLiteral(_ literal: JSONValue, in node: inout [String: JSONValue]) {
+        let prefix = node["description"]?.stringValue ?? ""
+        node["description"] = .string((prefix.isEmpty ? "" : prefix + " ") + "The value must be exactly \(literal.encodedString()).")
+        if let values = literal.arrayValue, let first = values.first, !first.isNull,
+           node["items"]?.objectValue?.isEmpty != false {
+            let type = literalType(first)
+            if values.allSatisfy({ literalType($0) == type }) { node["items"] = .object(["type": .string(type)]) }
+        }
+    }
+
+    // Only on declaration schemas. Preserve mixed scalar types even though
+    // the wire encodes each individual enum value as text.
+    private static func normalizeToolLiterals(_ obj: inout [String: JSONValue]) {
+        func alias(_ type: JSONValue) -> JSONValue {
+            type.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "JSON"
+                ? .string("OBJECT") : type
+        }
+        if let type = obj["type"] {
+            obj["type"] = type.arrayValue.map { .array($0.map(alias)) } ?? alias(type)
+        } else if obj["additionalProperties"]?.isNull == false && obj["properties"] == nil && obj["items"] == nil {
+            obj["type"] = .string("OBJECT")
+        }
+        guard var values = obj["const"].map({ [$0] }) ?? obj["enum"]?.arrayValue, !values.isEmpty else { return }
+        obj.removeValue(forKey: "enum")
+        if values.contains(.null) {
+            obj["nullable"] = .bool(true)
+            values.removeAll(where: \.isNull)
+        }
+        guard let value = values.first else {
+            obj["type"] = .string("NULL")
+            return
+        }
+        let numbers = values.contains { literalType($0) == "NUMBER" }
+        func kind(_ v: JSONValue) -> String {
+            let name = literalType(v)
+            return numbers && name == "INTEGER" ? "NUMBER" : name
+        }
+        let first = kind(value)
+        if (values.count == 1 || first != "ARRAY" && first != "OBJECT") && values.allSatisfy({ kind($0) == first }) {
+            if obj["type"] == nil { obj["type"] = .string(first) }
+            if first == "ARRAY" || first == "OBJECT" {
+                describeLiteral(value, in: &obj)
+            } else { obj["enum"] = .array(values) }
+            return
+        }
+        var keys: [String] = []
+        var groups: [String: [JSONValue]] = [:]
+        for v in values {
+            let key = kind(v)
+            if groups[key] == nil { keys.append(key) }
+            groups[key, default: []].append(v)
+        }
+        let choices = JSONValue.array(keys.flatMap { key -> [JSONValue] in
+            let group = groups[key] ?? []
+            if key == "ARRAY" || key == "OBJECT" {
+                return group.map {
+                    var branch = ["type": JSONValue.string(key)]
+                    describeLiteral($0, in: &branch)
+                    return .object(branch)
                 }
             }
-            for (k, v) in obj where k != "$defs" && k != "definitions" {
-                collectDefs(v, depth: depth + 1, into: &defs)
-            }
-        case .array(let arr):
-            for item in arr {
-                collectDefs(item, depth: depth + 1, into: &defs)
-            }
-        default:
-            break
+            return [.object(["type": .string(key), "enum": .array(group)])]
+        })
+        if obj["anyOf"] == nil { obj["anyOf"] = choices }
+        else {
+            let restriction = JSONValue.object(["type": .string(first), "anyOf": choices])
+            obj["allOf"] = .array((obj["allOf"]?.arrayValue ?? []) + [restriction])
         }
     }
 
     private static func cleanNode(
-        _ value: JSONValue, depth: Int, defs: [String: JSONValue], visited: Set<String>, remaining: inout Int,
+        _ value: JSONValue, depth: Int, root: JSONValue, visited: Set<String>, remaining: inout Int, tool: Bool,
         filterRequired: Bool = true
     ) -> JSONValue {
         guard depth <= maxDepth, remaining > 0 else { return .object([:]) }
@@ -114,12 +244,22 @@ enum GeminiToolSchemaCleaner {
             var cleaned: [JSONValue] = []
             for item in arr {
                 guard remaining > 0 else { break }
-                cleaned.append(cleanNode(item, depth: depth + 1, defs: defs, visited: visited, remaining: &remaining))
+                cleaned.append(cleanNode(item, depth: depth + 1, root: root, visited: visited, remaining: &remaining, tool: tool))
             }
             return .array(cleaned)
         case .object(var obj):
-            var branch = visited
-            resolveRefs(&obj, defs: defs, visited: &branch, remaining: &remaining)
+            if tool, let branches = obj["allOf"]?.arrayValue {
+                var merger = ToolAllOf(work: remaining, maxDepth: maxDepth)
+                if let merged = merger.fold(obj, branches: branches, depth: depth + 1) {
+                    remaining -= branches.count
+                    obj = merged
+                }
+            }
+            if tool { normalizeToolLiterals(&obj) }
+            for key in ["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"] {
+                guard let field = obj[key], let text = field.stringValue, field.protoDoubleValue != nil else { continue }
+                obj[key] = try? JSONValue.parse(text)
+            }
 
             if let order = obj["property_ordering"] {
                 if obj["propertyOrdering"]?.arrayValue == nil {
@@ -132,7 +272,18 @@ enum GeminiToolSchemaCleaner {
                 if rawType.arrayValue?.contains(where: isNullType) == true {
                     obj["nullable"] = .bool(true)
                 }
-                if let normalized = normalizeType(rawType) {
+                var concrete: [String] = []
+                for item in rawType.arrayValue ?? [] {
+                    if let type = item.stringValue.flatMap(uppercaseType), type != "NULL", !concrete.contains(type) {
+                        concrete.append(type)
+                    }
+                }
+                if concrete.count > 1 {
+                    obj.removeValue(forKey: "type")
+                    if obj["anyOf"] == nil {
+                        obj["anyOf"] = .array(concrete.map { .object(["type": .string($0)]) })
+                    }
+                } else if let normalized = normalizeType(rawType) {
                     obj["type"] = .string(normalized)
                 } else {
                     obj.removeValue(forKey: "type")
@@ -144,7 +295,7 @@ enum GeminiToolSchemaCleaner {
                 for k in props.keys.sorted() {
                     guard remaining > 0, let v = props[k] else { break }
                     cleanedProps[k] = cleanNode(
-                        v, depth: depth + 1, defs: defs, visited: branch, remaining: &remaining
+                        v, depth: depth + 1, root: root, visited: visited, remaining: &remaining, tool: tool
                     )
                 }
                 obj["properties"] = .object(cleanedProps)
@@ -154,14 +305,33 @@ enum GeminiToolSchemaCleaner {
 
             if let rawItems = obj["items"] {
                 obj["items"] = cleanNode(
-                    rawItems, depth: depth + 1, defs: defs, visited: branch, remaining: &remaining
+                    rawItems, depth: depth + 1, root: root, visited: visited, remaining: &remaining, tool: tool
                 )
             }
 
+            if let rawNot = obj.removeValue(forKey: "not"), rawNot.objectValue != nil, remaining > 0 {
+                obj["not"] = cleanNode(rawNot, depth: depth + 1, root: root, visited: visited, remaining: &remaining, tool: tool)
+            }
+            if let values = obj["enum"]?.arrayValue, values.contains(.null) {
+                obj["nullable"] = .bool(true)
+                obj["enum"] = .array(values.filter { !$0.isNull })
+            }
+
             // Composition branches are already cleaned. Merging after local children avoids expanding them twice.
-            mergeUnionOrAllOf(&obj, key: "allOf", mergeAll: true, depth: depth, defs: defs, visited: branch, remaining: &remaining)
-            mergeUnionOrAllOf(&obj, key: "anyOf", mergeAll: false, depth: depth, defs: defs, visited: branch, remaining: &remaining)
-            mergeUnionOrAllOf(&obj, key: "oneOf", mergeAll: false, depth: depth, defs: defs, visited: branch, remaining: &remaining)
+            mergeUnionOrAllOf(&obj, key: "allOf", mergeAll: true, depth: depth, root: root, visited: visited, remaining: &remaining, tool: tool)
+            mergeUnionOrAllOf(&obj, key: "anyOf", mergeAll: false, depth: depth, root: root, visited: visited, remaining: &remaining, tool: tool)
+            mergeUnionOrAllOf(&obj, key: "oneOf", mergeAll: false, depth: depth, root: root, visited: visited, remaining: &remaining, tool: tool)
+
+            // Clean both sides once, then merge sibling constraints before
+            // filtering required names against the combined properties.
+            if let ref = obj.removeValue(forKey: "$ref")?.stringValue, !visited.contains(ref),
+               remaining > 0, let target = resolve(ref, in: root) {
+                let inherited = cleanNode(
+                    target, depth: depth + 1, root: root, visited: visited.union([ref]),
+                    remaining: &remaining, tool: tool, filterRequired: false
+                )
+                if let fields = inherited.objectValue { mergeAllOfFields(&obj, fields) }
+            }
 
             if obj["type"] == nil {
                 if obj["properties"] != nil {
@@ -180,15 +350,16 @@ enum GeminiToolSchemaCleaner {
 
             if filterRequired, let required = obj.removeValue(forKey: "required")?.arrayValue,
                let properties = obj["properties"]?.objectValue {
+                var seen = Set<String>()
                 let filtered = required.filter { item in
-                    item.stringValue.flatMap { properties[$0] } != nil
+                    guard let name = item.stringValue else { return false }
+                    return properties[name] != nil && seen.insert(name).inserted
                 }
                 if !filtered.isEmpty {
                     obj["required"] = .array(filtered)
                 }
             }
 
-            obj.removeValue(forKey: "$ref")
             for k in unsupportedKeys {
                 obj.removeValue(forKey: k)
             }
@@ -198,61 +369,58 @@ enum GeminiToolSchemaCleaner {
         }
     }
 
-    private static func resolveRefs(
-        _ obj: inout [String: JSONValue], defs: [String: JSONValue], visited: inout Set<String>, remaining: inout Int
-    ) {
-        while let ref = obj.removeValue(forKey: "$ref")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
-            let name = ref.components(separatedBy: "/").last ?? ref
-            guard remaining > 0, visited.count < maxDepth, !name.isEmpty, case .object(var resolved)? = defs[name],
-                  visited.insert(name).inserted else { return }
-            remaining -= 1
-            resolved.merge(obj) { _, local in local }
-            obj = resolved
-        }
-    }
-
     private static func mergeUnionOrAllOf(
         _ obj: inout [String: JSONValue],
         key: String,
         mergeAll: Bool,
         depth: Int,
-        defs: [String: JSONValue],
+        root: JSONValue,
         visited: Set<String>,
-        remaining: inout Int
+        remaining: inout Int,
+        tool: Bool
     ) {
         guard let options = obj.removeValue(forKey: key)?.arrayValue else { return }
         if mergeAll {
+            var constraints: [JSONValue] = []
             for option in options {
                 guard remaining > 0 else { break }
                 let cleaned = cleanNode(
-                    option, depth: depth + 1, defs: defs, visited: visited, remaining: &remaining, filterRequired: false
+                    option, depth: depth + 1, root: root, visited: visited, remaining: &remaining, tool: tool, filterRequired: false
                 )
-                if let fields = cleaned.objectValue { mergeAllOfFields(&obj, fields) }
+                if tool || option["type"]?.stringValue != nil {
+                    constraints.append(cleaned)
+                } else if let fields = cleaned.objectValue { mergeAllOfFields(&obj, fields) }
             }
+            if !constraints.isEmpty { obj[key] = .array(constraints) }
             return
         }
 
         var alternatives: [JSONValue] = []
+        var sawNull = false
         for option in options {
             guard remaining > 0 else { break }
             if let type = option["type"], isNullType(type) {
                 obj["nullable"] = .bool(true)
+                sawNull = true
                 continue
             }
             let cleaned = cleanNode(
-                option, depth: depth + 1, defs: defs, visited: visited, remaining: &remaining
+                option, depth: depth + 1, root: root, visited: visited, remaining: &remaining, tool: tool
             )
             if let type = cleaned["type"], isNullType(type) {
                 obj["nullable"] = .bool(true)
+                sawNull = true
             } else if cleaned.objectValue != nil {
                 alternatives.append(cleaned)
             }
         }
 
-        if alternatives.count > 1, key == "anyOf" {
+        if alternatives.count > 1 {
             obj[key] = .array(alternatives)
         } else if let fields = alternatives.first?.objectValue {
             mergeAllOfFields(&obj, fields)
+        } else if sawNull {
+            obj["type"] = .string("NULL")
         }
     }
 
@@ -275,6 +443,15 @@ enum GeminiToolSchemaCleaner {
                 } else if schema[key] == nil {
                     schema[key] = value
                 }
+            case "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+                guard let next = value.doubleValue else { continue }
+                if let current = schema[key], let old = current.doubleValue {
+                    let minimum = key.hasPrefix("min")
+                    if old == next, let a = Decimal(string: current.stringifiedScalar), let b = Decimal(string: value.stringifiedScalar) {
+                        if minimum ? b <= a : b >= a { continue }
+                    } else if minimum ? next <= old : next >= old { continue }
+                }
+                schema[key] = value
             case "required", "propertyOrdering":
                 guard let names = value.arrayValue else { continue }
                 var combined = schema[key]?.arrayValue ?? []
@@ -337,7 +514,8 @@ enum APIConverters {
     static func prepareNativeGeminiRequest(
         _ rawBody: JSONValue,
         spec: PlaygroundModelSpec,
-        cache: ThoughtSignatureCache = .shared
+        cache: ThoughtSignatureCache = .shared,
+        applySearchSuffix: Bool = true
     ) throws -> JSONValue {
         guard case .object(let rawObj) = rawBody else {
             throw ConversionError.invalidPayload("Request body must be a JSON object")
@@ -358,11 +536,13 @@ enum APIConverters {
                 genConfig[key] = GeminiToolSchemaCleaner.clean(schema)
             }
         }
-        applyBrowserThinkingDefaults(&genConfig, spec: spec)
+        try applyBrowserGenerationDefaults(&genConfig, spec: spec)
         root["generationConfig"] = .object(genConfig)
 
-        if let tools = root["tools"]?.arrayValue {
-            root["tools"] = .array(cleanToolsArray(tools))
+        if (applySearchSuffix && spec.googleSearch) || root["tools"]?.arrayValue != nil {
+            var tools = cleanToolsArray(root["tools"]?.arrayValue ?? [])
+            if applySearchSuffix && spec.googleSearch { ensureGoogleSearch(in: &tools) }
+            root["tools"] = .array(tools)
         }
 
         root["contents"] = .array(injectThoughtSignatures(
@@ -379,8 +559,10 @@ enum APIConverters {
     static func openAIToGeminiRequest(
         _ req: JSONValue,
         spec: PlaygroundModelSpec,
-        cache: ThoughtSignatureCache = .shared
+        cache: ThoughtSignatureCache = .shared,
+        onRecovered: ((Int, Int) -> Void)? = nil
     ) throws -> JSONValue {
+        var recovery = ToolArgumentRecovery()
         guard case .object(let obj) = req else {
             throw ConversionError.invalidPayload("Request body must be a JSON object")
         }
@@ -393,17 +575,33 @@ enum APIConverters {
             return role == "system" || role == "developer"
         }
 
-        var systemInstructions: [String] = []
+        var systemParts: [JSONValue] = []
+        var systemText: [String] = []
+        func flushSystemText() {
+            guard !systemText.isEmpty else { return }
+            systemParts.append(.object(["text": .string(systemText.joined(separator: "\n\n"))]))
+            systemText = []
+        }
         var contents: [JSONValue] = []
+        var toolParts: [JSONValue] = []
+        func flushToolParts() {
+            guard !toolParts.isEmpty else { return }
+            contents.append(.object(["role": .string("user"), "parts": .array(toolParts)]))
+            toolParts = []
+        }
         var toolCallNameByID: [String: String] = [:]
         var collectingSystem = true
 
         for msg in messages {
             let role = (msg["role"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if (role == "system" || role == "developer") && collectingSystem && !onlySystem {
-                let text = extractOpenAITextContent(msg["content"])
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    systemInstructions.append(text)
+                for part in try openAIContentToGeminiParts(msg["content"]) {
+                    if let text = part["text"]?.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        systemText.append(text)
+                    } else if part["inlineData"] != nil {
+                        flushSystemText()
+                        systemParts.append(part)
+                    }
                 }
                 continue
             }
@@ -425,24 +623,8 @@ enum APIConverters {
                 if !callID.isEmpty {
                     fr["id"] = .string(callID)
                 }
-                let frPart = JSONValue.object(["functionResponse": .object(fr)])
-
-                if var last = contents.last?.objectValue,
-                   last["role"]?.stringValue == "user",
-                   var lastParts = last["parts"]?.arrayValue,
-                   lastParts.first?["functionResponse"] != nil {
-                    lastParts.append(frPart)
-                    lastParts.append(contentsOf: mediaParts)
-                    last["parts"] = .array(lastParts)
-                    contents[contents.count - 1] = .object(last)
-                } else {
-                    var newParts = [frPart]
-                    newParts.append(contentsOf: mediaParts)
-                    contents.append(.object([
-                        "role": .string("user"),
-                        "parts": .array(newParts)
-                    ]))
-                }
+                toolParts.append(.object(["functionResponse": .object(fr)]))
+                toolParts.append(contentsOf: mediaParts)
                 continue
             }
 
@@ -455,12 +637,7 @@ enum APIConverters {
                     if !tcID.isEmpty {
                         toolCallNameByID[tcID] = fnName
                     }
-                    let parsedArgs: JSONValue
-                    if let argObj = tc["function"]?["arguments"]?.objectValue {
-                        parsedArgs = .object(argObj)
-                    } else {
-                        parsedArgs = parseToolArguments(tc["function"]?["arguments"]?.stringValue ?? "{}")
-                    }
+                    let parsedArgs = recovery.parse(tc["function"]?["arguments"])
                     var fcObj: [String: JSONValue] = [
                         "name": .string(fnName),
                         "args": parsedArgs
@@ -474,7 +651,8 @@ enum APIConverters {
                         ?? extraGoogle?["thoughtSignature"]?.stringValue
                         ?? tc["thought_signature"]?.stringValue
                         ?? tc["thoughtSignature"]?.stringValue
-                    if let sig = rawSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
+                    if let sig = rawSignature?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !sig.isEmpty, !isVertexSignature(sig) {
                         partObj["thoughtSignature"] = .string(sig)
                     }
                     parts.append(.object(partObj))
@@ -482,6 +660,7 @@ enum APIConverters {
             }
 
             if parts.isEmpty { continue }
+            flushToolParts()
             let geminiRole = (role == "assistant" || role == "model") ? "model" : "user"
             contents.append(.object([
                 "role": .string(geminiRole),
@@ -489,12 +668,13 @@ enum APIConverters {
             ]))
         }
 
+        flushToolParts()
         guard !contents.isEmpty else {
             throw ConversionError.invalidPayload("No valid conversation messages found")
         }
 
         var genConfig: [String: JSONValue] = ["candidateCount": .int(1)]
-        if let thinkingCfg = openAIThinkingConfig(obj: obj, spec: spec) {
+        if let thinkingCfg = try openAIThinkingConfig(obj: obj, spec: spec) {
             genConfig["thinkingConfig"] = .object(thinkingCfg)
         }
         if let temp = obj["temperature"], !temp.isNull { genConfig["temperature"] = temp }
@@ -519,7 +699,7 @@ enum APIConverters {
                 }
             }
         }
-        applyBrowserThinkingDefaults(&genConfig, spec: spec)
+        try applyBrowserGenerationDefaults(&genConfig, spec: spec)
 
         var root: [String: JSONValue] = [
             "contents": .array(injectThoughtSignatures(
@@ -531,22 +711,22 @@ enum APIConverters {
             "generationConfig": .object(genConfig)
         ]
 
-        if !systemInstructions.isEmpty {
-            root["systemInstruction"] = .object([
-                "parts": .array([.object(["text": .string(systemInstructions.joined(separator: "\n\n"))])])
-            ])
+        flushSystemText()
+        if !systemParts.isEmpty {
+            root["systemInstruction"] = .object(["parts": .array(systemParts)])
         }
 
-        var geminiTools = openAIToolsToGemini(obj["tools"]?.arrayValue ?? [])
-        if obj["web_search_options"]?.objectValue != nil,
-           !geminiTools.contains(where: { $0["googleSearch"] != nil }) {
-            geminiTools.append(.object(["googleSearch": .object([:])]))
+        if recovery.repaired + recovery.discarded > 0 {
+            onRecovered?(recovery.repaired, recovery.discarded)
+        }
+        let choice = try StatelessRequest.ToolChoice(obj["tool_choice"])
+        var (geminiTools, toolConfig) = openAIToolsToGemini(obj["tools"]?.arrayValue ?? [], choice: choice)
+        if spec.googleSearch || (obj["web_search_options"]?.objectValue != nil && choice.permits("googleSearch")) {
+            ensureGoogleSearch(in: &geminiTools)
         }
         if !geminiTools.isEmpty {
             root["tools"] = .array(geminiTools)
-            if let tc = openAIToolChoiceToGemini(obj["tool_choice"]) {
-                root["toolConfig"] = tc
-            }
+            root["toolConfig"] = toolConfig
         }
 
         return .object(root)
@@ -558,19 +738,47 @@ enum APIConverters {
         from mergedGemini: JSONValue,
         requestedModel: String,
         upstreamModel: String,
-        cache: ThoughtSignatureCache = .shared
+        cache: ThoughtSignatureCache = .shared,
+        onAudioSkipped: () -> Void = {},
+        onAnnotationsTruncated: () -> Void = {}
     ) -> JSONValue {
-        let now = Int64(Date().timeIntervalSince1970)
-        let id = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+        buildOpenAIResponse(
+            from: mergedGemini, requestedModel: requestedModel, id: completionID(),
+            created: Int64(Date().timeIntervalSince1970), missingID: generateToolCallID,
+            onAudioSkipped: onAudioSkipped,
+            onAnnotationsTruncated: onAnnotationsTruncated
+        ) { id, signature in
+            cache.set(upstreamModel: upstreamModel, toolCallID: id, signature: signature)
+        }
+    }
 
+    private static func completionID() -> String {
+        "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+    }
+
+    private static func buildOpenAIResponse(
+        from mergedGemini: JSONValue, requestedModel: String, id: String, created: Int64,
+        missingID: () -> String?, onAudioSkipped: () -> Void = {},
+        onAnnotationsTruncated: () -> Void = {}, onSignature: (String, String) -> Void
+    ) -> JSONValue {
         let candidates = responseCandidates(from: mergedGemini)
         var choices: [JSONValue] = []
+        var annotationBudget = AnnotationBudget()
+        var skippedAudio = false
         for (idx, cand) in candidates.enumerated() {
             let parts = cand["content"]?["parts"]?.arrayValue ?? []
-            let extracted = extractPartsToOpenAI(parts, upstreamModel: upstreamModel, cache: cache)
+            let extracted = extractPartsToOpenAI(parts, missingID: missingID, onSignature: onSignature)
             let finishReasonRaw = cand["finishReason"]?.stringValue ?? ""
             let finishMessage = cand["finishMessage"]?.stringValue ?? ""
-            let finalContent = finishMessageFallback(extracted.content, finishReason: finishReasonRaw, finishMessage: finishMessage)
+            skippedAudio = skippedAudio || extracted.skippedAudio
+            var finalContent = extracted.toolCalls.isEmpty
+                ? finishMessageFallback(extracted.content, finishReason: finishReasonRaw, finishMessage: finishMessage,
+                                        feedback: mergedGemini["promptFeedback"])
+                : extracted.content
+            if extracted.skippedAudio && extracted.toolCalls.isEmpty &&
+                finalContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                finalContent = audioOnlyMessage
+            }
             var finishReason = mapOpenAIFinishReason(finishReasonRaw).mapped
             if finishReason.isEmpty { finishReason = "stop" }
             if isBlockedPrompt(mergedGemini) {
@@ -589,7 +797,7 @@ enum APIConverters {
             if !extracted.toolCalls.isEmpty {
                 message["tool_calls"] = .array(extracted.toolCalls)
             }
-            let annotations = openAIAnnotations(from: cand["groundingMetadata"], parts: parts)
+            let annotations = openAIAnnotations(from: cand["groundingMetadata"], parts: parts, budget: &annotationBudget)
             if !annotations.isEmpty {
                 message["annotations"] = .array(annotations)
             }
@@ -601,6 +809,8 @@ enum APIConverters {
             ]))
         }
 
+        if skippedAudio { onAudioSkipped() }
+        if annotationBudget.truncated { onAnnotationsTruncated() }
         if choices.isEmpty {
             choices.append(.object([
                 "index": .int(0),
@@ -618,29 +828,82 @@ enum APIConverters {
         return .object([
             "id": .string(id),
             "object": .string("chat.completion"),
-            "created": .int(now),
+            "created": .int(created),
             "model": .string(requestedModel),
             "choices": .array(choices),
             "usage": usage
         ])
     }
 
-    private static func openAIAnnotations(from grounding: JSONValue?, parts: [JSONValue]) -> [JSONValue] {
-        guard let sources = grounding?["groundingChunks"]?.arrayValue,
+    static func hasGroundingTools(in nativeRequest: JSONValue) -> Bool {
+        nativeRequest["tools"]?.arrayValue?.contains {
+            $0["googleSearch"]?.isNull == false || $0["googleMaps"]?.isNull == false || $0["urlContext"]?.isNull == false
+        } == true
+    }
+
+    fileprivate struct AnnotationKey: Hashable {
+        let url: String
+        let title: String
+        let start: Int
+        let end: Int
+    }
+
+    /// Charge the expanded JSON, not the compact source table. Include array
+    /// delimiters and commas, and share one budget across all response choices.
+    struct AnnotationBudget {
+        var remaining = 4 * 1024 * 1024
+        var count = 0
+        var truncated = false
+
+        fileprivate mutating func reserve(_ annotation: JSONValue, key: AnnotationKey, first: Bool) -> Bool {
+            let framing = first ? 2 : 1
+            guard count < 4_096, key.url.utf8.count + key.title.utf8.count <= remaining - framing,
+                  let bytes = try? annotation.encodedData().count, bytes <= remaining - framing else {
+                truncated = true
+                return false
+            }
+            count += 1
+            remaining -= bytes + framing
+            return true
+        }
+    }
+
+    /// Responses and Interactions use flat citations relative to the current text item.
+    static func textAnnotations(in merger: MakerSuiteChunkMerger, at partIndex: Int, kind: APIProtocolKind,
+                                budget: inout AnnotationBudget) -> [JSONValue] {
+        guard !budget.truncated, let metadata = merger.citationMetadata(forPart: partIndex) else { return [] }
+        return openAIAnnotations(from: metadata, parts: [merger.parts[partIndex].toJSONValue()],
+                                 budget: &budget, kind: kind, firstPart: partIndex)
+    }
+
+    private static func openAIAnnotations(
+        from grounding: JSONValue?, parts: [JSONValue], budget: inout AnnotationBudget,
+        mediaWidths: [Int: Int] = [:], kind: APIProtocolKind = .openAI, firstPart: Int = 0
+    ) -> [JSONValue] {
+        guard !budget.truncated, let sources = grounding?["groundingChunks"]?.arrayValue,
               let supports = grounding?["groundingSupports"]?.arrayValue else { return [] }
 
         var visibleParts: [Int: (text: String, offset: Int)] = [:]
         var offset = 0
         for (index, part) in parts.enumerated() {
-            guard part["thought"]?.boolValue != true, let text = part["text"]?.stringValue else { continue }
-            visibleParts[index] = (text, offset)
+            guard part["thought"]?.boolValue != true else { continue }
+            guard let text = part["text"]?.stringValue else {
+                offset += mediaWidths[index] ?? renderedMedia(part)?.width ?? 0
+                continue
+            }
+            visibleParts[firstPart + index] = (text, offset)
             offset += text.unicodeScalars.count
         }
 
         var annotations: [JSONValue] = []
+        var seen = Set<AnnotationKey>()
+        // Most references advance through a single answer. Reuse the last
+        // scalar offset rather than rescanning the entire prefix each time.
+        var cursors: [Int: (index: String.Index, offset: Int)] = [:]
         for support in supports {
+            let partIndex = support["segment"]?["partIndex"]?.intValue ?? 0
             guard let segment = support["segment"],
-                  let part = visibleParts[segment["partIndex"]?.intValue ?? 0],
+                  let part = visibleParts[partIndex],
                   let end = segment["endIndex"]?.intValue else { continue }
             let start = segment["startIndex"]?.intValue ?? 0
             let bytes = part.text.utf8
@@ -654,21 +917,32 @@ enum APIConverters {
             if let text = segment["text"]?.stringValue, !text.isEmpty,
                text != String(scalars[lower..<upper]) { continue }
 
-            let startIndex = part.offset + scalars.distance(from: scalars.startIndex, to: lower)
-            let endIndex = part.offset + scalars.distance(from: scalars.startIndex, to: upper)
+            let startIndex: Int
+            if let cursor = cursors[partIndex], cursor.index <= lower {
+                startIndex = cursor.offset + scalars.distance(from: cursor.index, to: lower)
+            } else {
+                startIndex = part.offset + scalars.distance(from: scalars.startIndex, to: lower)
+            }
+            let endIndex = startIndex + scalars.distance(from: lower, to: upper)
+            cursors[partIndex] = (upper, endIndex)
             for index in support["groundingChunkIndices"]?.arrayValue ?? [] {
                 guard let slot = index.intValue, sources.indices.contains(slot),
-                      let web = sources[slot]["web"], let url = web["uri"]?.stringValue else { continue }
-                let annotation: JSONValue = .object([
-                    "type": .string("url_citation"),
-                    "url_citation": .object([
-                        "url": .string(url),
-                        "title": .string(web["title"]?.stringValue ?? ""),
-                        "start_index": .int(Int64(startIndex)),
-                        "end_index": .int(Int64(endIndex))
-                    ])
-                ])
-                if !annotations.contains(annotation) { annotations.append(annotation) }
+                      let web = sources[slot]["web"] ?? sources[slot]["image"],
+                      let url = web["uri"]?.stringValue ?? web["sourceUri"]?.stringValue else { continue }
+                let title = web["title"]?.stringValue ?? ""
+                let key = AnnotationKey(url: url, title: title, start: startIndex, end: endIndex)
+                guard seen.insert(key).inserted else { continue }
+                // Interactions addresses UTF-8 bytes. OpenAI addresses Unicode scalars.
+                var fields: [String: JSONValue] = [
+                    "url": .string(url), "title": .string(title),
+                    "start_index": .int(Int64(kind == .interactions ? start : startIndex)),
+                    "end_index": .int(Int64(kind == .interactions ? end : endIndex))
+                ]
+                if kind == .openAI { fields = ["url_citation": .object(fields)] }
+                fields["type"] = .string("url_citation")
+                let annotation = JSONValue.object(fields)
+                guard budget.reserve(annotation, key: key, first: annotations.isEmpty) else { return annotations }
+                annotations.append(annotation)
             }
         }
         return annotations
@@ -680,50 +954,68 @@ enum APIConverters {
         private let requestedModel: String
         private let upstreamModel: String
         private let includeUsage: Bool
-        private let includeGrounding: Bool
         private let cache: ThoughtSignatureCache
         private var sentRole = false
         private var emittedContent = false
+        private(set) var skippedAudio = false
         private var didFinish = false
         private var emittedUsage = false
         private var emittedToolCall = false
         private var nextToolCallIndex = 0
         private var toolIndexByID: [String: Int] = [:]
+        private var generatedIDsForCapture: [String]?
         private var cumulativeUsage = GeminiUsageMetadata()
         private var hasCumulativeUsage = false
-        private var groundedParts: [GeminiPartDecoded] = []
-        private var grounding = GeminiGroundingMetadata()
+        private var citationContext: MakerSuiteChunkMerger?
+        private var sawGrounding = false
+        private var citationContextExceeded = false
         private var pendingFinishReason: String?
+        private var pendingFallback: String?
 
         init(
             requestedModel: String,
             upstreamModel: String,
             includeUsage: Bool = true,
             includeGrounding: Bool = false,
+            captureEnabled: Bool = false,
             cache: ThoughtSignatureCache = .shared
         ) {
-            self.id = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+            self.generatedIDsForCapture = captureEnabled ? [] : nil
+            self.id = APIConverters.completionID()
             self.created = Int64(Date().timeIntervalSince1970)
             self.requestedModel = requestedModel
             self.upstreamModel = upstreamModel
             self.includeUsage = includeUsage
-            self.includeGrounding = includeGrounding
+            if includeGrounding {
+                citationContext = MakerSuiteChunkMerger(coalesceSignedTail: true, maxBytes: 4 * 1024 * 1024, maxParts: 4_096)
+            }
             self.cache = cache
+        }
+
+        // Replay only IDs actually sent to the client. A truncated capture may
+        // contain a prefix of the calls. Rendering it must not write signatures.
+        func mergedCapture(from gemini: JSONValue) -> JSONValue {
+            var ids = (generatedIDsForCapture ?? []).makeIterator()
+            return APIConverters.buildOpenAIResponse(
+                from: gemini, requestedModel: requestedModel, id: id, created: created,
+                missingID: { ids.next() }, onSignature: { _, _ in }
+            )
         }
 
         func convert(_ chunk: GeminiDecodedChunk) -> JSONValue? {
             guard !didFinish else { return nil }
-            if includeGrounding {
-                MakerSuiteWireDecoder.appendGroundedParts(chunk.parts, to: &groundedParts, coalesceSignedTail: true)
-                if let metadata = chunk.groundingMetadata { grounding.merge(metadata) }
+            citationContext?.appendCitationContext(chunk) { part in
+                guard !part.thought else { return 0 }
+                return APIConverters.renderedMedia(part.toJSONValue())?.width ?? 0
+            }
+            if chunk.groundingMetadata != nil { sawGrounding = true }
+            if citationContext?.wasTruncated == true {
+                citationContextExceeded = true
+                citationContext = nil
             }
             if let u = chunk.usageMetadata {
                 hasCumulativeUsage = true
-                cumulativeUsage.promptTokenCount = max(cumulativeUsage.promptTokenCount, u.promptTokenCount)
-                cumulativeUsage.candidatesTokenCount = max(cumulativeUsage.candidatesTokenCount, u.candidatesTokenCount)
-                cumulativeUsage.thoughtsTokenCount = max(cumulativeUsage.thoughtsTokenCount, u.thoughtsTokenCount)
-                cumulativeUsage.cachedContentTokenCount = max(cumulativeUsage.cachedContentTokenCount, u.cachedContentTokenCount)
-                cumulativeUsage.totalTokenCount = max(cumulativeUsage.totalTokenCount, u.totalTokenCount)
+                cumulativeUsage.mergeCumulative(u)
             }
 
             let geminiJSON = chunk.toGeminiJSONValue()
@@ -733,7 +1025,16 @@ enum APIConverters {
             var delta: [String: JSONValue] = [:]
 
             let parts = cand["content"]?["parts"]?.arrayValue ?? []
-            let extracted = APIConverters.extractPartsToOpenAI(parts, upstreamModel: upstreamModel, cache: cache)
+            let extracted = APIConverters.extractPartsToOpenAI(parts, missingID: {
+                let callID = APIConverters.generateToolCallID()
+                if let count = generatedIDsForCapture?.count, count < ResponseCaptureBuffer.maxMergedParts {
+                    generatedIDsForCapture?.append(callID)
+                }
+                return callID
+            }, onSignature: { id, signature in
+                cache.set(upstreamModel: upstreamModel, toolCallID: id, signature: signature)
+            })
+            skippedAudio = skippedAudio || extracted.skippedAudio
             if !extracted.content.isEmpty {
                 delta["content"] = .string(extracted.content)
                 if !extracted.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -772,13 +1073,16 @@ enum APIConverters {
                     ? "tool_calls" : mapped.mapped
             }
 
-            if !emittedContent && mapped.terminal {
+            if !emittedContent && !emittedToolCall && (mapped.terminal || chunk.promptFeedback?.isBlocked == true) {
                 let fallback = APIConverters.finishMessageFallback(
-                    "", finishReason: rawReason, finishMessage: cand["finishMessage"]?.stringValue ?? ""
+                    "", finishReason: rawReason, finishMessage: cand["finishMessage"]?.stringValue ?? "",
+                    feedback: geminiJSON["promptFeedback"]
                 )
-                if !fallback.isEmpty {
-                    delta["content"] = .string(fallback)
-                    emittedContent = true
+                // A policy decision disallows replay, but it does not commit HTTP 200.
+                // Wait for the envelope trailer before synthesizing visible text.
+                if !fallback.isEmpty && (pendingFinishReason != "content_filter" ||
+                    mapped.mapped == "content_filter" || chunk.promptFeedback?.isBlocked == true) {
+                    pendingFallback = fallback
                 }
             }
 
@@ -787,16 +1091,35 @@ enum APIConverters {
             return choiceChunk(delta: delta, finishReason: .null)
         }
 
-        func finish() -> JSONValue? {
+        private func takeFallback() -> JSONValue? {
+            guard !emittedContent, !emittedToolCall else { return nil }
+            let audio = skippedAudio && pendingFinishReason != "content_filter"
+            guard let text = pendingFallback ?? (audio ? APIConverters.audioOnlyMessage : nil) else { return nil }
+            emittedContent = true
+            return .string(text)
+        }
+
+        // Send text separately for clients that ignore deltas on the finish frame.
+        func finalContentIfNeeded() -> JSONValue? {
+            guard !didFinish, let text = takeFallback() else { return nil }
+            var delta = ["content": text]
+            addRoleIfNeeded(to: &delta)
+            return choiceChunk(delta: delta, finishReason: .null)
+        }
+
+        func finish(onAnnotationsTruncated: () -> Void = {}) -> JSONValue? {
             guard !didFinish else { return nil }
             didFinish = true
             var delta: [String: JSONValue] = [:]
             addRoleIfNeeded(to: &delta)
-            if let metadata = grounding.toJSONValue() {
-                let parts = groundedParts.map { $0.toJSONValue() }
-                let annotations = APIConverters.openAIAnnotations(from: metadata, parts: parts)
+            var budget = AnnotationBudget()
+            if let text = takeFallback() { delta["content"] = text }
+            if let annotations = citationContext?.citationAnnotations({
+                APIConverters.openAIAnnotations(from: $0, parts: $1, budget: &budget, mediaWidths: $2)
+            }) {
                 if !annotations.isEmpty { delta["annotations"] = .array(annotations) }
             }
+            if budget.truncated || (citationContextExceeded && sawGrounding) { onAnnotationsTruncated() }
             let finishReason = pendingFinishReason ?? (emittedToolCall ? "tool_calls" : "stop")
             return choiceChunk(delta: delta, finishReason: .string(finishReason))
         }
@@ -839,9 +1162,7 @@ enum APIConverters {
                 "model": .string(requestedModel),
                 "choices": .array([])
             ]
-            if let usage = APIConverters.extractOpenAIUsage(from: cumulativeUsage.toJSONValue()) {
-                payload["usage"] = usage
-            }
+            payload["usage"] = APIConverters.openAIUsage(cumulativeUsage)
             return .object(payload)
         }
 
@@ -849,17 +1170,42 @@ enum APIConverters {
 
     // MARK: - Shared Private Helpers
 
-    private static func applyBrowserThinkingDefaults(_ genConfig: inout [String: JSONValue], spec: PlaygroundModelSpec) {
+    private static func checkedBudget(_ raw: JSONValue?) throws -> Int? {
+        guard let raw, !raw.isNull else { return nil }
+        guard let value = raw.protoIntValue, value >= -1, value <= Int32.max else {
+            throw ConversionError.invalidPayload("thinkingBudget 必须是大于或等于 -1 的整数")
+        }
+        return value
+    }
+
+    private static func applyBrowserGenerationDefaults(_ genConfig: inout [String: JSONValue], spec: PlaygroundModelSpec) throws {
+        func sample(_ key: String, fallback: Double) {
+            if genConfig[key]?.doubleValue != nil { return }
+            genConfig[key] = .double(genConfig[key]?.protoDoubleValue ?? fallback)
+        }
+        sample("temperature", fallback: spec.defaultTemperature ?? 1)
+        sample("topP", fallback: spec.defaultTopP ?? 0.95)
+        let k = genConfig["topK"]?.protoIntValue.flatMap { Int32(exactly: $0) }
+        genConfig["topK"] = .int(k.map(Int64.init) ?? Int64(spec.defaultTopK ?? 64))
+        if let n = genConfig["maxOutputTokens"]?.protoIntValue, Int32(exactly: n) != nil {
+            genConfig["maxOutputTokens"] = .int(Int64(n))
+        } else if let limit = spec.defaultOutputTokenLimit ?? PlaygroundModelCatalog.fallbackOutputTokenLimit(for: spec.upstreamModel) {
+            genConfig["maxOutputTokens"] = .int(limit)
+        } else {
+            genConfig.removeValue(forKey: "maxOutputTokens")
+        }
+
         var thinking = genConfig["thinkingConfig"]?.objectValue ?? genConfig["thinking_config"]?.objectValue ?? [:]
         genConfig.removeValue(forKey: "thinking_config")
 
         if thinking["includeThoughts"]?.boolValue == nil {
-            thinking["includeThoughts"] = .bool(true)
+            thinking["includeThoughts"] = .bool(thinking["includeThoughts"]?.stringValue != "false")
         }
         let rawLevel = thinking["thinkingLevel"]?.stringValue ?? thinking["thinking_level"]?.stringValue
         thinking.removeValue(forKey: "thinking_level")
         let upperLevel = rawLevel?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let explicitBudget = thinking["thinkingBudget"]?.protoIntValue ?? thinking["thinking_budget"]?.protoIntValue
+        let rawBudget = thinking["thinkingBudget"]?.isNull == false ? thinking["thinkingBudget"] : thinking["thinking_budget"]
+        let explicitBudget = spec.thinkingLevel == nil ? try checkedBudget(rawBudget) : nil
         thinking.removeValue(forKey: "thinking_budget")
         if let explicitBudget {
             thinking["thinkingBudget"] = .int(Int64(explicitBudget))
@@ -879,30 +1225,40 @@ enum APIConverters {
                 thinking["thinkingBudget"] = .int(0)
             }
         } else if let upperLevel {
-            if let clamped = spec.clampThinkingLevel(upperLevel) {
+            if !spec.supportsThinkingLevelControl && explicitBudget == nil {
+                thinking.removeValue(forKey: "thinkingLevel")
+                thinking["thinkingBudget"] = mapEffortToControl(upperLevel, spec: spec).val
+            } else if let clamped = spec.clampThinkingLevel(upperLevel) {
                 thinking["thinkingLevel"] = .string(clamped)
                 thinking.removeValue(forKey: "thinkingBudget")
             } else {
                 thinking.removeValue(forKey: "thinkingLevel")
             }
         }
+        if thinking["thinkingLevel"]?.stringValue == nil, spec.supportsThinkingLevelControl {
+            let caps = spec.wireCapabilities ?? PlaygroundModelCatalog.fallbackCapabilities(for: spec.upstreamModel)
+            if let budget = explicitBudget, budget >= -1, caps.contains(52), !caps.contains(35) {
+                thinking.removeValue(forKey: "thinkingBudget")
+                if let level = spec.thinkingLevel(forBudget: budget) { thinking["thinkingLevel"] = .string(level) }
+            } else if explicitBudget == nil, let level = spec.resolvedDefaultThinkingLevel {
+                thinking["thinkingLevel"] = .string(level)
+            }
+        }
         genConfig["thinkingConfig"] = .object(thinking)
     }
 
-    private static func openAIThinkingConfig(obj: [String: JSONValue], spec: PlaygroundModelSpec) -> [String: JSONValue]? {
+    static func openAIThinkingConfig(obj: [String: JSONValue], spec: PlaygroundModelSpec) throws -> [String: JSONValue]? {
         let extra = obj["extra_body"]?.objectValue ?? [:]
         let extraGoogleObj = extra["google"]?.objectValue
         let extraGoogleThinking = extraGoogleObj?["thinking_config"]?.objectValue ?? extraGoogleObj?["thinkingConfig"]?.objectValue ?? [:]
 
-        let boolCandidates: [Bool?] = [
-            obj["include_thoughts"]?.boolValue,
-            obj["includeThoughts"]?.boolValue,
-            extra["include_thoughts"]?.boolValue,
-            extra["includeThoughts"]?.boolValue,
-            extraGoogleThinking["include_thoughts"]?.boolValue,
-            extraGoogleThinking["includeThoughts"]?.boolValue
-        ]
-        var includeThoughts = boolCandidates.compactMap { $0 }.first
+        func flag(_ value: JSONValue?) -> Bool? {
+            if let text = value?.stringValue { return Bool(text) }
+            return value?.boolValue
+        }
+        var includeThoughts = [obj, extra, extraGoogleThinking].lazy.compactMap { fields in
+            flag(fields["include_thoughts"]) ?? flag(fields["includeThoughts"])
+        }.first
 
         if spec.thinkingLevel != nil {
             return includeThoughts.map { ["includeThoughts": .bool($0)] }
@@ -917,14 +1273,11 @@ enum APIConverters {
             extraGoogleThinking["thinkingLevel"]?.stringValue
         ].compactMap { $0 }.first
 
-        let budgetVal: Int? = [
-            obj["thinking_budget"]?.protoIntValue,
-            obj["thinkingBudget"]?.protoIntValue,
-            extra["thinking_budget"]?.protoIntValue,
-            extra["thinkingBudget"]?.protoIntValue,
-            extraGoogleThinking["thinking_budget"]?.protoIntValue,
-            extraGoogleThinking["thinkingBudget"]?.protoIntValue
-        ].compactMap { $0 }.first
+        let explicit = obj["thinking"]?.objectValue ?? extra["thinking"]?.objectValue
+        let rawBudget = [obj, extra, extraGoogleThinking].lazy.compactMap { fields in
+            [fields["thinking_budget"], fields["thinkingBudget"]].compactMap { $0 }.first { !$0.isNull }
+        }.first
+        let budgetVal = explicit == nil ? try checkedBudget(rawBudget) : nil
 
         let effortVal: String? = [
             obj["reasoning_effort"]?.stringValue,
@@ -937,7 +1290,7 @@ enum APIConverters {
         var controlVal: JSONValue?
         let lowestLevel = spec.effectiveThinkingLevels.first
 
-        if let thinking = obj["thinking"]?.objectValue ?? extra["thinking"]?.objectValue {
+        if let thinking = explicit {
             let t = (thinking["type"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if t == "disabled" {
                 if let lowestLevel {
@@ -950,7 +1303,8 @@ enum APIConverters {
                     includeThoughts = false
                 }
             } else if t == "enabled" {
-                if let b = thinking["budget_tokens"]?.protoIntValue ?? thinking["budgetTokens"]?.protoIntValue {
+                let raw = thinking["budget_tokens"]?.isNull == false ? thinking["budget_tokens"] : thinking["budgetTokens"]
+                if let b = try checkedBudget(raw) {
                     if b == 0, let lowestLevel {
                         controlKey = "thinkingLevel"
                         controlVal = .string(lowestLevel)
@@ -1041,18 +1395,6 @@ enum APIConverters {
         }
     }
 
-    private static func extractOpenAITextContent(_ content: JSONValue?) -> String {
-        guard let content else { return "" }
-        if let s = content.stringValue { return s }
-        if let arr = content.arrayValue {
-            return arr.compactMap { item in
-                (item["type"]?.stringValue == "text") ? item["text"]?.stringValue : nil
-            }.joined(separator: "\n")
-        }
-        if let s = content["text"]?.stringValue { return s }
-        return ""
-    }
-
     private static let unsupportedFileURIMessage = "不支持通过 file_data 传入外部链接或文件 URI，请改用 inline_data（Base64）传入"
 
     private static func isSupportedFileURI(_ raw: String?) -> Bool {
@@ -1071,16 +1413,16 @@ enum APIConverters {
         }
     }
 
-    private static func validateGeminiParts(_ parts: [JSONValue]) throws {
+    private static func validateGeminiParts(_ parts: [JSONValue], inResult: Bool = false) throws {
         for part in parts {
             if let fileField = part["fileData"], !fileField.isNull {
-                guard let fileObj = fileField.objectValue,
+                guard !inResult, let fileObj = fileField.objectValue,
                       isSupportedFileURI(fileObj["fileUri"]?.stringValue) else {
                     throw ConversionError.invalidPayload(unsupportedFileURIMessage)
                 }
             }
             if let nested = part["functionResponse"]?["parts"]?.arrayValue, !nested.isEmpty {
-                try validateGeminiParts(nested)
+                try validateGeminiParts(nested, inResult: true)
             }
         }
     }
@@ -1112,12 +1454,20 @@ enum APIConverters {
                           let parsed = parseDataURI(url) else {
                         throw ConversionError.invalidPayload("请使用 Base64 data URL 传入图片")
                     }
-                    parts.append(.object([
+                    var part = JSONValue.object([
                         "inlineData": .object([
                             "mimeType": .string(parsed.mimeType),
                             "data": .string(parsed.base64)
                         ])
-                    ]))
+                    ])
+                    let detail = item["image_url"]?["detail"]?.stringValue ?? item["detail"]?.stringValue
+                    if let level = detail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       level == "high" || level == "low" {
+                        part["mediaResolution"] = .string(level)
+                    }
+                    parts.append(part)
+                } else if type == "file" || type == "input_file" {
+                    parts.append(try inlineFile(item["file"] ?? item))
                 } else if type == "input_audio", case .object(let audio)? = item["input_audio"] {
                     let rawData = (audio["data"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !rawData.isEmpty {
@@ -1126,8 +1476,10 @@ enum APIConverters {
                                 "inlineData": .object(["mimeType": .string(parsed.mimeType), "data": .string(parsed.base64)])
                             ]))
                         } else {
-                            let fmt = (audio["format"]?.stringValue ?? "wav").lowercased()
-                            let mime = audio["mime_type"]?.stringValue ?? audio["mimeType"]?.stringValue ?? "audio/\(fmt)"
+                            guard isInlinePayload(rawData) else {
+                                throw ConversionError.invalidPayload("请使用 Base64 数据或 data URL 传入音频")
+                            }
+                            let mime = audioMime(audio)
                             parts.append(.object([
                                 "inlineData": .object(["mimeType": .string(mime), "data": .string(rawData)])
                             ]))
@@ -1143,34 +1495,74 @@ enum APIConverters {
         return []
     }
 
-    private static func parseDataURI(_ uri: String) -> (mimeType: String, base64: String)? {
+    private static func inlineFile(_ file: JSONValue) throws -> JSONValue {
+        let url = file["file_url"]?.stringValue ?? file["uri"]?.stringValue
+        let raw = file["file_data"]?.stringValue ?? file["data"]?.stringValue
+        let mime: String
+        let data: String
+        if let uri = raw ?? url, let parsed = parseDataURI(uri) {
+            (mime, data) = parsed
+        } else if let raw, isInlinePayload(raw) {
+            let pdf = file["filename"]?.stringValue?.lowercased().hasSuffix(".pdf") == true
+            let requested = (file["mime_type"]?.stringValue ?? file["mimeType"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            mime = requested.isEmpty ? (pdf ? "application/pdf" : "application/octet-stream") : requested
+            data = raw
+        } else {
+            throw ConversionError.invalidPayload("请使用 file_data 传入 Base64 文件，不支持文件 ID 或外部链接")
+        }
+        return .object(["inlineData": .object(["mimeType": .string(mime), "data": .string(data)])])
+    }
+
+    static func audioMime(_ audio: [String: JSONValue]) -> String {
+        let mime = (audio["mime_type"]?.stringValue ?? audio["mimeType"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mime.isEmpty { return mime }
+        let format = (audio["format"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "audio/" + (format.isEmpty ? "wav" : format)
+    }
+
+    // Exclude links and malformed data URLs without decoding the entire attachment.
+    static func isInlinePayload(_ data: String) -> Bool {
+        !data.allSatisfy(\.isWhitespace) && !data.utf8.contains(0x3A)
+    }
+
+    static func parseDataURI(_ uri: String) -> (mimeType: String, base64: String)? {
         guard uri.hasPrefix("data:"), let comma = uri.firstIndex(of: ",") else { return nil }
         let meta = String(uri[uri.index(uri.startIndex, offsetBy: 5)..<comma])
         guard meta.hasSuffix(";base64") else { return nil }
         let mime = String(meta.dropLast(";base64".count))
         let body = String(uri[uri.index(after: comma)...])
-        guard !body.isEmpty else { return nil }
+        guard isInlinePayload(body) else { return nil }
         return (mime.isEmpty ? "application/octet-stream" : mime, body)
     }
 
-    private static func openAIToolsToGemini(_ tools: [JSONValue]) -> [JSONValue] {
+    private static func ensureGoogleSearch(in tools: inout [JSONValue]) {
+        guard !tools.contains(where: { $0["googleSearch"]?.isNull == false }) else { return }
+        tools.append(.object(["googleSearch": .object([:])]))
+    }
+
+    private static func openAIToolsToGemini(
+        _ tools: [JSONValue], choice: StatelessRequest.ToolChoice
+    ) -> ([JSONValue], JSONValue?) {
         var declarations: [JSONValue] = []
         var extraTools: [JSONValue] = []
         for tool in tools {
             let type = (tool["type"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if type == "google_search" || tool["googleSearch"] != nil {
-                extraTools.append(.object(["googleSearch": .object([:])]))
+            if type == "google_search" || type == "web_search" || type == "web_search_preview"
+                || tool["googleSearch"]?.isNull == false || tool["google_search"]?.isNull == false {
+                if choice.permits("googleSearch") { ensureGoogleSearch(in: &extraTools) }
                 continue
             }
             guard type == "function", let fn = tool["function"]?.objectValue else { continue }
             guard let name = fn["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty else { continue }
+                  !name.isEmpty, choice.permits("fn:" + name) else { continue }
             var decl: [String: JSONValue] = ["name": .string(name)]
             if let desc = fn["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                 decl["description"] = .string(desc)
             }
-            if let params = fn["parameters"] {
-                decl["parameters"] = GeminiToolSchemaCleaner.clean(params)
+            if let params = GeminiToolSchemaCleaner.parameters(fn) {
+                decl["parameters"] = GeminiToolSchemaCleaner.clean(params, tool: true)
             }
             declarations.append(.object(decl))
         }
@@ -1178,29 +1570,7 @@ enum APIConverters {
         if !declarations.isEmpty {
             out.append(.object(["functionDeclarations": .array(declarations)]))
         }
-        return out
-    }
-
-    private static func openAIToolChoiceToGemini(_ choice: JSONValue?) -> JSONValue? {
-        guard let choice, !choice.isNull else { return nil }
-        var mode = "VALIDATED"
-        var allowed: [JSONValue] = []
-        if let str = choice.stringValue {
-            switch str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "none": mode = "NONE"
-            case "required": mode = "ANY"
-            case "auto": mode = "AUTO"
-            default: break
-            }
-        } else if case .object(let obj) = choice,
-                  (obj["type"]?.stringValue ?? "").lowercased() == "function",
-                  let name = obj["function"]?["name"]?.stringValue, !name.isEmpty {
-            mode = "ANY"
-            allowed = [.string(name)]
-        }
-        var cfg: [String: JSONValue] = ["mode": .string(mode)]
-        if !allowed.isEmpty { cfg["allowedFunctionNames"] = .array(allowed) }
-        return .object(["functionCallingConfig": .object(cfg)])
+        return (out, choice.config(declarations))
     }
 
     private static func cleanToolsArray(_ tools: [JSONValue]) -> [JSONValue] {
@@ -1209,14 +1579,22 @@ enum APIConverters {
             if let decls = obj["functionDeclarations"]?.arrayValue {
                 let cleaned = decls.map { decl -> JSONValue in
                     guard case .object(var d) = decl else { return decl }
-                    if let p = d["parameters"] { d["parameters"] = GeminiToolSchemaCleaner.clean(p) }
-                    if let p = d["parametersJsonSchema"] { d["parametersJsonSchema"] = GeminiToolSchemaCleaner.clean(p) }
+                    for key in ["parameters", "parametersJsonSchema", "parameters_json_schema"] {
+                        if let p = d[key], p.objectValue?.isEmpty == false {
+                            d[key] = GeminiToolSchemaCleaner.clean(p, tool: true)
+                        }
+                    }
                     return .object(d)
                 }
                 obj["functionDeclarations"] = .array(cleaned)
             }
             return .object(obj)
         }
+    }
+
+    // AI Studio can't reuse Vertex signatures. Treat them as missing before tool-call fallback.
+    static func isVertexSignature(_ signature: String?) -> Bool {
+        signature?.drop(while: \.isWhitespace).hasPrefix("AY89") == true
     }
 
     private static func injectThoughtSignatures(
@@ -1229,16 +1607,7 @@ enum APIConverters {
             upstreamModel: upstreamModel,
             supportedThinkingLevels: supportedThinkingLevels
         )
-        var currentTurnStart = -1
-        for (idx, c) in contents.enumerated().reversed() {
-            if c["role"]?.stringValue?.lowercased() == "user" {
-                let parts = c["parts"]?.arrayValue ?? []
-                if !parts.isEmpty, !parts.contains(where: { $0["functionResponse"]?.objectValue != nil }) {
-                    currentTurnStart = idx
-                    break
-                }
-            }
-        }
+        let currentTurnStart = contents.lastIndex(where: MakerSuiteWireEncoder.startsUserTurn) ?? -1
         var updated: [JSONValue] = []
         for (ci, content) in contents.enumerated() {
             guard case .object(var cObj) = content, let parts = cObj["parts"]?.arrayValue else {
@@ -1248,7 +1617,7 @@ enum APIConverters {
             var firstFC = true
             var newParts: [JSONValue] = []
             for p in parts {
-                guard case .object(var pObj) = p, let fc = pObj["functionCall"] else {
+                guard case .object(var pObj) = p, let fc = pObj["functionCall"]?.objectValue else {
                     newParts.append(p)
                     continue
                 }
@@ -1259,7 +1628,8 @@ enum APIConverters {
                     continue
                 }
                 let callID = (fc["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !callID.isEmpty, let cached = cache.get(upstreamModel: upstreamModel, toolCallID: callID) {
+                if !callID.isEmpty, let cached = cache.get(upstreamModel: upstreamModel, toolCallID: callID),
+                   !isVertexSignature(cached) {
                     pObj["thoughtSignature"] = .string(cached)
                 } else if needFallback {
                     pObj["thoughtSignature"] = .string(ThoughtSignatureCache.functionCallFallbackSignature)
@@ -1272,19 +1642,48 @@ enum APIConverters {
         return updated
     }
 
+    static let audioOnlyMessage = "模型返回了音频内容，当前 OpenAI 接口暂不支持音频输出。"
+
+    private struct MediaText {
+        let prefix: String
+        let body: String
+        let suffix: String
+        var width: Int { prefix.unicodeScalars.count + body.unicodeScalars.count + suffix.unicodeScalars.count }
+    }
+
+    private static func renderedMedia(_ part: JSONValue) -> MediaText? {
+        if let blob = part["inlineData"], let data = blob["data"]?.stringValue,
+           let mime = blob["mimeType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           mime.lowercased().hasPrefix("image/") {
+            return MediaText(prefix: "![image](data:\(mime);base64,", body: data, suffix: ")")
+        }
+        if let uri = part["fileData"]?["fileUri"]?.stringValue {
+            return MediaText(prefix: "", body: uri, suffix: "")
+        }
+        if let code = part["executableCode"]?["code"]?.stringValue {
+            return MediaText(prefix: "\n```python\n", body: code, suffix: "\n```\n")
+        }
+        if let output = part["codeExecutionResult"]?["output"]?.stringValue {
+            return MediaText(prefix: "\n```\n", body: output, suffix: "\n```\n")
+        }
+        return nil
+    }
+
     private static func extractPartsToOpenAI(
         _ parts: [JSONValue],
-        upstreamModel: String,
-        cache: ThoughtSignatureCache
-    ) -> (content: String, reasoning: String, toolCalls: [JSONValue]) {
+        missingID: () -> String?,
+        onSignature: (String, String) -> Void
+    ) -> (content: String, reasoning: String, toolCalls: [JSONValue], skippedAudio: Bool) {
         var content = ""
         var reasoning = ""
+        var skippedAudio = false
         var toolCalls: [JSONValue] = []
         for part in parts {
             if let fc = part["functionCall"]?.objectValue,
                let name = fc["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                !name.isEmpty {
-                let id = (fc["id"]?.stringValue?.isEmpty == false) ? fc["id"]!.stringValue! : generateToolCallID()
+                let provided = fc["id"]?.stringValue
+                guard let id = (provided?.isEmpty == false ? provided : missingID()) else { continue }
                 let args = JSONValue.object(fc["args"]?.objectValue ?? [:]).encodedString()
                 var toolCallObj: [String: JSONValue] = [
                     "id": .string(id),
@@ -1295,7 +1694,7 @@ enum APIConverters {
                     ])
                 ]
                 if let sig = part["thoughtSignature"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
-                    cache.set(upstreamModel: upstreamModel, toolCallID: id, signature: sig)
+                    onSignature(id, sig)
                     toolCallObj["extra_content"] = .object([
                         "google": .object([
                             "thought_signature": .string(sig)
@@ -1305,15 +1704,21 @@ enum APIConverters {
                 toolCalls.append(.object(toolCallObj))
                 continue
             }
-            if let text = part["text"]?.stringValue, !text.isEmpty {
+            if part["inlineData"]?["mimeType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("audio/") == true {
+                skippedAudio = true
+            } else if let text = part["text"]?.stringValue, !text.isEmpty {
                 if part["thought"]?.boolValue == true {
                     reasoning += text
                 } else {
                     content += text
                 }
+            } else if part["thought"]?.boolValue != true, let media = renderedMedia(part) {
+                content += media.prefix
+                content += media.body
+                content += media.suffix
             }
         }
-        return (content, reasoning, toolCalls)
+        return (content, reasoning, toolCalls, skippedAudio)
     }
 
     private static func isBlockedPrompt(_ gemini: JSONValue) -> Bool {
@@ -1325,40 +1730,36 @@ enum APIConverters {
         if let cands = gemini["candidates"]?.arrayValue, !cands.isEmpty {
             return cands
         }
-        if isBlockedPrompt(gemini), let pf = gemini["promptFeedback"],
-           let reason = pf["blockReason"]?.stringValue {
-            var text = "blockReason: \(reason)"
-            if let msg = pf["blockReasonMessage"]?.stringValue, !msg.isEmpty {
-                text += "\nblockReasonMessage: \(msg)"
-            }
-            return [.object([
-                "content": .object(["role": .string("model"), "parts": .array([.object(["text": .string(text)])])]),
-                "finishReason": .string("SAFETY")
-            ])]
+        if isBlockedPrompt(gemini) {
+            return [.object(["finishReason": .string("SAFETY")])]
         }
         return []
     }
 
     private static func extractOpenAIUsage(from raw: JSONValue?) -> JSONValue? {
         guard case .object(let u)? = raw else { return nil }
-        let prompt = u["promptTokenCount"]?.int64Value ?? 0
-        let candidates = u["candidatesTokenCount"]?.int64Value ?? 0
-        let thoughts = u["thoughtsTokenCount"]?.int64Value ?? 0
-        let cached = u["cachedContentTokenCount"]?.int64Value ?? 0
-        let completionTotal = candidates + thoughts
-        let total = u["totalTokenCount"]?.int64Value ?? (prompt + completionTotal)
+        return openAIUsage(GeminiUsageMetadata(
+            promptTokenCount: u["promptTokenCount"]?.intValue ?? 0,
+            candidatesTokenCount: u["candidatesTokenCount"]?.intValue ?? 0,
+            thoughtsTokenCount: u["thoughtsTokenCount"]?.intValue ?? 0,
+            toolUsePromptTokenCount: u["toolUsePromptTokenCount"]?.intValue ?? 0,
+            cachedContentTokenCount: u["cachedContentTokenCount"]?.intValue ?? 0,
+            totalTokenCount: u["totalTokenCount"]?.intValue ?? 0
+        ))
+    }
 
+    private static func openAIUsage(_ counts: GeminiUsageMetadata) -> JSONValue {
         var usage: [String: JSONValue] = [
-            "prompt_tokens": .int(prompt),
-            "completion_tokens": .int(completionTotal),
-            "total_tokens": .int(total),
+            "prompt_tokens": .int(Int64(counts.totalInputTokens)),
+            "completion_tokens": .int(Int64(counts.generatedTokens)),
+            "total_tokens": .int(Int64(counts.effectiveTotal)),
             "completion_tokens_details": .object([
-                "reasoning_tokens": .int(thoughts)
+                "reasoning_tokens": .int(Int64(counts.thoughtsTokenCount))
             ])
         ]
-        if cached > 0 {
+        if counts.cachedContentTokenCount > 0 {
             usage["prompt_tokens_details"] = .object([
-                "cached_tokens": .int(cached)
+                "cached_tokens": .int(Int64(counts.cachedContentTokenCount))
             ])
         }
         return .object(usage)
@@ -1368,25 +1769,10 @@ enum APIConverters {
         guard let content, !content.isNull else {
             return (.object(["result": .string("")]), [])
         }
-        if let arr = content.arrayValue {
-            var texts: [String] = []
-            var images: [JSONValue] = []
-            for item in arr {
-                let t = item["type"]?.stringValue ?? ""
-                if (t == "text" || t == "input_text"), let txt = item["text"]?.stringValue {
-                    texts.append(txt)
-                } else if t == "image_url" || t == "input_image" {
-                    guard let url = item["image_url"]?["url"]?.stringValue ?? item["image_url"]?.stringValue,
-                          let parsed = parseDataURI(url) else {
-                        throw ConversionError.invalidPayload("请使用 Base64 data URL 传入图片")
-                    }
-                    images.append(.object([
-                        "inlineData": .object(["mimeType": .string(parsed.mimeType), "data": .string(parsed.base64)])
-                    ]))
-                }
-            }
-            let joined = texts.joined(separator: "\n")
-            return (normalizeToolResponseOutput(.string(joined)), images)
+        if content.arrayValue != nil {
+            let parts = try openAIContentToGeminiParts(content)
+            let joined = parts.compactMap { $0["text"]?.stringValue }.joined(separator: "\n")
+            return (normalizeToolResponseOutput(.string(joined)), parts.filter { $0["inlineData"] != nil })
         }
         return (normalizeToolResponseOutput(content), [])
     }
@@ -1415,7 +1801,10 @@ enum APIConverters {
                 return [
                     "inline_data": "inlineData", "file_data": "fileData", "function_call": "functionCall",
                     "function_response": "functionResponse", "executable_code": "executableCode",
-                    "code_execution_result": "codeExecutionResult", "thought_signature": "thoughtSignature"
+                    "code_execution_result": "codeExecutionResult", "thought_signature": "thoughtSignature",
+                    "video_metadata": "videoMetadata", "media_resolution": "mediaResolution",
+                    "audio_metadata": "audioMetadata", "document_metadata": "documentMetadata",
+                    "spreadsheet_metadata": "spreadsheetMetadata"
                 ]
             case .media:
                 return ["mime_type": "mimeType", "file_uri": "fileUri"]
@@ -1460,6 +1849,10 @@ enum APIConverters {
         for (key, value) in obj {
             let canonical = aliases[key] ?? key
             if canonical != key, let preferred = obj[canonical], !preferred.isNull { continue }
+            if context == .part, canonical == "thoughtSignature",
+               isVertexSignature(value.stringValue) || value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                continue
+            }
             if canonical == key, value.isNull, aliases.contains(where: { $0.value == key && obj[$0.key]?.isNull == false }) {
                 continue
             }
@@ -1496,14 +1889,18 @@ enum APIConverters {
         }
     }
 
-    private static func finishMessageFallback(_ content: String, finishReason: String, finishMessage: String) -> String {
-        if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return content
-        }
-        let msg = finishMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !msg.isEmpty else { return "" }
-        let r = finishReason.trimmingCharacters(in: .whitespacesAndNewlines)
-        return r.isEmpty ? "finishMessage: \(msg)" : "finishReason: \(r)\nfinishMessage: \(msg)"
+    private static func finishMessageFallback(
+        _ content: String, finishReason: String, finishMessage: String, feedback: JSONValue?
+    ) -> String {
+        guard content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return content }
+        let block = feedback?["blockReason"]?.stringValue ?? ""
+        let promptBlocked = !block.isEmpty && block.uppercased() != "BLOCK_REASON_UNSPECIFIED"
+        let hint = feedback?["blockReasonMessage"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if promptBlocked && !hint.isEmpty { return hint }
+        let message = finishMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !message.isEmpty { return message }
+        guard promptBlocked || MakerSuiteWireDecoder.isSafetyFinishReason(finishReason) else { return "" }
+        return "内容被拦截（\(promptBlocked ? block : finishReason)）。"
     }
 
     private static func normalizeStopSequences(_ val: JSONValue?) -> [String]? {
@@ -1518,34 +1915,23 @@ enum APIConverters {
         return nil
     }
 
-    private static func parseToolArguments(_ raw: String) -> JSONValue {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return .object([:]) }
-        if let parsed = try? JSONValue.parse(trimmed) { return parsed }
-        return .object(["input": .string(raw)])
-    }
-
-    private static func normalizeToolResponseOutput(_ content: JSONValue?) -> JSONValue {
-        guard let content, !content.isNull else {
-            return .object(["result": .string("")])
-        }
-        if let str = content.stringValue {
-            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return .object(["result": .string("")]) }
-            if let parsed = try? JSONValue.parse(trimmed) {
-                return caseIsObject(parsed) ? parsed : .object(["result": parsed])
+    static func normalizeToolResponseOutput(_ content: JSONValue?, isError: Bool = false) -> JSONValue {
+        var payload = content ?? .null
+        if payload.isNull { payload = .string("") }
+        if let text = payload.stringValue {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !isError { payload = .string("") }
+            } else if let parsed = try? JSONValue.parse(trimmed) {
+                payload = parsed
             }
-            return .object(["result": .string(str)])
         }
-        return caseIsObject(content) ? content : .object(["result": content])
+        if isError { return .object(["error": payload]) }
+        if case .object = payload { return payload }
+        return .object(["result": payload])
     }
 
-    private static func caseIsObject(_ v: JSONValue) -> Bool {
-        if case .object = v { return true }
-        return false
-    }
-
-    private static func generateToolCallID() -> String {
+    static func generateToolCallID() -> String {
         "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24).lowercased()
     }
 }
